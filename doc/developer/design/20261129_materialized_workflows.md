@@ -1,481 +1,684 @@
 # Materialized workflows
 
 - Associated:
-  - Prototype: the `mz-agents` repository. Its execution model is
-    `formal/MODEL.md`, its paper is `docs/papers/mz-agents.md`, and its wire
-    protocols are `docs/protocol.md` (version 1, implemented) and
-    `docs/protocol-v2.md` (version 2, draft).
   - Related designs:
     [Materialize SDK](20260706_materialize_sdk.md),
+    [Table from sources](20240625_source_versioning__table_from_sources.md),
     [Unified cluster](20260915_unified_cluster.md),
     [Persist contract](20261016_persist_contract.md),
     [Prometheus sinks](20260708_prometheus_cluster_metrics.md),
     [Zero-downtime upgrades, milestone 1](20240531_zero_downtime_upgrades_milestone1.md).
+  - A prototype exists outside this repository. This document does not assume
+    the reader has seen it. What it showed is in
+    [Minimal Viable Prototype](#minimal-viable-prototype).
 
 ## Summary
 
-A materialized workflow is to actions what a materialized view is to query
-results. A user writes an ordinary function that reads live data from
-Materialize and declares the actions its decision calls for: issue a refund,
-open a ticket, ask a model, ask a person. When the data it read changes, the
-function decides again, and the system brings the actions in line with the new
-decision. It places them, updates them, and undoes the ones whose reason went
-away.
+A materialized view keeps a query's results current as its inputs change. A
+materialized workflow keeps a set of *actions* current as the data behind a
+decision changes.
 
-A prototype of this exists outside the database. It keeps its state in tables,
-computes every decision in SQL views, and runs a separate process that
-subscribes to those views, inserts rows, and calls user code over HTTP. This
-document proposes making it part of Materialize:
+A user writes an ordinary function. It reads live data from Materialize and
+declares the actions its decision calls for: issue a refund, open a ticket, ask
+a model, ask a person. Materialize runs the function, records what it read, and
+carries out what it declared. When something it read changes, Materialize runs
+it again and brings the actions in line with the new decision. It performs the
+new ones, leaves alone the ones that still stand, and undoes the ones whose
+reason went away.
 
-1. The runtime becomes a catalog object, `WORKFLOW RUNTIME`, that runs in a
-   cluster.
-2. The decision logic stays SQL. The views the prototype generates are planned
-   and rendered as one ordinary compute dataflow.
-3. The runtime's state moves into one persist shard that only the runtime
-   writes, with `compare_and_append` as its fence.
-4. User code stays outside Materialize. Worker processes that the customer
-   runs dial in, through balancerd, directly to the replica that hosts the
-   runtime.
+This document proposes building that into Materialize as four parts:
+
+1. **A catalog object**, `WORKFLOW RUNTIME`, that lives in a cluster.
+2. **An engine written as differential dataflow programs**, which decides
+   continuously what should run, what may be sent, what is settled and what can
+   be forgotten.
+3. **A journal**, one persist shard per runtime that only the runtime writes,
+   with `compare_and_append` as its fence against a second writer.
+4. **Workers**, processes the customer runs that host the user's code. They
+   connect out to Materialize, through balancerd, directly to the cluster
+   replica that hosts the runtime.
+
+Users never query the journal. They create tables from a runtime, the way they
+create tables from a source, to see its cases and effects and to send it
+input.
 
 ## The Problem
 
-Customers use Materialize to keep a correct, current view of their business.
-The next thing they want is to act on it: hold a payment when a delivery falls
-short, page whoever is on call now, revoke access when a subscription lapses.
-Today they build this themselves on `SUBSCRIBE`, and it is hard to get right.
-Three requirements pull against each other.
+Customers use Materialize to keep a correct, current picture of their
+business. The next thing they want is to act on it: hold a payment when a
+delivery falls short, page whoever is on call now, revoke access when a
+subscription lapses, have a model triage an incident and route it. Today they
+build this themselves on `SUBSCRIBE`, and it is hard to get right, because
+three requirements pull against each other.
 
-- **Durability.** The process must survive restarts without losing progress.
+- **Durability.** A process that takes hours must survive restarts and
+  redeploys without losing its place.
 - **Reactivity.** A decision made on facts that later change should be
-  revisited, before it is acted on and, where it still matters, after.
-- **Effects done once.** External writes are not transactional with the
-  database. Each must happen at most once per intended write, and the system
-  must know whether it happened.
+  revisited. Before it is acted on, that means not acting. After, it means
+  undoing.
+- **Effects done once.** A refund or an email cannot be rolled back, and it is
+  not transactional with the database. Each must happen at most once per
+  intended write, and the system must know whether it happened.
 
-The [Materialize SDK](20260706_materialize_sdk.md) design addresses correct
-`SUBSCRIBE` consumption and custom sinks, and it puts exactly-once side effects
-and coordination of parallel workers out of scope. This design is the
-complement: a managed engine for the side effects.
+Existing durable-execution systems (Temporal, Restate and others) solve the
+first requirement by recording a history and replaying code against it. That
+leaves reactivity to the application: the code has to subscribe to changes,
+decide what a change invalidates, and write its own compensation logic.
 
-The prototype shows the execution model works, and it also shows what an
-external runtime cannot do well.
+Materialize is in a position to do better, because "which decisions read a
+value that has since changed" is a join between recorded reads and current
+values, and keeping a join current is what Materialize does.
 
-- **No fencing.** The model assumes one runtime at a time. Nothing enforces it.
-  There is no standby and no failover, so nothing runs while the process is
-  down.
-- **SQL is the wrong interface for the runtime's own reads and writes.** Reads
-  and writes cannot share a transaction, `mz_now()` is not allowed in a write,
-  and a session cannot learn the timestamp its write committed at. The
-  prototype works around each of these with reservation rows and with stamps
-  that it reads before writing. Each workaround costs a round trip and a row.
-- **Latency.** Each step costs two SQL commits (35 to 70 ms each in the
-  prototype's measurements), a fresh read after a write (50 to 110 ms), and a
-  subscription tick. Measured end to end it is roughly 0.3 to 0.5 s per step on
-  the emulator.
-- **Operations.** The customer runs and supervises one more stateful process,
-  redeploys kill its subscriptions, and privileges are whatever its database
-  role happens to have.
-- **Networking.** The runtime calls user code over HTTP, so the user's code
-  must be reachable from wherever the runtime runs.
+The [Materialize SDK](20260706_materialize_sdk.md) design covers correct
+`SUBSCRIBE` consumption and custom sinks. It puts exactly-once side effects
+and coordination across parallel workers out of scope. This design is the
+complement.
 
 ## Success Criteria
 
-- A user can create a workflow runtime with SQL, deploy a version of their code
-  to workers they run, and see cases execute, with no process of ours for them
-  to operate.
+- A user can create a runtime with SQL, deploy their code to workers they run,
+  and see cases execute. There is no stateful process of ours for them to
+  operate.
+- When data a decision read changes, the decision is made again without the
+  user writing any subscription or invalidation logic.
+- An external effect is sent at most once per business key, or is marked as
+  uncertain for an operator. This holds across replica failure and
+  zero-downtime upgrades.
 - At most one writer acts for a runtime at any time, enforced by the system.
-  A replica failure or a zero-downtime upgrade neither loses a decision nor
-  sends an effect twice outside the bounds the execution model already states.
-- The execution model is unchanged. Every rule of `formal/MODEL.md` holds, the
-  TLA+ specification still describes the system, and the prototype's engine
-  tests pass against the native runtime.
 - No user code and no user credentials for external systems run or live inside
   `environmentd` or `clusterd`.
 - Workers need outbound network access to Materialize only.
-- Which role may deploy, serve and operate a runtime is governed by RBAC.
-- A step costs less than it does in the prototype. We set the target after
-  measuring the first native build, and the prototype's 0.3 to 0.5 s is the
-  baseline to beat.
+- Users inspect and drive a runtime through ordinary tables with ordinary
+  privileges. The runtime's internal state is not part of the user interface.
+- State held by a runtime is proportional to its live work, not to its
+  history, without a periodic job.
 - A customer can autoscale workers from a relation Materialize maintains.
 
 ## Out of Scope
 
 - **Running user code in Materialize.** Not in `clusterd`, not as a sidecar,
   not as managed pods. See [Alternatives](#alternatives).
-- **Changes to the execution model.** This document moves the runtime. It does
-  not redesign what a run, an acceptance or the gate mean. Two simplifications
-  the move enables are noted and deferred.
-- **Conversational and low-latency agents.** The target stays back-office
-  processes that run for minutes to days. Each awaited answer still costs a
-  durable write and a pass through a dataflow.
-- **Push transport to serverless targets** (Lambda, scale-to-zero services).
-  The protocol allows for it. It is a follow-up.
+- **Conversational and low-latency agents.** The target is back-office
+  processes that run for minutes to days. Every awaited answer costs a durable
+  write and a pass through a dataflow.
+- **Pushing work to serverless targets** such as Lambda. The protocol allows
+  for it. It is a follow-up.
+- **SDKs in languages other than Python.** The protocol is language neutral.
 - **Pricing and metering.**
-- **SDKs in languages other than Python.** The protocol is language neutral and
-  has conformance vectors, and other SDKs can follow.
-- **A Console experience.** The relations it would need are in scope.
+- **A Console experience.** The tables it would read are in scope.
 
-## Background: the execution model
+## Concepts
 
-Reviewers do not need the whole model to judge this design. They need this
-much.
+This section explains the execution model. The rest of the document builds on
+these terms.
 
-**Cases and runs.** A *workflow* is one function body. A *case* is one instance
-of it, for example one support ticket. Cases usually come from the rows of a
-relation: a row entering `open_tickets` starts a case, and the row leaving ends
-it. A *run* is one execution of the body for one case, from its first line,
-against one snapshot at one timestamp.
+### What a user writes
 
-**Everything is a read of a key.** A row, a model's answer, a person's
-approval, a timer and the outcome of an effect are all values of named keys. A
-key with no value yet is read as absent, and the run stops there as `pending`.
-The system records each run with the keys it read and the values it saw.
+```python
+@workflow(cases=open_tickets)                 # one case per row of this relation
+async def order_exception(ctx, ticket):
+    payment = ctx.rows(payments)[ticket.order_id]
+    if payment.open_chargeback:
+        return Remedy(kind="reply_only")
 
-**Validation never stops.** A run stays valid while its recorded reads match
-current values. When one stops matching, because data changed or an awaited
-answer arrived, the body runs again from the top. Answers already recorded are
-read back by key, so no model is called twice and no reviewer is asked twice.
+    evidence = await ctx.observe(track_parcel, ticket.tracking_no)   # a tool call
+    remedy = await ctx.observe(choose_remedy, ticket, evidence)      # a model call
 
-**Declarations.** A run declares what its case wants: *effects* (external
-writes), *children* (other cases) and *requests* (questions for a tool, a model
-or a person). Nothing happens at the point of declaration. Views over the
-recorded rows decide what is asked, started and sent.
+    if remedy.kind == "refund":
+        if remedy.amount_cents > 20_000:
+            await ctx.approval("refund", show=remedy, queue="refunds")  # a person
+        await ctx.act(refund, order_id=ticket.order_id,
+                      amount_cents=remedy.amount_cents)                 # an effect
+    return remedy
+```
 
-**Acceptance and the gate.** A run is *accepted* when a later check finds it
-still valid. Only an accepted run withdraws what it no longer declares. Effects
-pass a *gate* one at a time per business key, with an `attempting` row written
-before each send. A confirmed effect that no case owns any longer is undone by
-the undo its author declared.
+Nothing in this function says "when the chargeback flag changes, do this". If a
+chargeback opens while the reviewer is deciding, the read of `open_chargeback`
+no longer matches, the function runs again, returns `reply_only`, and the
+approval request leaves the reviewer's queue. If the chargeback opens after the
+refund was paid, the new decision no longer declares the refund, and the undo
+that the `refund` action declares is sent.
 
-**Where the logic lives.** Which cases are due, which runs are stale, which
-effects are admissible and which runs can be accepted are each a SQL view over
-insert-only tables. "Which runs read a value that has since changed" is a join
-between recorded reads and current values, and an incrementally maintained
-view is exactly the index that join needs. Timers are `mz_now()` predicates in
-those views, so a deadline is a row that appears at its instant.
+### Terms
 
-**What the runtime does.** It makes no decisions. It watches six views and
-moves rows.
+| Term | Meaning |
+|---|---|
+| **Workflow** | One function body, like `order_exception` above |
+| **Case** | One instance of a workflow, identified by (workflow, case ID). Usually one per row of a *case relation*: the row entering starts the case and the row leaving ends it. A case can also be started explicitly, or by a parent case |
+| **Run** | One execution of the body for one case, from its first line, against one snapshot at one timestamp |
+| **Key** | A name for one readable value: a column of a row, the result of a call, a person's answer, a timer, the outcome of an effect |
+| **Read** | A key a run looked at, recorded with the value it saw. A key with no value yet is read as *absent* |
+| **Declaration** | Something a run states that its case wants: an *effect* (a write to an external system), a *request* (a question for a tool, a model or a person), or a *child* (another case) |
+| **Action** | A named kind of effect, such as `refund`. It declares its *business key* (here `order_id`), whether it is idempotent, how to retry, and optionally its *undo* |
+| **Observable** | A named tool or model call. It may be called more than once, so it must be safe to repeat |
 
-| View | Runtime loop | Action |
-|---|---|---|
-| `due` | Invoker | Run a case's body on a worker, record the run |
-| `open_calls` | Caller | Have a worker answer a tool or model call, record the result |
-| `eligible` | Gate | Write `attempting`, have a worker perform the effect, record the outcome |
-| `sealing` | Sealer | Recheck a run's scope, record the acceptance |
-| `stay_changes` | Stays | Record that a case's row arrived, left or came back |
-| `commit_due` | Gate | Send a commit obligation whose time has come |
+### How a case progresses
 
-The prototype has about 20 tables and about 95 views, of which 20 are
-indexed. Five views use `WITH MUTUALLY RECURSIVE` and twelve use `mz_now()`.
+1. **A run is a transaction over a snapshot.** The runtime picks a timestamp,
+   gives the body the values of the keys it reads as of that timestamp, and
+   executes the body from the top. When the body awaits a key that is absent
+   (a model has not answered, a person has not approved), the run stops there
+   as `pending`. Otherwise it returns (`done`) or raises (`failed`).
+2. **The run is recorded** with every key it read, the value it saw, and
+   everything it declared. Declaring does nothing by itself.
+3. **Validation never stops.** A run is *valid* while every recorded read still
+   matches the key's current value. When one stops matching, because a row
+   changed or an awaited answer arrived, the case is *due* and the body runs
+   again from the top. Answers already recorded are read back by key, so a
+   model is not called twice and a reviewer is not asked twice.
+4. **Acceptance.** A run is *accepted* when a check made strictly after it was
+   recorded finds it still valid. Acceptance is what makes a decision count. A
+   case *owns* what its runs declared, from its newest accepted run to its
+   latest. Only an accepted run withdraws what it no longer declares. A run
+   that is pending, failed or stale withdraws nothing: what it omits is *held*,
+   neither sent nor undone, until the case decides.
+5. **The gate.** Effects are the one declaration that cannot be taken back, so
+   each passes a gate. An effect is *admissible* when its case's decision
+   stands, it has been declared for the action's *settle window* (a delay that
+   lets late inputs arrive), no other effect holds its business key, and it is
+   not paused or over budget. The gate writes an `attempting` record before it
+   sends, and then records the outcome.
+
+   | Outcome | Next |
+   |---|---|
+   | `confirmed` | The effect happened. Its result becomes a key the body can read |
+   | Refused, retryable | Tried again, up to the action's limit |
+   | Refused, permanent | `failed` |
+   | No answer, or an answer that cannot say | Sent again with the same idempotency key if the action is idempotent and its window is open. Otherwise `unknown`, which waits for an operator |
+
+6. **Undo.** A confirmed effect that no case owns any longer is an *orphan*.
+   Its action's undo is declared on its behalf and passes the same gate.
+7. **Ending.** A case ends when its body returns a final result and that run is
+   accepted, when its row leaves the case relation, or when it is stopped.
+
+### What the model asks of user code
+
+A body must be a function of what it reads. It may not read a clock, generate
+randomness or perform I/O except through `ctx`. The SDK enforces what it can.
+In exchange there is no rule about the order of commands and no versioning
+API: a new version of the code simply runs the case again.
+
+### Roles
+
+- The **engine** computes every decision above: which cases are due, which runs
+  are valid, what each case owns, which effects are admissible, which effects
+  are orphans.
+- The **driver** makes no decisions. It watches the engine's outputs and moves
+  things: it has a worker run a body and records the run, has a worker answer a
+  call and records the answer, sends an effect and records the outcome.
+- **Workers** run user code and hold no state.
 
 ## Solution Proposal
 
-### Overview
+### Architecture
 
 ```mermaid
 flowchart TB
     subgraph customer[Customer environment]
-        W1[Worker pool: invoke]
-        W2[Worker pool: observe, act]
-        APP[Application and operators]
+        W1[Workers: bodies]
+        W2[Workers: tools, models, actions]
+        APP[Applications, reviewers, operators]
     end
     subgraph mz[Materialize]
         BAL[balancerd]
         ENV[environmentd]
         subgraph replica[Active replica of the runtime's cluster]
-            DF[Engine dataflow: generated SQL views]
+            ENG[Engine: differential dataflows]
             DRV[Driver]
-            DF -->|agenda updates, peeks| DRV
+            ENG -->|agenda, lookups| DRV
         end
-        J[(Journal shard)]
+        J[(Journal)]
         IN[(Input tables)]
+        OUT[(Output tables)]
         UR[(User relations)]
     end
-    W1 -->|stream| BAL
-    W2 -->|stream| BAL
+    W1 -->|connect| BAL
+    W2 -->|connect| BAL
     BAL -->|relay| DRV
     W1 -.->|ticket| ENV
-    APP -->|SQL: INSERT, SELECT| ENV
+    APP -->|INSERT, SELECT| ENV
     ENV --> IN
+    ENV --- OUT
     DRV -->|compare_and_append| J
-    J --> DF
-    IN --> DF
-    UR --> DF
+    J --> ENG
+    IN --> ENG
+    UR --> ENG
+    ENG -->|persist sinks| OUT
 ```
 
-There are four parts.
-
-1. **The catalog object.** `CREATE WORKFLOW RUNTIME` names a runtime, places it
-   in a cluster, and owns everything below.
-2. **The engine dataflow.** The runtime's views are generated from the deployed
-   manifests, planned by the ordinary SQL pipeline, and rendered as one compute
-   dataflow on every replica of the cluster.
-3. **The driver.** A new component in `clusterd` that plays the prototype
-   runtime's role. It consumes the agenda views in process, reads values from
-   the dataflow's arrangements, appends to the journal, and serves workers. It
-   is active on one replica at a time.
-4. **Workers.** Customer-run processes that host user code, connect in, and
-   receive tasks.
-
-The sections below take them in turn, then cover failure, upgrades, security
-and operations.
+The data flows in a loop. The engine reads the journal, the input tables and
+the user's relations, and computes an *agenda*: the work that should happen
+now. The driver takes items from the agenda, involves a worker where user code
+is needed, and appends what happened to the journal. The engine sees the new
+records and updates the agenda.
 
 ### SQL surface
 
-```sql
-CREATE WORKFLOW RUNTIME support IN CLUSTER workflows;
+#### The runtime
 
--- Deploy a code version. The manifest is JSON that the SDK generates from the
--- user's declarations: workflows, the relations and columns they read,
--- actions, observables.
+```sql
+CREATE WORKFLOW RUNTIME support
+    IN CLUSTER workflows
+    WITH (RETENTION = '7 days');
+
+-- Deploy a code version. The SDK generates the manifest from the user's
+-- declarations: workflows, the relations and columns they read, actions and
+-- observables with their policies.
 ALTER WORKFLOW RUNTIME support ADD VERSION '42' (MANIFEST = '<json>');
 
--- Move cases to it.
+-- Move cases to it, optionally a few at a time.
 ALTER WORKFLOW RUNTIME support SET ROLLOUT FOR order_exception
-    (LIVE = '42', CANARY = '43', CANARY PERCENT = 5, DRAIN = true);
+    (LIVE = '42', CANARY = '43', CANARY PERCENT = 5);
 
 ALTER WORKFLOW RUNTIME support DROP VERSION '41';
-
 GRANT USAGE ON WORKFLOW RUNTIME support TO support_workers;
-
-DROP WORKFLOW RUNTIME support;
+DROP WORKFLOW RUNTIME support CASCADE;
 ```
 
-`SHOW WORKFLOW RUNTIMES` and `SHOW CREATE WORKFLOW RUNTIME` follow the usual
-patterns.
+The runtime is the only new object type. Workflows, actions and observables
+are declarations inside a version's manifest, not catalog objects, because
+their identity and schema come from user code and change with it. The runtime
+is the unit that has a cluster, an owner and a gate: an action's business key
+is admitted once across every workflow of a runtime.
 
-**One new object type.** Workflows, actions and observables are not catalog
-objects. They are declarations inside a version's manifest, because their
-identity and schema come from user code and change with it. The runtime is the
-unit that has a cluster, a gate and an owner. An action's business key is
-admitted once across every workflow of a runtime, so the runtime is also the
-unit of mutual exclusion.
+`RETENTION` is how long a finished case remains visible before the runtime
+forgets it.
 
-**Relations.** Creating a runtime creates a schema of the same name, owned by
-the runtime and dropped with it, holding three kinds of relation.
+The statements are gated by a system parameter, `enable_workflow_runtimes`.
+Its production default is a product decision.
 
-| Kind | Examples | Written by | How |
-|---|---|---|---|
-| Input tables | `facts` (start, event, stop), `approval_responses`, `pauses`, `conflict_resolutions`, `decisions` | Applications and operators | Ordinary `INSERT`, governed by table privileges |
-| State views | `runs`, `intents`, `accepted`, `requests`, `results`, `outbox`, `seals`, `logs` | The driver | Views over the journal. Read only |
-| Operational views | `cases`, `approvals`, `held`, `conflicts`, `stuck_effects`, `case_results` | Nobody | The generated views that users and operators read |
+#### Tables from a runtime
 
-Starting a case, sending it an event, answering an approval and resolving a
-conflict stay what they are in the prototype: an insert into an input table.
-No new statements are needed, and the privilege that governs each is `INSERT`
-on that table. The prototype keeps its engine in one schema for the same
-reason of scoping, so this carries over directly.
+Users see and drive a runtime through tables they create from it, following
+the pattern of [`CREATE TABLE ... FROM SOURCE`](20240625_source_versioning__table_from_sources.md).
 
-**Dependencies.** A version's manifest names the relations its code reads. The
-runtime depends on them like a materialized view depends on its inputs, with
-the usual `DROP ... CASCADE` behavior. The runtime reads them with its owner's
-privileges.
+```sql
+CREATE TABLE support_cases     FROM WORKFLOW RUNTIME support (REFERENCE cases);
+CREATE TABLE support_effects   FROM WORKFLOW RUNTIME support (REFERENCE effects);
+CREATE TABLE support_approvals FROM WORKFLOW RUNTIME support (REFERENCE approvals);
 
-**Feature flag.** The statements are gated by a system parameter,
-`enable_workflow_runtimes`. Its production default is a product decision.
+CREATE TABLE support_answers   FROM WORKFLOW RUNTIME support (REFERENCE approval_responses);
+```
 
-### The engine dataflow
+A reference names one relation the runtime offers. The set is fixed by
+Materialize, not by the user's code. A reference is either an *output*, which
+the runtime writes and users read, or an *input*, which users write with
+`INSERT` and the runtime reads. A user creates only the tables they want, in
+any schema, under any name, and grants privileges on each as on any table.
 
-The prototype's main idea is that the engine is SQL, and its formal work (a
-TLA+ specification and Lean proofs) is about that SQL. We keep it.
+**Output references.**
 
-- The view templates and the generator that fills them from manifests move
-  into a new crate, `mz-workflow`. Today the generator is Python
-  (`mz_agents/runtime/schema.py`) and the templates are SQL files with markers.
-  The templates move as they are.
-- When a version is added or dropped, the coordinator regenerates the SQL from
-  the manifests of every live version, plans and optimizes it as it would a
-  user's views and indexes, and ships one dataflow description to the cluster.
-  The views are catalog items in the runtime's schema, marked as system
-  managed, so `EXPLAIN` and introspection work on them.
-- The dataflow's inputs are the journal shard, the input tables and the user
-  relations the manifests name. All are on the `EpochMilliseconds` timeline.
-- The dataflow runs on every replica, like any index. A standby replica is
-  therefore hydrated and ready to take over.
+| Reference | One row per | Main columns |
+|---|---|---|
+| `cases` | Case | workflow, case ID, parent, status (`running`, `waiting`, `finished`, `failed`, `stopped`), what it waits on, code version, result, started and updated times |
+| `runs` | Run of a retained case | case, run number, status, why it ran, read timestamp, whether it is valid and accepted, error |
+| `reads` | Key read by a case's latest run | case, key, value seen, whether it still matches |
+| `effects` | Effect | action, business key, arguments, declaring cases, state (`held`, `waiting`, `attempting`, `confirmed`, `failed`, `unknown`, `undone`), why it is not yet sent, attempts, result |
+| `calls` | Tool or model call | observable, arguments, state, attempts, result or error |
+| `approvals` | Open request to a person | queue, case, what to show, asked time |
+| `timers` | Pending deadline | case, name, fire time |
+| `attention` | Thing an operator must resolve | kind (`unknown_effect`, `conflict`, `failed_undo`, `rejected_input`), subject, detail |
+| `logs` | Log line from a body | case, run, level, message, fields |
 
-**Reading user relations.** The prototype turns every cell a live run reads
-into a key and a `jsonb` value (`row:<relation>/<key>/<column>`), with one
-`UNION ALL` arm per relation and column, semi-joined to the keys live runs
-actually read. That keeps arranged state proportional to live reads, not to
-the size of the user's tables. The same SQL is generated natively. The user
-relations are imported like any dataflow input: through an index on the
-runtime's cluster where one exists, otherwise from persist.
+**Input references.** Every input row carries a caller-chosen `id`. Rows with
+the same `id` are one input, so a client can retry an `INSERT` safely.
 
-**Cost.** In the prototype a schema of 55 views hydrated in about 3 s on the
-emulator, and resident state grows with live cases, not with history. The
-dataflow is maintained even when no case is running. One stalled input holds
-back the frontier of every view that joins it, which delays every decision
-that depends on that view. That is inherent in deciding at a consistent
-timestamp, and it is the same behavior the prototype has under strict
-serializability.
+| Reference | A row means | Main columns |
+|---|---|---|
+| `starts` | Start a case that does not come from a case relation | id, workflow, case ID, input |
+| `events` | Deliver a named event to a case | id, workflow, case ID, name, payload |
+| `stops` | Stop a case | id, workflow, case ID |
+| `approval_responses` | A person's answer | id, approval, outcome, note, approver |
+| `commands` | An operator's instruction | id, kind (`pause`, `resume`, `resolve_conflict`, `decide_effect`), subject, choice |
 
-**Changing versions.** Adding a version that reads a new relation or column
-changes the generated SQL, so the dataflow is replaced. In the first
-implementation the driver pauses, the new dataflow hydrates, and the driver
-resumes. No state is lost, because all state is in persist. Hydrating the
-replacement beside the running dataflow and cutting over is a follow-up.
+An input the runtime cannot apply, such as an event for a case that does not
+exist, appears in `attention` as a `rejected_input` with the reason.
+
+**What this looks like in use.**
+
+```sql
+-- What is this ticket waiting on?
+SELECT status, waiting_on FROM support_cases
+WHERE workflow = 'order_exception' AND case_id = 'ticket-3';
+
+-- A reviewer's queue, and an answer.
+SELECT approval, show FROM support_approvals WHERE queue = 'refunds';
+INSERT INTO support_answers (id, approval, outcome, approver)
+VALUES ('a-881', '9a8b7c', 'approved', 'ana');
+
+-- Everything that needs an operator.
+SELECT * FROM support_attention;
+```
+
+Output tables are ordinary persisted collections. They can be indexed, joined
+with business data, used in materialized views and sunk to Kafka. The Python
+SDK's client and a future Console are thin layers over the same tables.
+
+**The journal is not a reference.** It is internal, its format is not stable,
+and nothing above exposes it.
+
+#### Dependencies
+
+A version's manifest names the relations its code reads and the case relations
+that start its cases. The runtime depends on them as a materialized view
+depends on its inputs. In the first version these must be collections that
+already exist as data: tables, source tables, materialized views, or views
+indexed on the runtime's cluster. See [Open questions](#open-questions).
+
+### The engine
+
+The engine is a set of differential dataflow programs, written in Rust in a new
+crate, `mz-workflow`, and rendered in the replica's Timely cluster. It is not
+generated SQL and it does not go through the SQL planner.
+
+**Why hand-written dataflows.** The engine's logic is fixed. It does not depend
+on the user's code, only on configuration. Writing it directly gives us:
+
+- *Typed data.* Reads and values are rows, compared natively. Nothing is
+  encoded to `jsonb` to fit a generic key-and-value shape.
+- *Configuration as data.* Workflows, actions, budgets and rollouts are input
+  collections of a fixed dataflow. Deploying a version adds rows. It does not
+  re-plan or re-render the engine.
+- *Control over state.* We choose every arrangement and share each one among
+  all the operators and lookups that need it.
+- *Operators SQL does not have,* such as stamping, and scheduling work at a
+  future timestamp.
+- *Stability.* An optimizer change cannot alter the engine's plan.
+
+What this gives up is in [Alternatives](#alternatives).
+
+**Inputs.**
+
+| Input | Source |
+|---|---|
+| Journal | The runtime's journal shard |
+| Input tables | The tables users created from input references |
+| Configuration | Manifests and rollout settings, from the catalog |
+| User relations | The relations manifests name, imported from an index on the cluster where one exists, otherwise from persist |
+
+All are on the `EpochMilliseconds` timeline.
+
+**Programs.** The engine is organized as layers. Each reads only the layers
+above it.
+
+| Program | Computes | Notes |
+|---|---|---|
+| **Cases** | Which cases exist: rows of case relations, explicit starts, children of existing cases, and cases derived for undos | Recursive (`iterate`): a child exists while a case that declares it exists |
+| **Ownership** | Each case's newest accepted run, its latest run, and the declarations it owns between them | |
+| **Current values** | The current value of every key some live run reads | Row keys are a semi-join of user relations against live reads, so state is proportional to what is read, not to the size of the user's tables. Timer keys become present at their fire time |
+| **Validity** | Which runs have a read that no longer matches | The join of recorded reads with current values |
+| **Settlement** | Which runs and scopes can be accepted, and which cases are fully decided | Recursive: a parent is settled when its children are |
+| **Gate** | Each effect's state, who holds each business key, conflicts, budgets, and which effects are admissible | Settle windows and budget windows are time-based |
+| **Orphans** | Confirmed effects no case owns, and whether each undo may proceed | Recursive: an undo waits for every case that asked for its target |
+| **Agenda** | The work for the driver, below | |
+| **Retirement** | Journal records that no program can ever read again | See [continuous maintenance](#continuous-maintenance) |
+| **Exports** | The output references | Rendered only for references that have tables |
+
+**The agenda.** These collections are the engine's instructions to the driver.
+
+| Agenda | An item means |
+|---|---|
+| `due` | Run this case's body |
+| `open_calls` | This tool or model call has no answer |
+| `acceptable` | This run or scope can be accepted |
+| `eligible` | This effect is admissible and its business key is free |
+| `commit_due` | A promised effect's time has come |
+| `stay_changes` | A row entered, left or returned to a case relation |
+| `inbox` | An input row has not been recorded yet |
+| `retirable` | These journal records can be retracted |
+
+**Time.** Deadlines, settle windows, budget windows and retention all depend on
+time. The engine handles them the way Materialize's temporal filters do: a
+record that becomes relevant at time `T` is introduced into the downstream
+collection at timestamp `T`, so a timer firing is an ordinary update at its
+instant. No scheduler process exists.
+
+**Changing the set of imported relations.** Adding a version whose code reads a
+relation the engine does not yet import changes the dataflow's inputs. In the
+first implementation the driver pauses, the engine is rendered again and
+hydrates from persist, and the driver resumes. No state is lost. Rendering the
+replacement beside the running engine and cutting over is a follow-up. Every
+other change to configuration is data and takes effect without a restart.
+
+**Running on every replica.** The engine runs on every replica of the cluster,
+like an index. A standby replica is therefore hydrated and can take over
+without rebuilding state.
 
 ### The journal
 
-**One shard, one writer.** Every row the driver writes goes into a single
-persist shard per runtime, the *journal*. Each of the prototype's
-runtime-written tables (`runs`, `intents`, `accepted`, `declared`, `requests`,
-`results`, `outbox`, `seals`, `stays`, `commitments`, `logs`) becomes a view
-that selects its rows from the journal by a tag column.
+**One shard, one writer.** Everything the driver records goes into a single
+persist shard per runtime. Each record has a kind: run, read, declaration,
+acceptance, request, result, effect transition, stay, ingested input, log,
+leader.
 
-The reason is atomicity. Recording a run writes rows to five tables that must
-become visible together. Persist's unit of atomicity is the shard. Atomic
-writes across shards are txn-wal's job, and only `environmentd` drives txn-wal
-today. Writing a registered table shard from `clusterd` is undefined behavior
-by txn-wal's own warning. A single shard gives the driver an atomic multi-table
-write with one `compare_and_append` and no new machinery.
+One shard, because recording a run writes its reads and its declarations with
+it, and they must become visible together. Persist's unit of atomicity is the
+shard. Atomic writes across shards are txn-wal's job, only `environmentd`
+drives txn-wal, and writing a table's shard from `clusterd` is undefined
+behavior by txn-wal's own warning. A single shard gives the driver an atomic
+write of any mix of records with one `compare_and_append`.
 
 **The append is the fence.** `compare_and_append` succeeds only when the
-caller's expected upper is the shard's upper, and it linearizes all writers. So
-a driver that appends successfully has seen every row written before its own.
-On activation a driver appends a `leader` row carrying a new epoch. Any driver
-whose append fails with an upper mismatch reads forward, finds a higher epoch,
-and stops. A deposed driver can therefore never record anything after its
-successor's first write, whatever answers it still receives from workers. This
-is the fence the prototype lacks.
+caller's expected upper equals the shard's upper, and it linearizes all
+writers. A driver whose append succeeds has therefore seen every record written
+before its own. When a driver becomes active it appends a `leader` record with
+a new epoch. A driver whose append fails reads forward, finds a higher epoch
+than its own, and stops. A deposed driver can never record anything after its
+successor's first write, whatever answers it still receives from workers.
 
-**Stamps are write timestamps.** Each append happens at one timestamp `t`,
-chosen as the larger of the shard's upper and the current wall clock, and moves
-the upper to `t + 1`. Every row in the append carries `t` as its `at` stamp.
-Three properties the prototype has to assume or work around then hold by
-construction.
+**Stamps are write timestamps.** Each append happens at one timestamp, the
+larger of the shard's upper and the wall clock, and advances the upper past it.
+Every record in the append carries that timestamp as its stamp. Three useful
+properties follow.
 
-- Stamps are in commit order (the model's assumption H6), because one fenced
-  writer assigns them from the shard's own upper.
-- Two appends never share a stamp. The prototype tie-breaks rows written in the
-  same millisecond.
-- The driver knows the timestamp of its own write, so "recheck strictly after
-  the record" means waiting for the dataflow's frontier to pass `t`.
+- Stamps are in commit order, because one fenced writer takes them from the
+  shard's own upper.
+- Two appends never share a stamp.
+- The driver knows the timestamp of its own write. "Check strictly after it was
+  recorded" means waiting for the engine's frontier to pass that timestamp.
 
-**Group commit.** The driver batches the writes of all handlers that are ready
-into one append. Within one append, no rule may need an order between two
-rows. The prototype already serializes the handlers where order matters, one
-per case for acceptance and one per business key at the gate, and each waits
-for its write to be durable before its next step. The implementation must keep
-that property, and the specification work below must confirm it.
+**Group commit.** The driver batches whatever its handlers have ready into one
+append. No rule may depend on an order between two records of one append. The
+driver enforces this by running at most one handler per case for acceptance and
+one per business key at the gate, each waiting for its write to be durable
+before its next step.
 
-**Keeping time moving.** The engine's views contain temporal filters and join
-the journal with the input tables. If the journal's upper stood still, the
-dataflow's frontier would too, and no timer would fire. The active driver
-therefore advances the journal's upper at least once per tick (one second by
-default, as sources do) with an empty append.
+**Keeping time moving.** The engine's frontier cannot pass the journal's upper.
+If the upper stood still, no timer would fire and no input would be seen. The
+active driver advances it at least once per tick, one second by default, with
+an empty append, as sources do.
 
-**Deletion and archiving.** The prototype's maintenance deletes rows no view
-reads and moves the rows of finished cases to archive tables. Natively the
-driver retracts those rows from the journal, so persist compaction reclaims
-them and rehydration cost stays proportional to live state. Rows of archived
-cases are first appended to a second shard, the *archive*, which no engine
-view reads and which users can query. A crash between the two writes can leave
-a row in both. The archive is keyed, so a reader can deduplicate.
+**Inputs enter through the journal.** An input row written by a user has no
+trustworthy stamp: the engine could see when it arrived, but that knowledge
+would be lost when a replica rehydrates. The `inbox` agenda lists input rows
+not yet recorded, and the driver appends an *ingested input* record for each.
+The engine's rules read the ingested record, with its stamp, never the input
+table directly. This gives inputs commit-ordered stamps, makes `id` the
+deduplication key, and is where an input is validated and possibly rejected. It
+costs one append of delay per input.
 
-**Input tables stay tables.** Applications write them with `INSERT`, through
-the coordinator's group commit like any table. Their rows are stamped by the
-writer as in the prototype. See [Open questions](#open-questions) for a
-stricter alternative.
+### Continuous maintenance
+
+Without maintenance the journal would grow with history. The engine computes
+what can be forgotten as one more dataflow, so there is no periodic job and no
+pause.
+
+The **retirement** program derives the set of journal records that no program
+can ever read again:
+
+- records of a run that a later run of the same case has superseded and that no
+  owned declaration depends on,
+- a result that a newer result for the same call has replaced,
+- reads of a part of a case whose outcome is fixed,
+- every record of a case that has ended, is fully decided (no effect in flight,
+  no undo outstanding, all children ended), and whose retention has elapsed.
+
+The driver takes items from the `retirable` agenda and retracts those records
+in its ordinary appends, at a bounded rate. Persist compaction then reclaims
+the space, and the engine's own arrangements shrink as the retractions flow
+through.
+
+Two properties make this safe.
+
+- *Retirability is monotone.* Once a record is retirable it stays retirable, so
+  a retraction computed at one timestamp is still correct when it is written
+  later. The implementation must uphold this for every rule above, and tests
+  must check it.
+- *Retraction goes through the fence.* Only the active driver retracts.
+
+One thing is kept on purpose. A confirmed effect leaves a single small record
+for its business key after everything else about it is retired, so the same
+effect can never be admitted twice. See [Open questions](#open-questions).
+
+Output tables follow the same retention: a finished case's rows are retracted
+from `cases`, `runs` and the others when the case is retired. Users who want
+history for longer keep it the way they keep any history in Materialize, with a
+sink or their own table.
+
+### Output tables
+
+Each output reference is a collection the engine derives from the journal and
+its other inputs. For each reference that has at least one table, the engine
+renders an export that writes the collection to the table's shard with the
+self-correcting persist sink that materialized views use.
+
+- Exports are deterministic functions of persisted inputs at each timestamp. So
+  every replica may write them, concurrent writers converge as they do for
+  materialized views, and two output tables read at one timestamp are
+  consistent with each other.
+- An export is a small dataflow that imports the engine's arrangements. Creating
+  or dropping a table adds or removes one without touching the engine.
+- Exports obey read-only mode like any persist sink.
+
+Information about connected workers is not deterministic, so it is not an
+output reference. It is in `mz_internal`. See
+[Observability](#observability-and-autoscaling).
 
 ### The driver
 
-The driver is the prototype's runtime, moved into `clusterd` and rewritten in
-Rust. It lives in the `mz-workflow` crate and is hosted by the compute worker
-loop. Its structure follows the prototype: six loops, each fed by one view,
-each with bounded concurrency and one handler in flight per key.
+The driver is a component of `clusterd`, in the `mz-workflow` crate, hosted
+beside the engine. It runs one loop per agenda, each with bounded concurrency
+and at most one handler in flight per key.
 
-**How it reads.** The prototype uses `SUBSCRIBE` for liveness and separate
-point reads for every decision. The driver uses the in-process equivalents of
-both, which compute already has.
+**How it reads.** The driver uses the engine in two ways.
 
-- *Agenda updates.* A sink operator on each of the six agenda views delivers
-  updates and frontier progress to the driver, as a subscribe sink would, with
-  no SQL session in between. The sink routes all rows to one worker, as the
-  [Prometheus sink](20260708_prometheus_cluster_metrics.md) does.
-- *Point reads.* The driver looks keys up in the dataflow's index arrangements
-  (`current`, `sealable`, `eligible`, `key_holders` and the others the
-  prototype point-reads) at a timestamp it chooses, the way a peek does.
+- *Agenda updates* arrive in process with frontier progress, the way a
+  subscribe sink delivers them, routed to one worker thread.
+- *Lookups* read the engine's arrangements at a timestamp the driver chooses.
+  The Timely worker that owns a key answers, the way peeks are served.
 
-**An invocation.** For a due case the driver picks `read_at`, the newest
-timestamp the `current` index is complete for, and holds back logical
-compaction of the arrangements it reads at `read_at`. It sends a worker the
-case's snapshot, answers the worker's requests for further keys at the same
-`read_at`, and releases the hold when the worker answers. It verifies the
-response, then records the run in the next journal append. If an input changed
-in between, the recorded run is already stale when it lands, and the case is
-due again. This is the prototype's behavior, minus two SQL transactions.
+Agenda updates are for liveness only. A handler takes each decision from a
+lookup of its own, so a stale agenda item causes no write.
 
-The hold is on arrangements in the replica's memory, and it is bounded: after
-`max_hold` (5 s in the prototype) the driver abandons the invocation and
-starts again at a fresh `read_at` with the keys learned so far. A slow worker
-therefore cannot hold compaction back indefinitely.
+**Running a body.**
 
-**What does not change.** The Sealer's reserve, recheck and seal sequence, the
-gate's `admitted`, recheck and `attempting` sequence, the retry and idempotency
-rules, the periodic sweep for effects stuck in `attempting`, and maintenance
-all move as they are. The first version is a port, so that the specification
-and the prototype's tests keep describing it.
+1. The driver picks `read_at`, the newest timestamp the engine is complete for,
+   and holds back compaction of the arrangements it will read at `read_at`.
+2. It sends a worker the case, the reason it is due, and a snapshot: the values
+   at `read_at` of the keys the case's previous run read.
+3. The body runs. When it reads a key the snapshot lacks, the worker asks for
+   it, the driver looks it up at the same `read_at`, and the body continues.
+4. The worker answers with the outcome, the keys the body read, and what it
+   declared. It does not send back values. The driver records the values it
+   sent, so the journal holds exactly what the engine held.
+5. The driver verifies the answer (below), releases the hold, and records the
+   run in its next append.
 
-**Simplifications this enables, deferred.**
+If an input changed between `read_at` and the append, the recorded read
+already fails to match. The run lands stale and the case is due again. The
+window does not need closing.
 
-- *Reservations.* The prototype writes a reservation row, rechecks, then writes
-  the real row, because two SQL writers could otherwise both pass a check.
-  With one fenced writer, a driver that reads a view at a frontier covering the
-  journal's upper `u` and then appends with expected upper `u` knows no journal
-  write intervened. That is the critical section optimistic concurrency
-  control asks for. It would remove a write and a pass through the dataflow
-  from every acceptance and every admission. It changes the model, so it needs
-  the specification updated and rechecked first.
-- *Owners.* The prototype stamps rows with a per-process owner so several
-  runtimes can coexist. The epoch replaces it.
+The hold is on arrangements in the replica's memory, and it is bounded. After a
+limit (5 s by default) the driver abandons the invocation and starts again at a
+fresh `read_at` with the keys learned so far.
+
+**Verification.** A worker computes the identity of each call, effect and part
+of a case it declares, as a hash over canonical JSON (RFC 8785), because only
+user code sees their full content. The driver recomputes each identity from
+the answer and rejects a mismatch. It also rejects an answer that claims to
+have read a key the driver never sent. A rejected answer records nothing.
+
+**Answering calls.** For an open call the driver has a worker run the
+observable, retries by the observable's policy, and records the result or the
+final error. A model runs inside the worker, so Materialize holds no model
+credentials.
+
+**Accepting.** For an acceptable run the driver waits for the engine's frontier
+to pass the run's stamp, looks up whether it is still acceptable, and records
+the acceptance.
+
+**The gate.** For an eligible effect the handler of its business key looks up
+that it is still admissible, records `attempting`, and only after that record
+is durable sends the effect to a worker. It then records the outcome by the
+table in [Concepts](#how-a-case-progresses). A periodic sweep finds effects
+left in `attempting` with no handler, which is what a crash leaves, and treats
+each as an unanswered send.
+
+**Ingesting and retiring** are the two loops described under the journal and
+maintenance.
+
+**Recovery.** The driver has no recovery path of its own. After a restart or a
+failover the agenda says what is due, open, acceptable and eligible. An
+invocation that was in flight recorded nothing, so its case is still due. A
+call that was in flight is still open.
 
 ### Workers and the protocol
 
-User code runs in *workers*: processes the customer runs, built with the SDK,
-that hold a long-lived connection to the driver and receive tasks. This is how
-Temporal, LittleHorse, Zeebe and Inngest Connect work, and it removes the need
-for any inbound networking into the customer's environment. The full
-specification is `docs/protocol-v2.md` in the prototype repository, which moves
-into this repository with the implementation. In outline:
+A **worker** is a process the customer runs, built with the SDK, hosting the
+bodies, observables and actions of one code version. It opens a long-lived
+connection to the driver and receives tasks. Temporal, LittleHorse, Zeebe and
+Inngest Connect work this way. It means no inbound networking into the
+customer's environment, natural backpressure, and scaling by adding processes.
 
-- **Register.** A worker presents a ticket (below), the runtime version it was
-  built for, a digest of that version's manifest, and which kinds of work it
-  takes: `invoke`, `observe`, `act`. The driver refuses a digest that does not
-  match the deployed version. A worker cannot change declarations by
+**Messages.**
+
+| Direction | Message | Purpose |
+|---|---|---|
+| Worker → driver | `Register` | First message: ticket, code version, digest of that version's manifest, kinds of work taken (`invoke`, `observe`, `act`) |
+| Driver → worker | `Registered` or `Refused` | Accept, or refuse with a reason: bad ticket, unknown version, digest mismatch, not the active replica, read-only |
+| Worker → driver | `Credit` | Grant capacity for N more tasks of a kind |
+| Driver → worker | `Task` | One unit of work with a deadline: run a body, run an observable, or perform an effect |
+| Worker → driver | `Need` | A running body read keys its snapshot lacks |
+| Driver → worker | `Values` | Those keys' values at the task's `read_at` |
+| Worker → driver | `Heartbeat` | The task is still making progress. Renews its lease |
+| Worker → driver | `Result` | The task's outcome |
+| Driver → worker | `Cancel` | Stop a body or an observation. Never an effect |
+| Either | `Drain`, `Closing` | Stop taking work, finish what is in flight, close |
+
+**Rules.**
+
+- *Declarations are fixed by DDL.* A worker proves with the digest that it was
+  built against the deployed version. It cannot change declarations by
   connecting.
-- **Credits.** The worker grants credits per kind. The driver never has more
-  tasks outstanding on a connection than credits granted. This is the worker's
-  statement of capacity and the only flow control.
-- **Tasks.** Each task has a lease, renewed by heartbeats, so a model call that
-  takes minutes stays alive and one that hangs is reclaimed.
-- **Invocation as a conversation.** When a body reads a key its snapshot lacks,
-  the worker asks for it on the connection and the body waits. The prototype
-  reruns the body from the top with a larger snapshot. The body still sees only
-  values at one `read_at`, so the model is unaffected.
-- **Loss.** A lost connection loses no decision. An invocation recorded
-  nothing, so the case is still due. An observation is safe to repeat. An
-  effect in flight follows the model's rule for a lost response: retry with the
-  same idempotency key inside the action's window when the action is
-  idempotent, otherwise mark it `unknown` for an operator. A worker that
-  finished an effect but lost its connection may deliver the result when it
-  reconnects within a grace period.
-- **Payloads.** Requests and responses keep the version 1 JSON encoding
-  exactly, including exact decimal text and the canonical hashing of
-  identities. The driver recomputes every identity a worker reports and
-  rejects a mismatch. The conformance vectors carry over, and the driver's Rust
-  implementation of the hashing must pass them.
+- *Credits bound work.* The driver never has more tasks outstanding on a
+  connection than the worker granted. This is the worker's statement of
+  capacity and the only flow control.
+- *Leases.* A task whose lease lapses is treated as lost, whether or not the
+  connection is open. A model call that takes minutes heartbeats and lives. One
+  that hangs is reclaimed.
+- *Routing.* A case's body goes to a worker registered for the version its
+  rollout assigns. An observable or action goes to any worker whose version
+  declares it. Work with no eligible worker waits. That is not an error, and it
+  is what the backlog relation counts.
+- *Payloads* are JSON inside a binary envelope. Numbers keep their exact
+  decimal text end to end, so a `numeric` loses no digits.
 
-**Routing work.** A case's invocations go to workers registered for the version
-its rollout assigns. Observations and effects go to any worker whose version
-declares that name. Work with no eligible worker waits in its view. It is not
-an error, and it is what the backlog relation counts.
+**When a connection is lost.**
+
+| In flight | What the driver does |
+|---|---|
+| A body | Nothing was recorded. The case is still due and goes to another worker |
+| An observation | It is safe to repeat. Counted as a failed attempt and sent again |
+| An effect | Waits a short grace period. A worker that finished the effect but lost its connection may deliver the result when it reconnects. After that it is an unanswered send, handled by the gate's table |
+
+The protocol's full specification, with message schemas and conformance
+vectors for the identity hashes, is a deliverable of this work and lives beside
+the `mz-workflow` crate.
 
 ### Networking: through balancerd, directly to the replica
 
 Workers connect to the active replica. `environmentd` is not on the data path.
-Its only role is to authenticate the worker and hand it a ticket.
+Its only role is to authenticate a worker and hand it a ticket.
 
 ```mermaid
 sequenceDiagram
@@ -483,10 +686,10 @@ sequenceDiagram
     participant E as environmentd
     participant B as balancerd
     participant C as clusterd (active replica)
-    W->>E: POST /api/workflows/tickets (authenticated as a role)
+    W->>E: Request a ticket (authenticated as a role)
     E-->>W: ticket, hostname, expiry
-    W->>B: TLS, SNI = runtime hostname
-    B->>C: relay to the runtime's worker port
+    W->>B: TLS, SNI = the runtime's hostname
+    B->>C: relay to the worker port
     W->>C: Register(ticket, version, digest, kinds)
     C-->>W: Registered
     loop
@@ -496,96 +699,90 @@ sequenceDiagram
     end
 ```
 
-This is new ground. Today balancerd routes only to `environmentd`, `clusterd`
-has no externally reachable listener, no TLS and no authentication, and
-`environmentd` validates tokens but issues none. The pieces we need:
+This is new ground. Today balancerd routes only to `environmentd`. `clusterd`
+has no externally reachable listener, no TLS and no authentication.
+`environmentd` validates tokens but issues none. The pieces needed:
 
 1. **A worker listener in `clusterd`.** One new port per replica process,
-   served only while a driver on that process is active.
-2. **A stable address per runtime.** Replica service names include the replica
+   serving only while a driver in that process is active.
+2. **A stable address per runtime.** Replica service names contain the replica
    and the deploy generation, so they change on failover and on upgrade. The
    controller maintains one service per runtime that points at the active
    replica's worker port and repoints it when the active replica changes. The
    orchestrator interface gains the call to do so.
-3. **A route in balancerd.** Balancerd's HTTPS path already resolves a target
-   from the SNI name, terminates TLS, optionally re-encrypts to the backend,
-   and relays bytes without parsing them. We add a route class for runtime
-   hostnames that resolves to the runtime's service. Its tenant extraction,
-   which today assumes the target is `environmentd`, is extended for the new
-   name.
+3. **A route in balancerd.** Balancerd's HTTPS path already picks a target from
+   the SNI name, terminates TLS, optionally re-encrypts to the backend, and
+   relays bytes without parsing them. We add a class of hostname that resolves
+   to a runtime's service. Its tenant extraction, which today assumes the
+   target is `environmentd`, is extended for the new name.
 4. **Tickets.** `environmentd` gains an endpoint that issues a short-lived
-   signed ticket to an authenticated role that holds the privileges below. The
+   signed ticket to an authenticated role holding the privileges below. The
    ticket names the role, the runtime, the version and an expiry. The signing
    key is generated per runtime and stored as an internal secret, which
-   `clusterd` reads through the secrets reader it already has for connections.
-   The driver verifies the ticket at registration and again on renewal.
-5. **Transport.** The protocol's messages are protobuf and frame over any
-   ordered byte stream. Balancerd's relay does no HTTP/2 negotiation today, so
-   gRPC would need ALPN support added on both hops. A WebSocket over HTTP/1.1
-   passes through the existing relay unchanged and is also what survives
-   corporate proxies. We propose WebSocket with binary protobuf frames for the
-   first version. See [Open questions](#open-questions).
+   `clusterd` reads with the secrets reader it already has for connections. The
+   driver verifies the ticket at registration and on each renewal.
+5. **Transport.** Balancerd's relay does no HTTP/2 negotiation today, so gRPC
+   would need ALPN support added on both hops. A WebSocket over HTTP/1.1 passes
+   through the existing relay unchanged and also survives corporate proxies. We
+   propose WebSocket with binary protobuf frames for the first version. See
+   [Open questions](#open-questions).
 
-In the emulator and in self-managed deployments without balancerd, a worker
-connects to the replica's worker port directly, with the same ticket.
+In the emulator, and in self-managed deployments without balancerd, a worker
+connects to the replica's worker port directly with the same ticket.
 
 ### Single writer, failover and upgrades
 
-**One active driver.** Every replica renders the engine dataflow, and one
-replica's driver is active. The compute controller chooses it the way the
-storage controller already schedules sinks and single-replica sources: the
-replica with the lowest ID, moving only when that replica goes away. The
-controller's choice provides liveness and stability. The journal's epoch
-provides safety. If the controller is wrong, or two controllers disagree, the
-epoch still admits one writer.
+**One active driver.** Every replica runs the engine. One replica's driver is
+active. The controller chooses it the way the storage controller already
+schedules sinks and single-replica sources: the replica with the lowest ID,
+moving only when that replica goes away. The controller's choice gives
+stability and liveness. The journal's epoch gives safety. If the controller is
+wrong, or two controllers disagree, the epoch still admits one writer.
 
-**Activation.** A newly active driver waits for its dataflow to reflect the
-journal up to its upper, appends its `leader` row, and starts its loops. There
-is no separate recovery path, as in the prototype: the views say what is due,
-open, eligible and sealable. An effect whose `attempting` row has no outcome
-is uncertain and follows the model's rule for one. Workers that were connected
-to the old replica are disconnected, fetch nothing new, and reconnect to the
-same hostname.
+**Activation.** A newly active driver waits until its engine reflects the
+journal up to its upper, appends its `leader` record, and starts its loops.
+Workers connected to the old replica are disconnected and reconnect to the same
+hostname.
 
 **Read-only mode.** During a zero-downtime upgrade the new generation's
-replicas start read-only and hydrate. A driver is a writer and an actor on
-external systems, so it does nothing while read-only: no appends, no listener,
-no tasks. The compute protocol's per-collection `AllowWrites` for the journal
-is what lets a driver activate. The old generation keeps serving until cutover.
-At cutover the new driver's first append fences the old one. Effects the old
-driver had in flight are resolved by the new one as after any failover.
+replicas start read-only and hydrate. A driver writes and acts on external
+systems, so while read-only it does nothing: no appends, no listener, no tasks.
+It may activate only once the controller allows writes to the journal, as for
+any persist sink. The old generation serves until cutover. At cutover the new
+driver's first append fences the old one.
 
-**Effects across a failover.** The guarantee is the model's, unchanged: an
-effect is sent again only with the same idempotency key and only inside the
-window its action declares, and otherwise it becomes `unknown`. Failover does
-not add a way to send twice. It does make the existing uncertain case more
-frequent than "the one runtime crashed" did, which is why delivering a
-finished effect's result on reconnect is part of the protocol.
+**Effects across a failover.** An effect the old driver had in flight is, to
+the new driver, an `attempting` record with no outcome. The gate's rule for an
+unanswered send applies: send again with the same idempotency key if the action
+is idempotent and its window is open, otherwise mark it `unknown`. Failover
+adds no way to send twice. It does make the uncertain case more frequent than a
+crash alone would, which is why a worker may deliver a finished effect's result
+on reconnect.
 
 ### Security
 
 - **No user code in Materialize.** `clusterd` holds persist credentials for the
-  whole environment. Embedding user code there would let it bypass RBAC and
-  corrupt any shard, and a user's crash or memory use would take the replica
-  down. Workers hold their own credentials for models and external systems.
-  Materialize never sees them.
+  whole environment. User code there could bypass RBAC and corrupt any shard,
+  and its crashes and memory use would take the replica down. Workers hold
+  their own credentials for models and external systems. Materialize never
+  sees them.
 - **Privileges.**
 
   | Operation | Privilege |
   |---|---|
-  | Create a runtime | `CREATE` on the schema's database and on the cluster |
+  | Create a runtime | `CREATE` on the schema and on the cluster |
   | Add a version | Ownership of the runtime, and `SELECT` on every relation the manifest reads |
+  | Create a table from a runtime | Ownership of the runtime, and `CREATE` on the table's schema |
   | Serve as a worker | `USAGE` on the runtime, and `SELECT` on every relation the version's manifest reads |
-  | Start cases, send events, answer approvals, operate | `INSERT` on the matching input table |
-  | Read state | `SELECT` on the relation |
+  | Read an output table, write an input table | `SELECT` or `INSERT` on that table |
 
   A worker receives rows of the relations its workflows read. Requiring
   `SELECT` on them keeps registering as a worker from being a way around table
   privileges.
-- **Revocation.** Tickets are short lived (15 minutes). The controller also
-  tells the driver when a relevant privilege is revoked, and the driver closes
-  connections whose ticket predates the revocation.
-- **Surface.** The worker listener accepts only the protocol's messages, from
+- **Revocation.** Tickets live 15 minutes. The controller also tells the driver
+  when a relevant privilege is revoked, and the driver closes connections whose
+  ticket predates the revocation.
+- **Surface.** The worker listener accepts only protocol messages, only from
   holders of a valid ticket, and only on a replica with an active driver.
 
 ### Observability and autoscaling
@@ -594,183 +791,213 @@ New relations in `mz_internal`:
 
 | Relation | Contents |
 |---|---|
-| `mz_workflow_runtimes` | Runtime, cluster, schema, active replica, epoch, status |
+| `mz_workflow_runtimes` | Runtime, cluster, active replica, epoch, status |
 | `mz_workflow_versions` | Runtime, version, manifest digest, rollout state, cases assigned |
-| `mz_workflow_workers` | Runtime, connection, role, version, kinds, credits, in-flight tasks, connected since |
+| `mz_workflow_tables` | Runtime, table, reference, direction |
+| `mz_workflow_workers` | Runtime, connection, role, version, kinds, credits, tasks in flight, connected since |
 | `mz_workflow_backlog` | Runtime, version, kind, actionable count, age of the oldest |
 | `mz_workflow_runtime_statuses` | Status history, as sources and sinks have |
 
 `mz_workflow_backlog` counts only work a worker could take now. It excludes
 cases waiting on a future timer, work in retry backoff, and work held by a
 pause, a conflict or an operator. Otherwise a failing downstream system would
-grow the backlog and an autoscaler would add workers that can only fail
-faster. Because Materialize speaks pgwire, a customer can point a standard
-query-based autoscaler such as KEDA's PostgreSQL scaler at this relation with
-no code from us. The same numbers are exported as Prometheus metrics.
+grow the backlog and an autoscaler would add workers that can only fail faster.
+Because Materialize speaks pgwire, a customer can point a query-based
+autoscaler such as KEDA's PostgreSQL scaler at this relation with no code from
+us. The same numbers are exported as Prometheus metrics.
 
-The driver also exports metrics for append latency, agenda lag, invocations,
-time holding a read timestamp, tasks by outcome, and protocol violations.
-Tracing spans carry the invocation ID across the driver and the worker.
+The engine's dataflows appear in the existing compute introspection relations.
+The driver exports metrics for append latency, agenda lag, journal size,
+retirement rate, invocations, time holding a read timestamp, tasks by outcome,
+and rejected answers. Tracing spans carry an invocation's ID across the driver
+and the worker.
 
 ### Testing
 
-- **The prototype's engine tests** run against the native runtime through the
-  same SDK and are the acceptance suite for "the model is unchanged".
-- **The specification.** The TLA+ model gains the fence and group commit: one
-  writer per epoch, appends that carry several rows at one stamp, and a
-  deposed writer that may still receive answers. TLC rechecks safety and
-  liveness at the bounds used today.
-- **Conformance.** The Rust hashing and verification must pass
-  `docs/conformance/vectors.json`.
-- **Failure injection** in mzcompose: kill the active replica while an effect
-  is in flight, partition a worker, restart `environmentd`, and run a
-  zero-downtime upgrade with cases in every state. Each asserts no effect is
-  sent outside its declared window and no decision is lost.
-- **Platform checks** for runtimes surviving restarts and upgrades, and a
-  parallel-workload action that creates, alters and drops runtimes under
-  concurrent DDL.
-- **A test worker** driven from testdrive, so SQL-level tests can script a
-  worker's answers.
+Hand-written dataflows have no SQL text to read against a specification, so
+testing carries more weight here.
+
+- **A specification.** The execution model is written down as rules and as a
+  TLA+ specification, checked by TLC for safety and liveness. It includes the
+  fence, group commit, a deposed writer that still receives answers, and
+  monotone retirement.
+- **A reference engine in SQL.** Each engine program has a SQL view that states
+  the same logic. In tests, both run over the same recorded journals and their
+  outputs are compared at every timestamp. The SQL is a test oracle only and
+  never ships in the product path.
+- **Model-based and property tests** generate journals and input changes and
+  check the model's invariants on the engine's outputs: one writer per business
+  key, nothing admitted for a case whose decision does not stand, nothing
+  retired that is later read.
+- **Conformance vectors** for the identity hashes, shared with every SDK.
+- **Failure injection** in mzcompose: kill the active replica with an effect in
+  flight, partition a worker, restart `environmentd`, run a zero-downtime
+  upgrade with cases in every state. Each asserts that no effect is sent
+  outside its declared window and no decision is lost.
+- **Platform checks** for runtimes and their tables surviving restarts and
+  upgrades, and a parallel-workload action that creates, alters and drops
+  runtimes and tables under concurrent DDL.
+- **A scripted worker** for testdrive, so SQL-level tests can play a worker's
+  answers.
 
 ### Delivery
 
 | Phase | Scope | Exit |
 |---|---|---|
-| 1 | `mz-workflow` crate: view generator and templates. Catalog object, schema and input tables. Journal with epoch fence. Driver with all six loops. Worker listener reached directly, in the emulator. Single-replica clusters only. | The prototype's engine tests pass against it |
-| 2 | Tickets, privileges, balancerd route and per-runtime service. `mz_internal` relations and metrics. Read-only mode. | Workers connect in a cloud environment. Upgrade tests pass |
+| 1 | `mz-workflow` crate: engine programs, journal with fence, driver with all loops, retirement. Catalog object, versions, tables from a runtime. Worker listener reached directly, in the emulator. Single-replica clusters. | The reference-engine comparison and the example applications pass |
+| 2 | Tickets, privileges, balancerd route, per-runtime service. `mz_internal` relations and metrics. Read-only mode. | Workers connect in a cloud environment. Upgrade tests pass |
 | 3 | Multi-replica clusters with controller-driven activation and failover. | Failure-injection suite passes |
-| 4 | Follow-ups: dataflow replacement without a pause, the reservation simplification, push transport, further SDKs. | |
-
-The Python SDK's user-facing API does not change. Its HTTP endpoint is
-replaced by the worker client.
+| 4 | Follow-ups: engine replacement without a pause, pushing work to serverless targets, further SDKs. | |
 
 ## Minimal Viable Prototype
 
-The `mz-agents` repository is the prototype. It runs against an unmodified
-Materialize and includes ten example applications, a user guide, the TLA+
-specification and Lean proofs, and comparisons of the same scenarios in
-Temporal, Restate and DBOS.
+A prototype of the execution model exists as a separate project. It runs
+against an unmodified Materialize. Its engine is about 95 SQL views over about
+20 tables, and an external Python process subscribes to those views, inserts
+rows, and calls user code over HTTP. It includes ten example applications, a
+TLA+ specification, and comparisons of the same scenarios in Temporal, Restate
+and DBOS.
 
-What it validated:
+**What it showed.**
 
-- The execution model, including withdrawal and compensation, expressed
-  entirely as SQL views that Materialize maintains.
-- That an ordinary async function with no ordering rules and no versioning API
-  is a workable programming model for this class of process.
-- That a model-driven agent, LangChain, the OpenAI Agents SDK and MCP tools can
-  run inside a body.
+- The execution model works end to end, including withdrawal and undo.
+- An ordinary async function with no ordering rules is a workable programming
+  model for this class of process.
+- Model-driven agents and common agent frameworks can run inside a body.
+- Engine state can be kept proportional to live work.
 
-What it did not validate, and what this design therefore carries as risk:
+**What it showed about building this outside the database.**
 
-- Anything about workers dialing in. Version 2 of the protocol is a draft with
-  no implementation.
-- Performance at scale. Its numbers are from the emulator, at hundreds of
-  cases.
-- Operation with more than one runtime, failover or upgrades.
+- Nothing fences a second runtime, and there is no failover.
+- SQL is the wrong interface for the runtime's own work. Reads and writes
+  cannot share a transaction, a writer cannot learn its commit timestamp, and
+  `mz_now()` is not allowed in a write. Each gap needed a workaround that costs
+  a round trip.
+- A step costs roughly 0.3 to 0.5 s on the emulator: two commits of 35 to 70 ms
+  each, a fresh read after a write of 50 to 110 ms, and a subscription tick.
+- Maintenance is a periodic job of deletes.
 
-A reasonable next prototype is phase 1 cut down to one loop: the journal, the
-fence, and the Invoker against a hand-written worker, to measure the cost of a
-step when the SQL session is gone.
+**What it did not show,** and what this design therefore carries as risk:
+
+- Anything about workers connecting in. That protocol has a draft and no
+  implementation.
+- The engine as hand-written dataflows.
+- Performance beyond hundreds of cases.
+- Failover and upgrades.
+
+The prototype's SQL views are the starting point for the reference engine used
+in testing.
+
+A good next prototype is a thin slice of phase 1: the journal with its fence,
+the Validity and Agenda programs, and the body-running loop against a scripted
+worker. It would measure what a step costs once the SQL session is gone, and
+test whether the dataflows are as tractable to write as we expect.
 
 ## Alternatives
 
-**Keep the runtime external and improve SQL.** Add what the prototype lacked:
-a way to learn a write's commit timestamp, `mz_now()` in writes, a lease
-primitive for fencing. Each is useful on its own. It leaves the customer
-operating a stateful process, leaves the latency of SQL sessions in every
-step, and leaves fencing to be assembled from parts by each client. It is the
-right fallback if this design is judged too large.
+**Express the engine as SQL views.** Generate the engine's SQL from manifests
+and run it through the planner as ordinary views and indexes. This is what the
+prototype does. Its strengths are real: the logic is readable, `EXPLAIN` works
+on it, and a model change is a SQL change that can be checked against a
+specification line by line. We chose dataflows because the engine's logic is
+fixed and worth specializing. SQL forces a generic key-and-value encoding of
+user data, re-plans the engine on each deploy, exposes about a hundred internal
+views in the catalog, cannot stamp or ingest, and leaves maintenance as a
+separate job. We keep the SQL as a test oracle, which preserves most of its
+value as a specification.
 
-**Embed user code in `clusterd`.** Python through an embedded interpreter is
-ruled out by the security argument above and by its effect on Timely workers.
-WebAssembly is a serious option for workflow bodies specifically: they are
-pure, deterministic and need no network, which is what a sandbox with no
-ambient authority provides, and embedding them would remove a network round
-trip from every invocation. Python on WebAssembly is not yet mature enough to
-build on. Bodies in WebAssembly remain a possible later addition beside
-workers, not instead of them, since observables and actions need the network
-and the customer's credentials.
+**Keep the runtime external and improve SQL.** Add a way to learn a write's
+commit timestamp, `mz_now()` in writes, and a lease for fencing. Each is useful
+by itself. It leaves the customer operating a stateful process, keeps a SQL
+session in every step, and leaves fencing to be assembled by each client. It is
+the fallback if this design is judged too large.
+
+**Embed user code in `clusterd`.** An embedded Python interpreter is ruled out
+by the security argument and by its effect on Timely workers. WebAssembly is a
+serious option for workflow bodies specifically. They are pure and need no
+network, which a sandbox with no ambient authority suits, and embedding them
+would remove a network round trip from every run. Python on WebAssembly is not
+mature enough to build on today. It remains a possible addition beside workers,
+not a replacement, since observables and actions need the network and the
+customer's credentials.
 
 **Run user code as sidecars or managed pods.** Hosting customer images in our
 Kubernetes needs strong sandboxing and a supply-chain story, and it ties code
-lifecycle to replica lifecycle. If we offer hosting later, it should be hosting
-for workers that speak the same protocol.
+lifecycle to replica lifecycle. If we offer hosting later, it should host
+workers that speak the same protocol.
 
-**The runtime calls user code over HTTP (push).** This is the prototype's
-shape and what Restate and Flink Stateful Functions do. It needs the user's
-code to be reachable from the cluster, which for most customers means
-PrivateLink or a public endpoint, and long calls fight HTTP and load-balancer
-timeouts. Systems that started with push added an outbound path later. Push
-remains valuable for serverless targets and is kept as a follow-up transport
-for the same messages.
+**The runtime calls user code over HTTP.** This is what Restate and Flink
+Stateful Functions do. It requires the user's code to be reachable from the
+cluster, which for most customers means PrivateLink or a public endpoint, and
+long calls fight HTTP and load-balancer timeouts. Systems that started this
+way later added an outbound path. It remains valuable for serverless targets
+and is kept as a follow-up transport for the same messages.
 
-**Host the driver in `environmentd`.** Webhook sources set the precedent of
-`environmentd` appending to persist, and it would need no new network path.
-It puts every workflow step and every worker connection on the coordinator's
-process, which runs against the direction of making `environmentd` smaller,
-and it gives one process per environment the job of a horizontally placeable
-workload.
+**Host the driver in `environmentd`.** Webhook sources set a precedent for
+`environmentd` appending to persist, and no new network path would be needed.
+It puts every step and every worker connection on the coordinator's process,
+against the direction of making `environmentd` smaller.
 
 **Route worker connections through `environmentd`.** Simpler networking, since
 balancerd already routes there. It puts `environmentd` on the data path of
-every task. Rejected in favor of the direct route.
+every task.
 
-**One shard per state table.** It keeps each table a plain collection. Persist
-has no atomic write across shards, so recording a run could be observed
-half-written, or would need a write-ahead log, which is txn-wal. Extending
-txn-wal to a writer in `clusterd` is possible and much larger than a journal.
+**One shard per kind of record.** Persist has no atomic write across shards, so
+a run could be observed half recorded, or the driver would need a write-ahead
+log, which is txn-wal. Extending txn-wal to a writer in `clusterd` is possible
+and much larger than a journal.
 
-**Hand-written dataflows in place of generated SQL.** It might be faster. It
-would discard the property that the engine is SQL one can read, explain and
-check against a specification, and it would make every model change a Rust
-change.
+**Expose the journal, or views over it, as the user interface.** It costs
+nothing to build. It would freeze an internal format, show users records they
+must interpret themselves, and tie what users can see to what the engine
+happens to store. Purpose-built references let the two evolve separately.
 
-**Build on continual tasks.** They were the closest existing shape, a
-cluster-hosted object that reads collections and writes a shard. They have
-been removed from the product, so there is nothing to build on. Their removal
-is a reason to be careful about the journal's feedback loop, where the
-dataflow reads a shard its own driver writes.
+**A fixed schema of relations created with the runtime.** Simpler than tables
+on demand. It creates objects users did not ask for, in a place they did not
+choose, and writes shards nobody reads.
+
+**Periodic maintenance.** A job that deletes on a timer is simpler to reason
+about than a monotone dataflow. It lets state grow between passes, competes
+with foreground work when it runs, and is one more thing that can silently
+stop.
 
 ## Open questions
 
-1. **Naming.** This document uses `WORKFLOW RUNTIME`. The prototype says
-   "materialized agents" and the protocol draft says `AGENT`. Product should
+1. **Naming.** `WORKFLOW RUNTIME`, `WORKFLOW`, or `AGENT`? Product should
    choose before any syntax ships.
 2. **Transport.** WebSocket as proposed, or gRPC with ALPN support added to
-   balancerd and the worker listener? The protocol draft assumes gRPC and
-   assumes balancerd passes TLS through, which it does not. The draft needs
-   updating either way.
+   balancerd and the worker listener?
 3. **Per-runtime service.** Is a controller-maintained service per runtime the
-   right way to give balancerd a stable target, or should balancerd learn the
-   active replica another way? How quickly does the route follow a failover?
-4. **Stamps on input tables.** Client-written rows are stamped before they are
-   written, so their stamps are not in commit order. The prototype tolerates
-   this. A stricter design treats input tables as an inbox: the driver copies
-   each new row into the journal with its own stamp, as it already does for
-   `stay_changes`. That costs one append of latency per input. Is it needed?
-5. **Group commit and row order.** Does any rule compare the order of two rows
-   that could land in one append? The specification work must answer this
-   before group commit is enabled.
-6. **Journal encoding.** A tag plus a wide nullable row, or a tag plus one
-   encoded column per table? This decides what filter pushdown the state views
-   get and what schema evolution of the engine's tables looks like.
-7. **Engine schema migrations.** A Materialize release may change the view
-   templates or the journal's row shapes. How are existing runtimes migrated,
-   and how does that interact with the dataflow replacement path?
-8. **Compute or storage.** The driver is hosted by the compute worker loop
-   because it needs the dataflow's arrangements. Scheduling one active
-   instance is a storage-controller behavior today. With the
-   [unified cluster](20260915_unified_cluster.md) the distinction narrows.
-   Which controller owns activation?
-9. **Isolation.** A runtime shares its cluster with whatever else is there.
-   Should we require or recommend a dedicated cluster, and does the driver's
-   async work need its own thread budget?
-10. **Limits.** Maximum manifest size, relations per runtime, workers per
-    runtime, and whether the hold of 5 s on a read timestamp is still the right
-    bound when it holds back arrangement compaction on a replica.
-11. **Schema ownership.** Is a runtime-owned schema acceptable to tools such as
-    dbt and `mz-deploy`, or should the relations live beside the runtime with a
-    name prefix, as a source's progress collection does?
-12. **Where the SDK lives.** In this repository beside the protocol, or in its
-    own, and how it relates to the packages the
+   right way to give balancerd a stable target? How quickly does the route
+   follow a failover?
+4. **Which controller.** The engine needs to import indexes, which is compute's
+   ability. Scheduling one active instance is the storage controller's
+   behavior today. The [unified cluster](20260915_unified_cluster.md) narrows
+   the gap. Who owns the runtime's dataflows and its activation?
+5. **Reading plain views.** The first version reads only collections that exist
+   as data. Should the coordinator plan a small dataflow fragment per relation
+   so workflows can read any view, and how would that fragment feed the engine?
+6. **Reference schemas.** The columns in this document are a sketch. Each
+   reference's schema is a compatibility commitment and needs its own review,
+   along with a policy for evolving one.
+7. **History.** Output tables forget a case after `RETENTION`. Is "keep it
+   yourself with a sink" enough, or do we want an append-only `history`
+   reference that is never retracted?
+8. **Input table growth.** Ingested input rows stay in the user's table until
+   the user deletes them. Should the runtime, or a table option, expire them?
+9. **Business key records.** One record per confirmed effect is kept so its
+   business key is never admitted twice. Should an action be able to declare
+   how long that matters?
+10. **Group commit.** Is "one handler per key, each waiting for durability"
+    enough to guarantee no rule compares two records of one append? The
+    specification must answer this before group commit is enabled.
+11. **Journal format migrations.** A Materialize release may change record
+    shapes or engine rules. How are existing journals migrated, and how does
+    that interact with zero-downtime upgrades, where two versions of the engine
+    read one journal?
+12. **Isolation and limits.** Should a runtime require a dedicated cluster?
+    What are the limits on manifest size, imported relations, tables and
+    workers per runtime, and is 5 s the right bound on holding a read
+    timestamp?
+13. **Where the SDK lives,** and how it relates to the packages the
     [Materialize SDK](20260706_materialize_sdk.md) design proposes.
