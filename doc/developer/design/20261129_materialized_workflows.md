@@ -395,66 +395,162 @@ Users see and drive a runtime through tables they create from it, following
 the pattern of [`CREATE TABLE ... FROM SOURCE`](20240625_source_versioning__table_from_sources.md).
 
 ```sql
-CREATE TABLE support_cases     FROM WORKFLOW RUNTIME support (REFERENCE cases);
-CREATE TABLE support_effects   FROM WORKFLOW RUNTIME support (REFERENCE effects);
-CREATE TABLE support_approvals FROM WORKFLOW RUNTIME support (REFERENCE approvals);
+CREATE TABLE support_cases   FROM WORKFLOW RUNTIME support (REFERENCE cases);
+CREATE TABLE support_waits   FROM WORKFLOW RUNTIME support (REFERENCE waits);
 
-CREATE TABLE support_answers   FROM WORKFLOW RUNTIME support (REFERENCE approval_responses);
+-- Typed by the user's own declarations.
+CREATE TABLE refunds         FROM WORKFLOW RUNTIME support
+    (REFERENCE effects FOR ACTION refund);
+CREATE TABLE ticket_cases    FROM WORKFLOW RUNTIME support
+    (REFERENCE cases FOR WORKFLOW order_exception);
+
+-- An input.
+CREATE TABLE support_answers FROM WORKFLOW RUNTIME support
+    (REFERENCE approval_responses);
 ```
 
-A reference names one relation the runtime offers. The set is fixed by
-Materialize, not by the user's code. A reference is either an *output*, which
-the runtime writes and users read, or an *input*, which users write with
+A reference names one relation the runtime offers. It is either an *output*,
+which the runtime writes and users read, or an *input*, which users write with
 `INSERT` and the runtime reads. A user creates only the tables they want, in
 any schema, under any name, and grants privileges on each as on any table.
 
-**Output references.**
+**Schemas are typed.** Three rules apply to every reference.
 
-| Reference | One row per | Main columns |
+- *Every column has a SQL type.* Times are `timestamptz`, counts are integers,
+  flags are `bool`. A column that holds one of a fixed set of values is `text`
+  with the values documented, since Materialize has no enum type.
+- *No column is a bag.* Where a value would be a list or a nested object, it is
+  a relation of its own. What a case waits on is the `waits` reference, not a
+  list column on `cases`.
+- *User-shaped data gets the user's types.* A refund's arguments, a workflow's
+  result and an event's payload differ per declaration, so they cannot be
+  columns of a table that covers every declaration. They appear in a *typed
+  reference*, `REFERENCE ... FOR ...`, whose extra columns come from that one
+  declaration. Nothing is `jsonb` unless the user's own type is.
+
+**General references** cover a whole runtime and have only system columns.
+
+*Outputs.*
+
+| Reference | One row per | Columns |
 |---|---|---|
-| `cases` | Case | workflow, case ID, parent, status (`running`, `waiting`, `finished`, `failed`, `stopped`), what it waits on, code version, result, started and updated times |
-| `runs` | Run of a retained case | case, run number, status, why it ran, read timestamp, whether it is valid and accepted, error |
-| `reads` | Key read by a case's latest run | case, key, value seen, whether it still matches |
-| `effects` | Effect | action, business key, arguments, declaring cases, state (`held`, `waiting`, `attempting`, `confirmed`, `failed`, `unknown`, `undone`), why it is not yet sent, attempts, result |
-| `calls` | Tool or model call | observable, arguments, state, attempts, result or error |
-| `approvals` | Open request to a person | queue, case, what to show, asked time |
-| `timers` | Pending deadline | case, name, fire time |
-| `attention` | Thing an operator must resolve | kind (`unknown_effect`, `conflict`, `failed_undo`, `rejected_input`, `duplicate_key`), subject, detail |
-| `logs` | Log line from a body | case, run, level, message, fields |
+| `cases` | Case | `workflow text`, `case_id text`, `parent_workflow text`, `parent_case_id text`, `status text` (`running`, `waiting`, `finished`, `failed`, `stopped`), `code_version text`, `runs int8`, `started_at timestamptz`, `updated_at timestamptz`, `finished_at timestamptz`, `error_type text`, `error_message text` |
+| `waits` | Thing a case is waiting on | `workflow text`, `case_id text`, `kind text` (`call`, `approval`, `timer`, `effect`, `child`, `event`, `row`), `subject text`, `since timestamptz`, `deadline timestamptz` |
+| `runs` | Run of a retained case | `workflow text`, `case_id text`, `run int8`, `status text` (`done`, `pending`, `failed`), `reason text`, `read_at mz_timestamp`, `recorded_at timestamptz`, `valid bool`, `accepted bool`, `code_version text`, `error_type text`, `error_message text` |
+| `reads` | Key read by a case's latest run | `workflow text`, `case_id text`, `kind text` (`row`, `call`, `approval`, `timer`, `effect`, `child`, `event`), `relation text`, `key text`, `column_name text`, `matches bool` |
+| `effects` | Effect | `effect_id text`, `action text`, `state text` (`held`, `waiting`, `attempting`, `confirmed`, `failed`, `unknown`, `undone`), `hold_reason text`, `attempts int4`, `undo_of text`, `declared_at timestamptz`, `ready_at timestamptz`, `settled_at timestamptz`, `error_type text`, `error_message text` |
+| `effect_declarers` | Case that declares an effect | `effect_id text`, `workflow text`, `case_id text`, `owned bool` |
+| `calls` | Tool or model call | `call_id text`, `observable text`, `state text` (`open`, `answered`, `failed`), `attempts int4`, `asked_at timestamptz`, `answered_at timestamptz`, `expires_at timestamptz`, `error_type text`, `error_message text` |
+| `approvals` | Open request to a person | `approval_id text`, `workflow text`, `case_id text`, `name text`, `queue text`, `asked_at timestamptz`, `deadline timestamptz` |
+| `timers` | Pending deadline | `workflow text`, `case_id text`, `name text`, `fire_at timestamptz` |
+| `attention` | Thing an operator must resolve | `kind text` (`unknown_effect`, `conflict`, `failed_undo`, `rejected_input`, `duplicate_key`), `workflow text`, `case_id text`, `action text`, `effect_id text`, `relation text`, `input_id text`, `message text`, `since timestamptz` |
+| `logs` | Log line from a body | `workflow text`, `case_id text`, `run int8`, `level text`, `message text`, `logged_at timestamptz`, `fields jsonb` |
 
-**Input references.** Every input row carries a caller-chosen `id`. Rows with
-the same `id` are one input, so a client can retry an `INSERT` safely.
+`logs.fields` is the one `jsonb` column. Log fields are free-form by nature.
 
-| Reference | A row means | Main columns |
+*Inputs.* Every input row carries a caller-chosen `id text`. Rows with the same
+`id` are one input, so a client can retry an `INSERT` safely.
+
+| Reference | A row means | Columns besides `id` |
 |---|---|---|
-| `starts` | Start a case that does not come from a case relation | id, workflow, case ID, input |
-| `events` | Deliver a named event to a case | id, workflow, case ID, name, payload |
-| `stops` | Stop a case | id, workflow, case ID |
-| `approval_responses` | A person's answer | id, approval, outcome, note, approver |
-| `commands` | An operator's instruction | id, kind (`pause`, `resume`, `resolve_conflict`, `decide_effect`), subject, choice |
+| `stops` | Stop a case | `workflow text`, `case_id text` |
+| `approval_responses` | A person's answer | `approval_id text`, `outcome text` (`approved`, `rejected`), `note text`, `approver text` |
+| `pauses` | Pause or resume an action | `action text`, `paused bool` |
+| `conflict_resolutions` | Choose between two effects that want one business key | `action text`, `effect_id text` |
+| `effect_decisions` | Settle an `unknown` effect | `effect_id text`, `choice text` (`done`, `reissue`, `abandon`), `note text` |
 
-An input the runtime cannot apply, such as an event for a case that does not
-exist, appears in `attention` as a `rejected_input` with the reason.
+Each operator instruction is its own reference with its own columns. There is
+no generic command table with a kind and a payload.
+
+**Typed references** cover one declaration and add its fields as columns.
+
+| Reference | Direction | System columns | Added columns |
+|---|---|---|---|
+| `cases FOR WORKFLOW w` | Output | As `cases`, without `workflow` | The case's input, prefixed `input_`. The workflow's result, prefixed `result_` |
+| `effects FOR ACTION a` | Output | As `effects`, without `action` | The action's arguments, prefixed `arg_`. Its result, prefixed `result_` |
+| `calls FOR OBSERVABLE o` | Output | As `calls`, without `observable` | Arguments, prefixed `arg_`. Result, prefixed `result_` |
+| `approvals FOR APPROVAL w.name` | Output | As `approvals`, without `workflow` and `name` | What the reviewer is shown, prefixed `show_` |
+| `starts FOR WORKFLOW w` | Input | `id`, `case_id` | The workflow's input, prefixed `input_` |
+| `events FOR EVENT w.name` | Input | `id`, `case_id` | The event's payload, prefixed `payload_` |
+| `effect_decisions FOR ACTION a` | Input | As `effect_decisions` | The result to record when the choice is `done`, prefixed `result_` |
+
+For the example workflow, `refunds` above has this shape:
+
+```
+effect_id text, state text, hold_reason text, attempts int4, undo_of text,
+declared_at timestamptz, ready_at timestamptz, settled_at timestamptz,
+error_type text, error_message text,
+arg_order_id text, arg_amount_cents int8,
+result_provider_ref text
+```
+
+`starts` and `events` exist only as typed references, because a start's input
+and an event's payload have no type outside one declaration.
+
+**Where the types come from.** A version's manifest carries, for each workflow
+input and result, action arguments and result, observable arguments and
+result, approval and event, a list of columns with SQL types. The SDK derives
+them from the code's type annotations.
+
+| In user code | Column type |
+|---|---|
+| `str` | `text` |
+| `int` | `int8` |
+| `Decimal` | `numeric` |
+| `float` | `float8` |
+| `bool` | `bool` |
+| `datetime` with a timezone | `timestamptz` |
+| `date` | `date` |
+| `UUID` | `uuid` |
+| A list of one of the above | A list of that type |
+| An optional value | The same type, nullable |
+| A nested object, a union, or an untyped value | `jsonb` |
+
+For a workflow whose cases come from a relation, the case's input columns take
+their types from the relation's own columns.
+
+The driver checks every value against its declared type when it records it. A
+worker's answer whose arguments or result do not fit the declaration is
+rejected like any other invalid answer, so a typed table never holds a value of
+the wrong type.
+
+**A table's schema is fixed when it is created.** It is taken from the
+declaration in the version named with `VERSION`, or the live version by
+default. This is the rule tables from sources follow.
+
+- A later version that *adds* a field deploys normally. Existing tables do not
+  show the field. Creating a new table does.
+- A later version that *removes or retypes* a field some table has as a column
+  is refused at `ADD VERSION`, with the tables named. The user drops those
+  tables, or declares the changed action or workflow under a new name. This is
+  how any dependency on a column behaves in the catalog.
+- General references never change with user code.
 
 **What this looks like in use.**
 
 ```sql
 -- What is this ticket waiting on?
-SELECT status, waiting_on FROM support_cases
+SELECT kind, subject, since FROM support_waits
 WHERE workflow = 'order_exception' AND case_id = 'ticket-3';
 
--- A reviewer's queue, and an answer.
-SELECT approval, show FROM support_approvals WHERE queue = 'refunds';
-INSERT INTO support_answers (id, approval, outcome, approver)
+-- Refunds over $200 that have not gone out, and why.
+SELECT arg_order_id, arg_amount_cents, state, hold_reason FROM refunds
+WHERE arg_amount_cents > 20000 AND state <> 'confirmed';
+
+-- A reviewer answers.
+INSERT INTO support_answers (id, approval_id, outcome, approver)
 VALUES ('a-881', '9a8b7c', 'approved', 'ana');
 
 -- Everything that needs an operator.
-SELECT * FROM support_attention;
+SELECT kind, action, effect_id, message FROM support_attention;
 ```
 
 Output tables are ordinary persisted collections. They can be indexed, joined
 with business data, used in materialized views and sunk to Kafka. The Python
 SDK's client and a future Console are thin layers over the same tables.
+
+An input the runtime cannot apply, such as an event for a case that does not
+exist, appears in `attention` as a `rejected_input` with the reason.
 
 **The journal is not a reference.** It is internal, its format is not stable,
 and nothing above exposes it.
@@ -468,8 +564,10 @@ generated SQL and it does not go through the SQL planner.
 **Why hand-written dataflows.** The engine's logic is fixed. It does not depend
 on the user's code, only on configuration. Writing it directly gives us:
 
-- *Typed data.* Reads and values are rows, compared natively. Nothing is
-  encoded to `jsonb` to fit a generic key-and-value shape.
+- *Typed data.* Reads and values are rows, compared natively, and user-shaped
+  values are stored with the types their declarations give them. Nothing is
+  encoded to `jsonb` to fit a generic key-and-value shape. This is also what
+  lets output tables have typed columns.
 - *Configuration as data.* Workflows, actions, budgets and rollouts are input
   collections of a fixed dataflow. Deploying a version adds rows. It does not
   re-plan or re-render the engine.
@@ -693,7 +791,9 @@ fresh `read_at` with the keys learned so far.
 of a case it declares, as a hash over canonical JSON (RFC 8785), because only
 user code sees their full content. The driver recomputes each identity from
 the answer and rejects a mismatch. It also rejects an answer that claims to
-have read a key the driver never sent. A rejected answer records nothing.
+have read a key the driver never sent, and an answer whose arguments, result
+or output do not fit the types the version's manifest declares. A rejected
+answer records nothing.
 
 **Answering calls.** For an open call the driver has a worker run the
 observable, retries by the observable's policy, and records the result or the
@@ -1081,9 +1181,14 @@ stop.
    A related question is whether very large relations need an alternative to
    a full in-memory arrangement, for example arranging only a declared
    projection of columns.
-6. **Reference schemas.** The columns in this document are a sketch. Each
-   reference's schema is a compatibility commitment and needs its own review,
-   along with a policy for evolving one.
+6. **Reference schemas.** The columns in this document are a proposal. Each
+   reference's schema is a compatibility commitment and needs its own review.
+   Three points are least settled. The prefixes for user fields (`arg_`,
+   `result_`, `input_`, `payload_`, `show_`) avoid collisions with system
+   columns at the cost of longer names. Nested objects become `jsonb`, where
+   record types or flattening are alternatives. And refusing a version that
+   retypes a column some table has is the safe default, but it lets an
+   introspection table block a deploy.
 7. **History.** Output tables forget a case after `RETENTION`. Is "keep it
    yourself with a sink" enough, or do we want an append-only `history`
    reference that is never retracted?
