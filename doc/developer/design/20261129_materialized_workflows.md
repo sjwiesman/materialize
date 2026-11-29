@@ -1121,15 +1121,19 @@ to get its answer. So only one replica may run the gate at a time.
 There is no separate election and no new controller command.
 
 1. `environmentd` chooses a replica for worker connections: the lowest replica
-   ID among those reported ready, moving only when that replica goes away. This
-   is the rule the storage controller uses for sinks.
+   ID among those that are running and whose engine has hydrated, moving only
+   when that replica goes away. This is the rule the storage controller uses
+   for sinks, with hydration added, because a replica that is still rebuilding
+   its state cannot answer a lookup.
 2. Each ticket names that replica and carries a *dispatch epoch*, a number that
    `environmentd` takes from the timestamp oracle, so later tickets carry
    larger epochs.
 3. A replica that receives a valid ticket naming itself, while the journal's
-   newest `Dispatcher` record names another replica or none, appends
-   `Dispatcher(replica, epoch)` with the ticket's epoch. The epoch must exceed
-   the recorded one.
+   newest `Dispatcher` record names another replica, another incarnation of
+   this replica, or none, appends `Dispatcher(replica, incarnation, epoch)`
+   with the ticket's epoch. The epoch must exceed the recorded one. The
+   incarnation is a value the process picks when it starts, so a restarted
+   replica does not mistake its predecessor's claim for its own.
 4. From that record on, the replica is the dispatcher. It runs the gate's
    sweep and starts its worker-facing loops.
 
@@ -1152,6 +1156,29 @@ connected, nothing changes, even if `environmentd` briefly believes otherwise.
 A change happens only when a worker shows up at another replica with a newer
 ticket.
 
+**When the dispatcher restarts or goes away.** Its workers' streams drop, and
+what was in flight is covered by the rules for a lost connection: a body
+recorded nothing and its case is still due, an observation is repeated, and an
+effect is an `attempting` record with no outcome.
+
+- *Other replicas exist.* They keep running the journal-only steps, so runs
+  are still accepted, inputs ingested and timers noticed. Nothing is
+  dispatched until workers repeat the handshake, which names the next ready
+  replica with a newer epoch. That replica claims dispatch on the first
+  connection. The gap is the time for workers to notice the drop, a few
+  seconds with keepalives, plus the time for `environmentd` to see the replica
+  as gone. A handshake that still names the dead replica fails to connect and
+  is retried.
+- *It was the only replica.* Everything stops, including the journal-only
+  steps and the result tables, until the replica is back and its engine has
+  hydrated. Hydration reads the relation indexes and the journal from persist,
+  so it takes time in proportion to the declared relations and the live state.
+  The handshake answers `503` meanwhile. When the replica returns it is a new
+  incarnation, so it claims dispatch again and runs the sweep.
+- *Nothing is lost in either case.* All state is in the journal. Timers that
+  came due during the gap fire late. An effect that was in flight is resolved
+  as below.
+
 **No workers, no dispatcher.** With no worker connected anywhere, nothing can
 be dispatched, and no replica claims the role. Effects left `attempting` stay
 that way until a worker connects and a dispatcher runs the sweep.
@@ -1170,7 +1197,12 @@ if the action is idempotent and its window is open, otherwise mark it
 `unknown`. A change of dispatcher adds no way to send twice. It does make the
 uncertain case more frequent than a crash alone would, which is why a worker
 may deliver a finished effect's result on reconnect, and why the old
-dispatcher may still record an outcome it receives.
+dispatcher may still record an outcome it receives. A new dispatcher waits the
+reconnect grace after claiming before its sweep treats an `attempting` record
+as abandoned, so that workers have time to deliver. It has no memory of the
+old dispatcher's tasks, so it matches a delivered result by effect ID and
+attempt number, and records it only if that attempt's record is still the
+effect's newest.
 
 **Contention.** With several replicas, journal-only steps are attempted by
 all of them, and all but one attempt at each step fails and is dropped. To
@@ -1429,7 +1461,7 @@ journal besides appending is retraction by retirement (S10).
 
 | Record | Fields | Written by |
 |---|---|---|
-| `Dispatcher` | replica, epoch | Claiming dispatch |
+| `Dispatcher` | replica, incarnation, epoch | Claiming dispatch |
 | `Run` | workflow, case, number, status (`done`, `pending`, `failed`), ends, output, error, reason, suspended_on, sleeps_until, read_at, code_version | Invoke |
 | `Read` | run, key, value or absent, premise, scope, fire_at, ref | Invoke |
 | `EffectDecl` | run, effect ID, action, key, args, issue, reissue_of, compensates, mode (`maintain`, `commit`), obligation, commit_after, commit_at, ready_at, scope, spend | Invoke |
@@ -1815,14 +1847,15 @@ effect's newest record is the `attempting` record this replica wrote.
 #### Claiming dispatch
 
 On receiving a valid `Register` whose ticket names this replica: look up the
-newest `Dispatcher` record. If it names this replica, proceed. If the ticket's
-epoch does not exceed the recorded epoch, refuse with `not_dispatcher`.
-Otherwise append `Dispatcher(this replica, ticket epoch)` by the procedure
-above. Once it is durable, run the gate's sweep and start the Invoke, Call and
-Gate loops.
+newest `Dispatcher` record. If it names this replica and this incarnation,
+proceed. If the ticket's epoch does not exceed the recorded epoch, refuse with
+`not_dispatcher`. Otherwise append
+`Dispatcher(this replica, this incarnation, ticket epoch)` by the procedure
+above. Once it is durable, start the Invoke, Call and Gate loops, wait
+`resume_grace`, and run the gate's sweep.
 
 Before accepting a connection or sending any task, check that the newest
-`Dispatcher` record names this replica. If it does not, send nothing, close
+`Dispatcher` record names this replica and this incarnation. If it does not, send nothing, close
 worker connections, and stop the worker-facing loops. Journal-only steps
 continue.
 
