@@ -315,7 +315,7 @@ A `RELATION` clause declares one relation that user code may read.
 | Part | Example | Meaning |
 |---|---|---|
 | Alias | `payments` | The name user code uses. It exists only inside the runtime. It is not a catalog object and cannot be queried |
-| Target | `payments.payment_state` | A table, source table, materialized view, or a view indexed on the runtime's cluster. The runtime depends on it as a materialized view depends on its inputs, with the usual `DROP ... CASCADE` behavior |
+| Target | `payments.payment_state` | Any relation: a table, a source table, a materialized view or a view. The runtime depends on it as a materialized view depends on its inputs, with the usual `DROP ... CASCADE` behavior |
 | Key | `(order_id)` | The columns that identify one row |
 
 Code uses a declared relation in two ways, and one declaration serves both.
@@ -356,14 +356,12 @@ Rules:
   them. A read of that key fails the run, the case's earlier decision is held,
   and the key is reported in the `attention` output
   ([S9](#s9-relations-and-duplicate-keys)).
-- The first version reads only targets that already exist as data, as listed
-  above. Pointing a relation at a plain view is an
-  [open question](#open-questions).
 - `DROP RELATION` is refused while a live version's manifest reads the alias.
 
 **Every relation is arranged by its key.** The runtime keeps each declared
-relation arranged by its key, in memory on its cluster, as part of the engine.
-The user creates no index for this. It is what makes a lookup fast: the driver
+relation arranged by its key, in memory on its cluster, by building an index
+on it that the engine imports ([I2](#i2-the-dataflows-of-one-runtime)). The
+user creates no index for this. It is what makes a lookup fast: the driver
 reads a row directly from the arrangement at the run's timestamp, and the
 engine joins recorded reads against the same arrangement to notice when a row
 changes.
@@ -387,8 +385,8 @@ Workflows that interact belong in one runtime:
   order are only safe from doing it twice if they share a gate.
 - *Parents, children and undos* refer to cases of other workflows in the same
   runtime.
-- *Each runtime has a fixed cost:* an engine, a journal, a driver and an append
-  every tick. One per workflow would be wasteful.
+- *Each runtime has a fixed cost:* an engine, a journal, a driver and a
+  periodic append. One per workflow would be wasteful.
 
 Unrelated applications belong in separate runtimes:
 
@@ -676,7 +674,7 @@ What this gives up is in [Alternatives](#alternatives).
 |---|---|
 | Journal | The runtime's journal shard |
 | Input tables | The tables users created from input references |
-| Configuration | Manifests and rollout settings, from the catalog |
+| Configuration | Manifests and rollout settings, from a builtin table the coordinator writes with the DDL |
 | User relations | The runtime's declared relations, each arranged by its declared key |
 
 All are on the `EpochMilliseconds` timeline.
@@ -750,9 +748,8 @@ than its own, and stops. A deposed driver can never record anything after its
 successor's first write, whatever answers it still receives from workers.
 
 **Stamps are write timestamps.** Each append happens at one timestamp, the
-larger of the shard's upper and the wall clock, and advances the upper past it.
-Every record in the append carries that timestamp as its stamp. Three useful
-properties follow.
+shard's upper, and advances the upper past it. Every record in the append
+carries that timestamp as its stamp. Three useful properties follow.
 
 - Stamps are in commit order, because one fenced writer takes them from the
   shard's own upper.
@@ -764,12 +761,14 @@ properties follow.
 append. No rule may depend on an order between two records of one append. The
 driver enforces this by running at most one handler per case for acceptance and
 one per business key at the gate, each waiting for its write to be durable
-before its next step.
+before its next step. Where a rule orders records of different effects, it
+breaks ties by effect ID ([I10](#i10-rules-the-earlier-sections-left-loose)).
 
 **Keeping time moving.** The engine's frontier cannot pass the journal's upper.
 If the upper stood still, no timer would fire and no input would be seen. The
-active driver advances it at least once per tick, one second by default, with
-an empty append, as sources do.
+active driver advances it with empty appends so that it follows the engine's
+other inputs, a little behind them. Why behind, and by how much, is in
+[I4](#i4-timestamps).
 
 **Inputs enter through the journal.** An input row written by a user has no
 trustworthy stamp: the engine could see when it arrived, but that knowledge
@@ -1027,9 +1026,8 @@ On success the response tells the worker how to connect.
   active replica's worker port. The worker treats it as opaque.
 - `ticket` is a short-lived credential naming the role, the runtime, the
   version, the manifest digest, the replica it was issued for, an expiry and
-  the catalog's privilege epoch. It is signed with a key generated per runtime
-  and stored as an internal secret, which `clusterd` reads with the secrets
-  reader it already has for connections.
+  the catalog's privilege epoch. It is signed by `environmentd` with a key
+  whose public half the replicas hold ([I7](#i7-handshake-and-tickets)).
 
 The handshake is also how a worker finds the active replica. There is no
 stable per-runtime address to maintain. When the active replica changes, the
@@ -1061,8 +1059,7 @@ This is new ground. Today balancerd routes only to `environmentd`. `clusterd`
 has no externally reachable listener, no TLS and no authentication.
 `environmentd` validates tokens but issues none.
 
-1. **The handshake endpoint in `environmentd`,** with ticket signing and a
-   per-runtime key.
+1. **The handshake endpoint in `environmentd`,** with ticket signing.
 2. **A worker listener in `clusterd`.** One new port per replica process,
    serving gRPC only while a driver in that process is active, and verifying
    tickets.
@@ -1070,25 +1067,25 @@ has no externally reachable listener, no TLS and no authentication.
    target from the SNI name, terminates TLS, optionally re-encrypts to the
    backend, and relays bytes without parsing them. That relay carries HTTP/2
    unchanged, but balancerd negotiates no ALPN today, and gRPC clients require
-   `h2`. The worker listener is a separate port that offers only `h2`, and
-   offers it again on the backend hop when internal TLS is on. With internal
-   TLS off, `clusterd` accepts HTTP/2 without TLS.
-4. **Routing to a replica.** Balancerd resolves the server name to the active
-   replica's worker port. Its resolution and tenant extraction assume the
-   target is `environmentd` today and are extended for replica names.
-   `environmentd` composes the server name from the replica's service name,
-   which the controller already has.
+   `h2`. The worker listener is a separate port that offers only `h2`. The hop
+   from balancerd to `clusterd` is HTTP/2 without TLS, as controller traffic to
+   `clusterd` is today.
+4. **Routing to a replica.** Balancerd turns the server name into the address
+   of the active replica's pod. How the name encodes the replica, and what
+   differs between cloud, self-managed and the emulator, is in
+   [I8](#i8-routing-a-worker-to-the-replica).
 
-In the emulator, and in self-managed deployments without balancerd, the
-handshake returns the replica's worker port as the address, and the worker
-connects to it directly with the same ticket.
+Where there is no balancer, in the emulator or when workers run inside the
+cluster network, the handshake returns the replica's worker address and the
+worker connects to it directly with the same ticket.
 
 ### Single writer, failover and upgrades
 
 **One active driver.** Every replica runs the engine. One replica's driver is
-active. The controller chooses it the way the storage controller already
-schedules sinks and single-replica sources: the replica with the lowest ID,
-moving only when that replica goes away. The controller's choice gives
+active. The compute controller chooses it by the rule the storage controller
+already uses for sinks and single-replica sources: the replica with the lowest
+ID, moving only when that replica goes away
+([I5](#i5-choosing-the-active-replica)). The controller's choice gives
 stability and liveness. The journal's epoch gives safety. If the controller is
 wrong, or two controllers disagree, the epoch still admits one writer.
 
@@ -1722,9 +1719,10 @@ present. A decision is never taken back: an effect has at most one.
 
 #### Tick
 
-Every `tick`, if the driver has appended nothing since the last tick, make an
-empty append at the current wall-clock timestamp. It advances the journal's
-upper and writes no record.
+When the journal's upper has fallen more than twice `margin` behind the
+minimum frontier of the engine's other inputs, make an empty append that
+advances it to that frontier minus `margin`. It writes no record
+([I4](#i4-timestamps)).
 
 #### Activation and recovery
 
@@ -1910,7 +1908,7 @@ Users and implementers should not assume these.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `tick` | 1 s | Longest the journal's upper stands still |
+| `margin` | One timestamp interval | How far the journal's upper trails the engine's other inputs |
 | `max_needs` | 8 | `Need` messages answered in one invoke task |
 | `max_hold` | 5 s | Longest an invocation holds its read timestamp |
 | `max_keys` | 10,000 | Keys learned across restarts of one invocation |
@@ -1923,6 +1921,367 @@ Users and implementers should not assume these.
 | Per action | | `key`, `settle`, `ttl` (0 means not idempotent), `max_attempts`, `backoff`, `on_conflict` (`hold` or `first`), `undo`, `update`, budgets, check |
 | Per observable | | `version`, `max_attempts`, `backoff` |
 | Per workflow | | case relation, `grace` |
+
+## Implementation
+
+This section maps the design onto the code as it stands, naming the extension
+points and the changes each needs. File references are to the repository at
+the time of writing.
+
+### I1. Where the runtime lives in the controllers
+
+The compute controller owns a runtime. The engine has to import index
+arrangements and serve lookups from arrangements, which only compute can do,
+and compute's read-only mode and per-collection `AllowWrites` are what the
+driver needs.
+
+Compute has one precedent for a dataflow that is not built from a plan: the
+logging dataflow (`src/compute/src/logging/initialize.rs`). It is constructed
+by hand-written code, and it registers its arrangements in the replica's
+`TraceManager` under `GlobalId`s so they can be imported and peeked like any
+index. The engine follows that precedent, with one difference: it is created
+by a command, so that it has an `as_of` and takes part in reconciliation.
+
+- `DataflowDescription` gains an optional `workflow_engine` field holding the
+  runtime's description. A dataflow with it set has no `objects_to_build`. Its
+  `source_imports` are the journal, the input tables and the configuration
+  table. Its `index_imports` are the relation indexes (I2). Its
+  `index_exports` are the engine's own arrangements.
+- `build_compute_dataflow` (`src/compute/src/render.rs`) imports sources and
+  indexes as it does today, then calls the engine's constructor in
+  `mz-workflow` in place of rendering plans, then exports the arrangements the
+  constructor returns.
+- No new command is needed for creation. `CreateDataflow`, `Schedule` and
+  `AllowCompaction` apply unchanged, and command history reduction treats the
+  engine like any dataflow with index exports.
+
+### I2. The dataflows of one runtime
+
+A runtime is several dataflows, most of them ordinary.
+
+| Dataflow | How it is built | Runs on |
+|---|---|---|
+| One per declared relation | An ordinary index on the relation's key, planned and optimized by the existing pipeline. Not a catalog item: it has a transient ID and is rebuilt on boot, as curated metric sinks are (`src/adapter/src/coord/metric_sink.rs`) | Every replica |
+| The engine | Hand-written, as in I1 | Every replica |
+| One per result or introspection table | An ordinary dataflow that reads one engine arrangement, applies a projection and casts, and ends in the existing materialized view persist sink | Every replica |
+
+Three consequences.
+
+- **A relation can be any relation.** Because the relation index is planned by
+  the normal pipeline, a plain view is inlined into its dataflow like any view
+  an index is built on. The restriction to targets that exist as data is not
+  needed. If an index on exactly the key columns already exists on the
+  cluster, the engine imports that one and no second is built.
+- **Typed columns are planned in SQL.** The engine exports each result and
+  introspection collection in a generic shape. The table's dataflow turns it
+  into the table's typed columns with an ordinary map, filter and project, so
+  the mapping from user types to SQL types lives in the planner.
+- **Tables do not restart the engine.** Creating or dropping a table creates
+  or drops one small dataflow that imports an engine arrangement.
+
+**Storage collections.** The journal is a storage collection created with
+`CollectionDescription::for_other`, as a materialized view's is. So is each
+result and introspection table's shard. No table is written by a compute
+dataflow today, so the catalog needs a new table data source,
+`DataSourceDesc::WorkflowExport { runtime, reference }`, beside
+`IngestionExport`. Input tables are ordinary tables written through txn-wal,
+with a marker linking them to the runtime and a fixed schema.
+
+**Configuration.** Manifests and rollout settings reach the engine as data.
+The coordinator writes them to one builtin table,
+`mz_internal.mz_workflow_config`, in the catalog transaction that applies the
+DDL. The engine imports that table filtered to its runtime. So `ADD VERSION`
+and `SET ROLLOUT` take effect at a timestamp, like any table write, and the
+driver reads manifests for verification from the same arrangement.
+
+### I3. The driver inside clusterd
+
+**Where it runs.** The driver is an async task in process 0 of the replica.
+The controller already sends commands to process 0 only
+(`src/compute-client/src/service.rs`). It starts when the journal collection
+receives `AllowWrites` (I5).
+
+**Agenda.** Each agenda collection ends in an operator that exchanges every
+record to worker 0 and pushes updates and frontier progress into a channel the
+driver reads. `MetricSink` hands data to a component outside the dataflow the
+same way (`src/compute/src/sink/metric_sink.rs`).
+
+**Lookups.** A lookup is a small dataflow-native request, so that it works
+across workers and processes.
+
+1. The driver sends `(request, key, read_at)` into an input on worker 0.
+2. The request is exchanged by the key's hash to the worker that owns it.
+3. A lookup operator there reads the arrangement as of `read_at` and emits the
+   answer, which is exchanged back to worker 0 and returned to the driver.
+
+The lookup operator holds its own clone of the trace handle. It keeps logical
+compaction at the oldest `read_at` any invocation in flight is using, and sets
+physical compaction to the empty frontier so that it does not pin merging.
+This is what an index peek does (`PendingPeek::index` in
+`src/compute/src/compute_state.rs`). An exported arrangement must not be given
+a reader that pins physical compaction (see the note in
+`Context::export_index`).
+
+**Writes.** The driver opens a `WriteHandle` on the journal's shard from the
+replica's persist client cache, as the materialized view sink does, and calls
+`compare_and_append`.
+
+### I4. Timestamps
+
+This is the detail most likely to decide whether a step is fast.
+
+The engine's frontier is the minimum over its inputs. A table's readable
+frontier advances when something is written to any table, and otherwise once
+per `default_timestamp_interval`, one second by default. Sources and
+materialized views advance on a similar cadence. If the driver wrote the
+journal at the wall clock, each record would sit at a timestamp the other
+inputs had not reached, and the engine could not act on it until their next
+tick. Every step would wait up to a second.
+
+So the journal runs slightly behind its sibling inputs.
+
+- **Append at the upper.** An append is made at `t = upper` and advances the
+  upper to `t + 1`. This is the smallest timestamp persist allows and it
+  consumes one millisecond of timestamp space.
+- **Follow, with a margin.** Let `f` be the minimum frontier of the engine's
+  other inputs. When the journal's upper falls more than `2 × margin` behind
+  `f`, the driver advances it to `f − margin` with an empty append. `margin`
+  defaults to one timestamp interval.
+- **Result.** There are about a thousand free timestamps below `f` for every
+  second of real time, and an append takes several milliseconds, so the
+  journal does not catch up with `f` under load. A record is visible to the
+  engine as soon as it is durable and read back. The cost is that the engine
+  sees other inputs up to about two intervals late, and timers fire that much
+  late. Both are acceptable for the target workloads, and lowering the
+  timestamp interval lowers both.
+
+`read_at` for an invocation is the engine's frontier minus one. Stamps are
+still strictly increasing and in commit order, because the upper only moves
+forward.
+
+### I5. Choosing the active replica
+
+Compute has no single-replica scheduling. It has a static `target_replica`
+chosen when a dataflow is created, and nothing re-places a targeted dataflow
+when its replica goes away. The storage controller does have what is needed
+(`update_scheduling` in `src/storage-controller/src/instance.rs`): run on the
+replica with the lowest ID, and move only when that replica is dropped.
+
+The engine and table dataflows are not targeted. They run everywhere. Only
+permission to write the journal is targeted.
+
+- The compute controller keeps, per runtime, a `writer_replica`, chosen as the
+  lowest replica ID and re-chosen when that replica is removed or stays
+  disconnected past a grace period.
+- `AllowWrites(journal)` is sent to the writer replica only. The controller
+  already routes `AllowWrites` per target. A driver starts when it receives
+  it.
+- A replica that was the writer and is replaced is not told. It learns it was
+  fenced when its next append fails and it finds a higher epoch.
+- `AllowWrites` for result and introspection tables goes to every replica,
+  since their sinks are deterministic and converge.
+- A read-only controller sends no `AllowWrites` at all
+  (`ComputeController::allow_writes`), so during a zero-downtime upgrade no
+  driver in the new generation starts until it is promoted.
+
+With the [unified cluster](20260915_unified_cluster.md), a storage-style
+object can run on the compute cluster and get the storage controller's
+scheduling. If that becomes the only topology, the writer choice could move
+there.
+
+### I6. Journal format and upgrades
+
+- **Encoding.** One persist shard whose key is a protobuf-encoded record with
+  the record kind and case first, so the engine can split kinds cheaply. The
+  value is empty. The diff is `+1` for a record and `−1` for its retraction.
+- **Evolution is additive.** A release may add record kinds and optional
+  fields. It may not change the meaning of an existing field or rewrite
+  existing records.
+- **Two-release rule.** A new kind or field is first shipped as readable, and
+  written only from the following release. During a zero-downtime upgrade the
+  old generation is the writer until cutover and the new generation only
+  reads, so the new one must read what the old one writes. After a rollback
+  the old code must read what the new one wrote, which the rule guarantees.
+- **Rule changes.** The engine keeps no derived state durably, so a release
+  that changes a rule changes what the engine derives from the same journal
+  from the moment the new generation is promoted. Result and introspection
+  tables converge, because their sinks correct the shard to match. A rule
+  change that could make an effect newly admissible or newly orphaned is a
+  behavior change and needs the same care as any change to what gets sent.
+
+### I7. Handshake and tickets
+
+- **Endpoint.** A route on `environmentd`'s external HTTP server, in the base
+  group, taking the `AuthedClient` extractor like `/api/sql`. It is reachable
+  through balancerd today. The server is HTTP/1 only, which is fine for a
+  single request.
+- **Checks.** The handler sends a new adapter command, following the pattern
+  of `Command::InjectAuditEvents`. The coordinator resolves the runtime, runs
+  the privilege checks against the session's role, checks the version and
+  digest, reads the writer replica from the compute controller, and returns
+  the route and a ticket.
+- **Tickets.** A ticket is a JWT signed with EdDSA, using `jsonwebtoken` with
+  the `aws_lc_rs` backend, both already workspace dependencies. Ed25519 key
+  generation with `aws_lc_rs` already exists in `src/ssh-util/src/keys.rs`.
+- **Keys.** `environmentd` generates a key pair when it starts and never
+  stores the private key. The public key is sent to replicas in
+  `ComputeParameters` through `UpdateConfiguration`, which is merged and
+  replayed on reconnect and does not disturb dataflows. A restarted
+  `environmentd` has a new key. Open streams are unaffected, since a ticket is
+  checked when presented, and a worker's next renewal gets a ticket under the
+  new key. No secret is stored or distributed, and a replica cannot mint
+  tickets.
+- **Read-only.** A read-only `environmentd` answers the handshake with `503`.
+
+### I8. Routing a worker to the replica
+
+Balancerd's existing behavior
+(`src/balancerd/src/lib.rs`) fixes what is possible. It keeps only the first
+label of the TLS server name, substitutes it into a template to get a host,
+resolves that host, and relays bytes. It uses one certificate for every name.
+It sets no ALPN. In self-managed deployments its template has no placeholder,
+so the server name is ignored and every connection goes to `environmentd`.
+
+**The route.** The handshake returns a *route*, a short string that names one
+replica process: `<cluster>-<replica>-<generation>-<process>`, for example
+`u1-u3-7-0`. The process is always 0, where the driver runs. The four parts
+are what the replica's pod name is built from
+(`{prefix}cluster-{cluster}-replica-{replica}-gen-{generation}-{process}`),
+and pods are in `environmentd`'s own Kubernetes namespace.
+
+**The worker listener in balancerd.** A third public listener, with its own
+TLS context using the same certificate and an ALPN callback that selects `h2`.
+It has its own resolver template, which turns a route into a pod's DNS name
+and the worker port. After that it is the existing relay.
+
+| Deployment | Server name the worker presents | How balancerd finds the pod |
+|---|---|---|
+| Cloud, many environments per balancer | `<route>--<environment label>.<domain>` | Split the first label at `--`. Resolve the environment label as today, which yields `environmentd`'s service name and so its namespace. Build the pod's name from the route and connect to it in that namespace |
+| Self-managed, one environment per balancer | `<route>.<balancer host>` | The namespace and name prefix are static arguments from orchestratord. Build the pod's name from the route |
+| No balancer: emulator, or workers inside the cluster network | None | Not involved. The handshake returns the replica's worker address and the worker connects directly, without TLS |
+
+`environmentd` composes the server name from the route and the `Host` header
+of the handshake request, which is the name the worker used to reach the
+environment. Which row applies is a deployment setting passed to
+`environmentd`.
+
+**Requirements this places on deployments.**
+
+- *Certificates and DNS.* The server name is a new first label under the
+  environment's domain, so the balancer's certificate and DNS must cover it
+  with a wildcard. In self-managed deployments the certificate's names come
+  from the user's configuration, so this is a documented requirement, and
+  direct connection is the alternative when workers run inside the cluster
+  network.
+- *Label length.* A DNS label is at most 63 characters. Route plus
+  environment label fits with room, since IDs are short. The handshake fails
+  with a clear error if it would not.
+- *Network policy.* Where orchestratord's internal policies are on, pods of
+  one environment may already reach each other, and balancerd's pods carry the
+  environment's label, so balancerd may reach replicas. The ingress policy for
+  balancerd lists its SQL and HTTP ports and gains the worker port.
+- *The hop to clusterd is not encrypted.* `clusterd` has no certificate, and
+  controller traffic to it is plaintext today. The worker hop is HTTP/2
+  without TLS inside the cluster network, which the existing `tonic` servers
+  in the codebase already accept. A ticket crosses that hop in the clear. This
+  matches the current posture and should be called out in security review.
+
+**Long-lived streams.** The relay has no idle timeout and no maximum
+lifetime. Its limits bear on workers as follows.
+
+- Worker streams count against balancerd's connection limit, 5,000 by default
+  and shared with SQL and HTTP.
+- On shutdown balancerd stops accepting after a wait, then gives connections
+  up to nine minutes, then exits. It cannot send an HTTP/2 `GOAWAY`, because
+  it does not parse the stream. A worker sees the stream drop, repeats the
+  handshake and reconnects, and an effect in flight is covered by the
+  reconnect grace.
+- Workers send HTTP/2 keepalive pings so that a dead path is noticed in
+  seconds.
+
+**The emulator.** The process orchestrator gives each named port a Unix
+socket, and can proxy it to a TCP listener on an ephemeral port
+(`src/orchestrator-process/src/lib.rs`). A new named port, `worker`, gets its
+socket automatically. For workers outside the container, the orchestrator
+must report the proxy's bound address so the handshake can return it.
+
+### I9. Code changes, by area
+
+Adding `CatalogItem::MetricSink` is the closest recent example of a new item
+kind, and the list follows what it touched.
+
+| Area | Change |
+|---|---|
+| Parser | `CREATE`, `ALTER`, `DROP`, `SHOW` for `WORKFLOW RUNTIME`. `CREATE TABLE ... FROM WORKFLOW RUNTIME` |
+| Planning | Plans for the above. `CatalogItemType` and `ObjectType` variants. Privilege rules for `USAGE`. The feature flag |
+| Durable catalog | A new item variant and proto version with a no-op upgrade. The table data source `WorkflowExport` |
+| In-memory catalog | `CatalogItem::WorkflowRuntime` holding relations, versions, rollout, and the IDs of its journal and engine arrangements |
+| Adapter | Sequencing for each statement. Bootstrap that recreates the relation indexes, the engine and the table dataflows. Drop handling. The handshake command. Builtin table updates for `mz_workflow_config` and the `mz_internal` relations |
+| Compute types and client | `DataflowDescription.workflow_engine`. The writer replica and targeted `AllowWrites`. The ticket key in `ComputeParameters` |
+| Compute | The engine branch in dataflow rendering. Hosting the driver task. The agenda and lookup operators |
+| `mz-workflow` (new) | Engine programs, journal codec, driver, worker protocol and gRPC server, identity hashing, verification |
+| clusterd and orchestration | The `worker` port and listener. Reporting TCP addresses in the process orchestrator |
+| environmentd | The handshake route. Ticket signing |
+| balancerd and orchestratord | The worker listener with ALPN, its resolver template and route parsing. Arguments and the ingress policy port |
+| Tests | As listed under [Testing](#testing) |
+
+### I10. Rules the earlier sections left loose
+
+**Ties.** Records in one append share a stamp. Where a rule orders two
+records, either they are records of one case, one scope or one effect, which
+never share an append because their handler waits for durability between
+steps, or the rule breaks a tie by a fixed key. Undo order among effects
+confirmed at one stamp, budget order among effects with one `ready_at`, and
+`on_conflict = first` all break ties by effect ID.
+
+**Budgets.** For an action's budget `b` with partition `p`:
+
+- An effect's *spend* in `b` is one unit toward a rate limit and its declared
+  value toward a value limit, in the partition given by its arguments.
+- Spend counts from the effect's first `attempting` row. It stops counting
+  when the effect ends `failed`, and when it is `compensated` unless the
+  budget counts undone effects.
+- *Use* at time `t` is the spend whose first `attempting` row is within the
+  budget's window before `t`. Windows slide, so use drains with no action.
+- An idle, valid effect is *over alone* if use, not counting itself, plus its
+  own spend exceeds the limit.
+- Effects that are otherwise admissible and not over alone are *contenders*.
+  They take the room left in order of `ready_at`, then effect ID. An effect is
+  over budget if use, plus the spend of contenders ahead of it, plus its own,
+  exceeds the limit.
+- An effect over a budget whose policy is to wait is blocked. One over a
+  budget whose policy is to fail gets a `failed` row from the gate without
+  being sent.
+
+**Loops.** These extend S7.
+
+- An iteration of `ctx.each` over a sequence has input
+  `{chain, prev, seed}`: its chain hash, the scope of the iteration before it,
+  and the loop's seed. The loop reads its items' seals from the last down to
+  the first that is sealed. If that seal's chain differs from the chain of the
+  items now given, the run fails, because the sequence changed under a sealed
+  prefix.
+- An iteration of `ctx.loop` has output `{state, stop}` and input
+  `{seed, prev}`. The loop reads its `checkpoint` key, starts after the newest
+  sealed iteration with that iteration's state, and skips the loop when its
+  `stop` is true.
+- A checkpoint read is recorded in the scope of the iteration after the
+  newest sealed one, so a seal that moves the checkpoint does not roll back
+  the run that read it.
+- A loop over a case's events reads the checkpoint, then the events after the
+  sealed iterations.
+- If the engine compensates an effect that any iteration declared, the loop's
+  checkpoint is voided and the loop runs again as its next generation.
+
+### I11. Expected cost of a step
+
+Not measured. With the timestamp policy of I4, a step that records one thing
+costs one `compare_and_append`, the time for the engine to read the record
+back and update, and for a step that involves user code, one round trip to a
+worker. Against the prototype's roughly 0.3 to 0.5 s, the two SQL commits, the
+fresh read through a session, and the subscription tick are gone. The slice
+proposed under [Minimal Viable Prototype](#minimal-viable-prototype) exists to
+measure this before the rest is built.
 
 ## Minimal Viable Prototype
 
@@ -2038,64 +2397,56 @@ stop.
 
 ## Open questions
 
+Technical questions that earlier drafts listed here are settled in
+[Implementation](#implementation): which controller owns a runtime, reading
+plain views, the order of records in one append, journal upgrades, and how a
+server name routes to a replica. What remains is below.
+
+**Product decisions.**
+
 1. **Naming.** `WORKFLOW RUNTIME`, `WORKFLOW`, or `AGENT`? The object holds many
    workflows, which argues against plain `WORKFLOW`. The keyword `RELATION` and
-   the shape of its clause are also a sketch. Product should choose before any
-   syntax ships.
-2. **Corporate proxies.** gRPC needs HTTP/2 end to end, which some outbound
-   proxies break. Do we need a WebSocket fallback carrying the same messages?
-3. **Replica routing.** How should the server name encode the replica so that
-   balancerd can resolve it without learning the catalog, and should the
-   worker listener be a separate balancerd port as proposed or a class of name
-   on the existing HTTPS port?
-4. **Which controller.** The engine needs to import indexes, which is compute's
-   ability. Scheduling one active instance is the storage controller's
-   behavior today. The [unified cluster](20260915_unified_cluster.md) narrows
-   the gap. Who owns the runtime's dataflows and its activation?
-5. **Reading plain views.** The first version reads only targets that exist as
-   data. Should the coordinator plan a small dataflow fragment per relation so
-   a `RELATION` can point at any view, and how would that fragment feed the
-   engine?
-   A related question is whether very large relations need an alternative to
-   a full in-memory arrangement, for example arranging only a declared
-   projection of columns.
-6. **Reference schemas.** The columns in this document are a proposal. Each
-   reference's schema is a compatibility commitment and needs its own review.
-   Three points are least settled. The prefixes for user fields (`arg_`,
-   `result_`, `input_`, `payload_`, `show_`) avoid collisions with system
-   columns at the cost of longer names. Nested objects become `jsonb`, where
-   record types or flattening are alternatives. And refusing a version that
-   retypes a column some table has is the safe default, but it lets an
-   introspection table block a deploy.
-7. **Result rows.** Three points need a decision. Whether the row should show
-   the newest accepted output, as proposed, or the newest output accepted or
-   not, which is fresher but may be withdrawn. Whether a result table should
-   carry a column saying the case is deciding again, or leave that to
-   introspection. And whether a case that ended with `ctx.end` should keep its
-   row only for `RETENTION`.
-   Also open is whether introspection needs a form that requires no setup, for
-   example relations served directly from the engine's arrangements on the
-   runtime's cluster, as per-replica introspection relations are today. That
-   would cost nothing when unused and would always be available for debugging,
-   but it could not carry user-typed columns or per-table privileges.
-8. **History.** Output tables forget a case after `RETENTION`. Is "keep it
-   yourself with a sink" enough, or do we want an append-only `history`
-   reference that is never retracted?
-9. **Input table growth.** Ingested input rows stay in the user's table until
+   the shape of its clause are also a sketch.
+2. **Result rows.** Whether the row shows the newest accepted output, as
+   proposed, or the newest output accepted or not. Whether a result table
+   should carry a column saying the case is deciding again. Whether a case that
+   ended with `ctx.end` should keep its row only for `RETENTION`.
+3. **Schemas.** The columns of the introspection and input references are a
+   proposal, and each is a compatibility commitment. The prefixes for user
+   fields, `jsonb` for nested objects, and refusing a version that retypes a
+   column some table has are the least settled parts.
+4. **History.** Tables forget a case after `RETENTION`. Is "keep it yourself
+   with a sink" enough, or do we want an append-only history that is never
+   retracted?
+5. **Input table growth.** Ingested input rows stay in the user's table until
    the user deletes them. Should the runtime, or a table option, expire them?
-10. **Business key records.** One record per confirmed effect is kept so its
-   business key is never admitted twice. Should an action be able to declare
-   how long that matters?
-11. **Group commit.** Is "one handler per key, each waiting for durability"
-    enough to guarantee no rule compares two records of one append? The
-    specification must answer this before group commit is enabled.
-12. **Journal format migrations.** A Materialize release may change record
-    shapes or engine rules. How are existing journals migrated, and how does
-    that interact with zero-downtime upgrades, where two versions of the engine
-    read one journal?
-13. **Isolation and limits.** Should a runtime require a dedicated cluster?
-    What are the limits on manifest size, imported relations, tables and
-    workers per runtime, and is 5 s the right bound on holding a read
-    timestamp?
-14. **Where the SDK lives,** and how it relates to the packages the
-    [Materialize SDK](20260706_materialize_sdk.md) design proposes.
+6. **Business key records.** One record per confirmed effect is kept forever so
+   its business key is never admitted twice. Should an action be able to
+   declare how long that matters?
+7. **Isolation.** Should a runtime require a dedicated cluster, or only
+   recommend one?
+8. **Where the SDK lives,** and how it relates to the packages the
+   [Materialize SDK](20260706_materialize_sdk.md) design proposes.
+
+**To confirm outside this repository.**
+
+9. **Cloud certificates and DNS.** I8 assumes the cloud balancer's certificate
+   and DNS cover a new first label under an environment's domain, and that
+   replica pods in cloud follow the naming the Kubernetes orchestrator
+   produces. Neither is visible from this repository.
+10. **Corporate proxies.** gRPC needs HTTP/2 end to end, which some outbound
+    proxies break. Do we need a WebSocket fallback carrying the same messages?
+
+**To measure.**
+
+11. **Step cost and the timestamp margin.** I4 and I11 are reasoned, not
+    measured. The first slice should measure a step and how far behind its
+    inputs the journal must run.
+12. **Memory for large relations.** Each declared relation is fully arranged on
+    every replica. Whether very large relations need an alternative, such as
+    arranging a declared projection of columns, depends on what users point
+    runtimes at.
+13. **Zero-setup introspection.** The engine's arrangements are registered like
+    log arrangements, so they could be exposed as per-replica introspection
+    relations with no tables created. Worth doing if debugging without setup
+    proves to matter.
