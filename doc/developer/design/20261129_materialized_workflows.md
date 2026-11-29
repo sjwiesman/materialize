@@ -90,8 +90,8 @@ complement.
 - Workers need outbound network access to Materialize only.
 - Users inspect and drive a runtime through ordinary tables with ordinary
   privileges. The runtime's internal state is not part of the user interface.
-- State held by a runtime is proportional to its live work, not to its
-  history, without a periodic job.
+- State held by a runtime is proportional to its declared relations and its
+  live work, not to its history, without a periodic job.
 - A customer can autoscale workers from a relation Materialize maintains.
 
 ## Out of Scope
@@ -343,11 +343,21 @@ Rules:
   above. Pointing a relation at a plain view is an
   [open question](#open-questions).
 - `DROP RELATION` is refused while a live version's manifest reads the alias.
-- A lookup needs its target arranged by the key. If an index on those columns
-  exists on the runtime's cluster, the engine shares it and adds no state.
-  Otherwise the engine builds its own arrangement, whose size is proportional
-  to the target. For a large target, create the index. Case relations do not
-  have this concern in the same way, since every one of their rows is a case.
+
+**Every relation is arranged by its key.** The runtime keeps each declared
+relation arranged by its key, in memory on its cluster, as part of the engine.
+The user creates no index for this. It is what makes a lookup fast: the driver
+reads a row directly from the arrangement at the run's timestamp, and the
+engine joins recorded reads against the same arrangement to notice when a row
+changes.
+
+The cost is memory proportional to the size of every declared relation, on
+every replica of the cluster. That is the main input to sizing a runtime's
+cluster, and it is a reason to declare a narrow materialized view in place of
+a wide table. The arrangements appear in the existing arrangement-size
+introspection relations, attributed to the runtime. Where an index on exactly
+the key columns already exists on the cluster, the engine imports it instead
+of building a second copy. This changes memory use only, not behavior.
 
 #### One runtime, many workflows
 
@@ -478,7 +488,7 @@ What this gives up is in [Alternatives](#alternatives).
 | Journal | The runtime's journal shard |
 | Input tables | The tables users created from input references |
 | Configuration | Manifests and rollout settings, from the catalog |
-| User relations | The runtime's declared relations, imported from an index on the cluster where one exists, otherwise from persist |
+| User relations | The runtime's declared relations, each arranged by its declared key |
 
 All are on the `EpochMilliseconds` timeline.
 
@@ -489,7 +499,7 @@ above it.
 |---|---|---|
 | **Cases** | Which cases exist: rows of case relations, explicit starts, children of existing cases, and cases derived for undos | Recursive (`iterate`): a child exists while a case that declares it exists |
 | **Ownership** | Each case's newest accepted run, its latest run, and the declarations it owns between them | |
-| **Current values** | The current value of every key some live run reads | Row keys are a semi-join of user relations against live reads, so what the engine derives is proportional to what is read. The semi-join needs each lookup target arranged by its key, shared with an existing index where there is one. Timer keys become present at their fire time |
+| **Current values** | The current value of every key some live run reads | Row keys are a semi-join of the relations' key arrangements against live reads, so what the engine derives beyond those arrangements is proportional to what is read. Timer keys become present at their fire time |
 | **Validity** | Which runs have a read that no longer matches | The join of recorded reads with current values |
 | **Settlement** | Which runs and scopes can be accepted, and which cases are fully decided | Recursive: a parent is settled when its children are |
 | **Gate** | Each effect's state, who holds each business key, conflicts, budgets, and which effects are admissible | Settle windows and budget windows are time-based |
@@ -659,7 +669,8 @@ lookup of its own, so a stale agenda item causes no write.
 1. The driver picks `read_at`, the newest timestamp the engine is complete for,
    and holds back compaction of the arrangements it will read at `read_at`.
 2. It sends a worker the case, the reason it is due, and a snapshot: the values
-   at `read_at` of the keys the case's previous run read.
+   at `read_at` of the keys the case's previous run read. Row values come from
+   the relations' key arrangements.
 3. The body runs. When it reads a key the snapshot lacks, the worker asks for
    it, the driver looks it up at the same `read_at`, and the body continues.
    The driver refuses a key in a relation the runtime does not declare or the
@@ -1067,10 +1078,9 @@ stop.
    data. Should the coordinator plan a small dataflow fragment per relation so
    a `RELATION` can point at any view, and how would that fragment feed the
    engine?
-   A related question is whether a lookup target read from persist should be
-   required to have an index on its key, so the memory it costs is visible and
-   owned by the user, or whether the engine should build the arrangement
-   silently as proposed.
+   A related question is whether very large relations need an alternative to
+   a full in-memory arrangement, for example arranging only a declared
+   projection of columns.
 6. **Reference schemas.** The columns in this document are a sketch. Each
    reference's schema is a compatibility commitment and needs its own review,
    along with a policy for evolving one.
