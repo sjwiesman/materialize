@@ -115,7 +115,10 @@ these terms.
 ### What a user writes
 
 ```python
-@workflow(cases=open_tickets)                 # one case per row of this relation
+tickets  = View("tickets",  row=Ticket)       # relations the runtime declares,
+payments = View("payments", row=Payment)      # referred to by alias
+
+@workflow(cases=tickets)                      # one case per row of `tickets`
 async def order_exception(ctx, ticket):
     payment = ctx.rows(payments)[ticket.order_id]
     if payment.open_chargeback:
@@ -258,12 +261,19 @@ records and updates the agenda.
 
 ```sql
 CREATE WORKFLOW RUNTIME support
-    IN CLUSTER workflows
+    IN CLUSTER workflows (
+        RELATION tickets  FROM support.open_tickets   KEY (case_id),
+        RELATION payments FROM payments.payment_state KEY (order_id)
+    )
     WITH (RETENTION = '7 days');
 
+ALTER WORKFLOW RUNTIME support
+    ADD RELATION carriers FROM logistics.carriers KEY (carrier_id);
+ALTER WORKFLOW RUNTIME support DROP RELATION carriers;
+
 -- Deploy a code version. The SDK generates the manifest from the user's
--- declarations: workflows, the relations and columns they read, actions and
--- observables with their policies.
+-- declarations: workflows, the relation aliases and columns they read,
+-- actions and observables with their policies.
 ALTER WORKFLOW RUNTIME support ADD VERSION '42' (MANIFEST = '<json>');
 
 -- Move cases to it, optionally a few at a time.
@@ -277,12 +287,94 @@ DROP WORKFLOW RUNTIME support CASCADE;
 
 The runtime is the only new object type. Workflows, actions and observables
 are declarations inside a version's manifest, not catalog objects, because
-their identity and schema come from user code and change with it. The runtime
-is the unit that has a cluster, an owner and a gate: an action's business key
-is admitted once across every workflow of a runtime.
+their identity and schema come from user code and change with it.
 
 `RETENTION` is how long a finished case remains visible before the runtime
 forgets it.
+
+#### Relations
+
+A `RELATION` clause declares one relation that user code may read.
+
+| Part | Example | Meaning |
+|---|---|---|
+| Alias | `payments` | The name user code uses. It exists only inside the runtime. It is not a catalog object and cannot be queried |
+| Target | `payments.payment_state` | A table, source table, materialized view, or a view indexed on the runtime's cluster. The runtime depends on it as a materialized view depends on its inputs, with the usual `DROP ... CASCADE` behavior |
+| Key | `(order_id)` | The columns that identify one row |
+
+Code uses a declared relation in two ways, and one declaration serves both.
+
+- As a **case relation**, `@workflow(cases=tickets)`: one case per row, with
+  the case ID taken from the key.
+- As a **lookup**, `ctx.rows(payments)[order_id]`: the row with that key, or
+  absent.
+
+Relations are declared on the object, not in the manifest, for five reasons.
+
+- *The catalog tracks dependencies.* Names are resolved once, at DDL time, so
+  renames, cascades, `SHOW CREATE` and deployment tools behave as they do for
+  any object. A name inside a manifest's JSON gets none of that.
+- *Code cannot widen its own reach.* Lookups are how row contents are sent to
+  workers. The owner declares what may be read. A version whose manifest reads
+  an alias the runtime does not declare is refused at `ADD VERSION`, and the
+  driver refuses a worker's request for a key outside the declared relations.
+- *Deploys are predictable.* The engine is rendered again only when the set of
+  relations changes. With the set on the object, `ADD VERSION` never restarts
+  the engine, and the step that does is an explicit `ADD RELATION`.
+- *Keys must be stated.* Materialize does not enforce keys and cannot infer
+  one.
+- *Code is decoupled from object names.* The same build runs against a staging
+  runtime whose aliases point elsewhere.
+
+What stays in code: which columns a lookup reads
+(`ctx.rows(payments, fields=("open_chargeback",))`), since that decides what
+counts as a read and changes with the code, and which keys, which are computed
+per run. The SDK generates the `RELATION` clauses from the code's declarations,
+so the two do not drift by hand.
+
+Rules:
+
+- A relation has one key. To look the same target up by another key, declare
+  it again under another alias.
+- If two rows of a target share a key, the runtime does not choose between
+  them. The lookup is reported in the `attention` output and the cases that
+  read it wait.
+- The first version reads only targets that already exist as data, as listed
+  above. Pointing a relation at a plain view is an
+  [open question](#open-questions).
+- `DROP RELATION` is refused while a live version's manifest reads the alias.
+- A lookup needs its target arranged by the key. If an index on those columns
+  exists on the runtime's cluster, the engine shares it and adds no state.
+  Otherwise the engine builds its own arrangement, whose size is proportional
+  to the target. For a large target, create the index. Case relations do not
+  have this concern in the same way, since every one of their rows is a case.
+
+#### One runtime, many workflows
+
+A runtime holds many workflows, and an environment may have many runtimes.
+
+Workflows that interact belong in one runtime:
+
+- *The gate is per runtime.* An action's business key is admitted once across
+  every workflow of a runtime. Two workflows that can both refund the same
+  order are only safe from doing it twice if they share a gate.
+- *Parents, children and undos* refer to cases of other workflows in the same
+  runtime.
+- *Each runtime has a fixed cost:* an engine, a journal, a driver and an append
+  every tick. One per workflow would be wasteful.
+
+Unrelated applications belong in separate runtimes:
+
+- *Isolation.* A runtime is the unit of cluster placement, failure and engine
+  restart. One team's `ADD RELATION` should not pause another team's cases.
+- *Ownership and privileges.* Output tables cover every workflow of a runtime,
+  so table privileges cannot separate two teams inside one.
+- *Settings.* Retention, declared relations and worker access are per runtime.
+
+The boundary has a consequence users must know: **deduplication stops at the
+runtime.** Two runtimes that send the same action for the same business key do
+not see each other. Actions that touch the same external resource belong in
+one runtime.
 
 The statements are gated by a system parameter, `enable_workflow_runtimes`.
 Its production default is a product decision.
@@ -317,7 +409,7 @@ any schema, under any name, and grants privileges on each as on any table.
 | `calls` | Tool or model call | observable, arguments, state, attempts, result or error |
 | `approvals` | Open request to a person | queue, case, what to show, asked time |
 | `timers` | Pending deadline | case, name, fire time |
-| `attention` | Thing an operator must resolve | kind (`unknown_effect`, `conflict`, `failed_undo`, `rejected_input`), subject, detail |
+| `attention` | Thing an operator must resolve | kind (`unknown_effect`, `conflict`, `failed_undo`, `rejected_input`, `duplicate_key`), subject, detail |
 | `logs` | Log line from a body | case, run, level, message, fields |
 
 **Input references.** Every input row carries a caller-chosen `id`. Rows with
@@ -357,14 +449,6 @@ SDK's client and a future Console are thin layers over the same tables.
 **The journal is not a reference.** It is internal, its format is not stable,
 and nothing above exposes it.
 
-#### Dependencies
-
-A version's manifest names the relations its code reads and the case relations
-that start its cases. The runtime depends on them as a materialized view
-depends on its inputs. In the first version these must be collections that
-already exist as data: tables, source tables, materialized views, or views
-indexed on the runtime's cluster. See [Open questions](#open-questions).
-
 ### The engine
 
 The engine is a set of differential dataflow programs, written in Rust in a new
@@ -394,7 +478,7 @@ What this gives up is in [Alternatives](#alternatives).
 | Journal | The runtime's journal shard |
 | Input tables | The tables users created from input references |
 | Configuration | Manifests and rollout settings, from the catalog |
-| User relations | The relations manifests name, imported from an index on the cluster where one exists, otherwise from persist |
+| User relations | The runtime's declared relations, imported from an index on the cluster where one exists, otherwise from persist |
 
 All are on the `EpochMilliseconds` timeline.
 
@@ -405,7 +489,7 @@ above it.
 |---|---|---|
 | **Cases** | Which cases exist: rows of case relations, explicit starts, children of existing cases, and cases derived for undos | Recursive (`iterate`): a child exists while a case that declares it exists |
 | **Ownership** | Each case's newest accepted run, its latest run, and the declarations it owns between them | |
-| **Current values** | The current value of every key some live run reads | Row keys are a semi-join of user relations against live reads, so state is proportional to what is read, not to the size of the user's tables. Timer keys become present at their fire time |
+| **Current values** | The current value of every key some live run reads | Row keys are a semi-join of user relations against live reads, so what the engine derives is proportional to what is read. The semi-join needs each lookup target arranged by its key, shared with an existing index where there is one. Timer keys become present at their fire time |
 | **Validity** | Which runs have a read that no longer matches | The join of recorded reads with current values |
 | **Settlement** | Which runs and scopes can be accepted, and which cases are fully decided | Recursive: a parent is settled when its children are |
 | **Gate** | Each effect's state, who holds each business key, conflicts, budgets, and which effects are admissible | Settle windows and budget windows are time-based |
@@ -433,12 +517,12 @@ record that becomes relevant at time `T` is introduced into the downstream
 collection at timestamp `T`, so a timer firing is an ordinary update at its
 instant. No scheduler process exists.
 
-**Changing the set of imported relations.** Adding a version whose code reads a
-relation the engine does not yet import changes the dataflow's inputs. In the
-first implementation the driver pauses, the engine is rendered again and
-hydrates from persist, and the driver resumes. No state is lost. Rendering the
-replacement beside the running engine and cutting over is a follow-up. Every
-other change to configuration is data and takes effect without a restart.
+**Changing the set of relations.** `ADD RELATION` and `DROP RELATION` change
+the dataflow's inputs. In the first implementation the driver pauses, the
+engine is rendered again and hydrates from persist, and the driver resumes. No
+state is lost. Rendering the replacement beside the running engine and cutting
+over is a follow-up. Every other change, including adding a version, is data
+and takes effect without a restart.
 
 **Running on every replica.** The engine runs on every replica of the cluster,
 like an index. A standby replica is therefore hydrated and can take over
@@ -578,6 +662,8 @@ lookup of its own, so a stale agenda item causes no write.
    at `read_at` of the keys the case's previous run read.
 3. The body runs. When it reads a key the snapshot lacks, the worker asks for
    it, the driver looks it up at the same `read_at`, and the body continues.
+   The driver refuses a key in a relation the runtime does not declare or the
+   worker's version does not list.
 4. The worker answers with the outcome, the keys the body read, and what it
    declared. It does not send back values. The driver records the values it
    sent, so the journal holds exactly what the engine held.
@@ -771,9 +857,10 @@ on reconnect.
   | Operation | Privilege |
   |---|---|
   | Create a runtime | `CREATE` on the schema and on the cluster |
-  | Add a version | Ownership of the runtime, and `SELECT` on every relation the manifest reads |
+  | Declare a relation | Ownership of the runtime, and `SELECT` on the target |
+  | Add a version | Ownership of the runtime |
   | Create a table from a runtime | Ownership of the runtime, and `CREATE` on the table's schema |
-  | Serve as a worker | `USAGE` on the runtime, and `SELECT` on every relation the version's manifest reads |
+  | Serve as a worker | `USAGE` on the runtime, and `SELECT` on the target of every relation the version's manifest reads |
   | Read an output table, write an input table | `SELECT` or `INSERT` on that table |
 
   A worker receives rows of the relations its workflows read. Requiring
@@ -963,8 +1050,10 @@ stop.
 
 ## Open questions
 
-1. **Naming.** `WORKFLOW RUNTIME`, `WORKFLOW`, or `AGENT`? Product should
-   choose before any syntax ships.
+1. **Naming.** `WORKFLOW RUNTIME`, `WORKFLOW`, or `AGENT`? The object holds many
+   workflows, which argues against plain `WORKFLOW`. The keyword `RELATION` and
+   the shape of its clause are also a sketch. Product should choose before any
+   syntax ships.
 2. **Transport.** WebSocket as proposed, or gRPC with ALPN support added to
    balancerd and the worker listener?
 3. **Per-runtime service.** Is a controller-maintained service per runtime the
@@ -974,9 +1063,14 @@ stop.
    ability. Scheduling one active instance is the storage controller's
    behavior today. The [unified cluster](20260915_unified_cluster.md) narrows
    the gap. Who owns the runtime's dataflows and its activation?
-5. **Reading plain views.** The first version reads only collections that exist
-   as data. Should the coordinator plan a small dataflow fragment per relation
-   so workflows can read any view, and how would that fragment feed the engine?
+5. **Reading plain views.** The first version reads only targets that exist as
+   data. Should the coordinator plan a small dataflow fragment per relation so
+   a `RELATION` can point at any view, and how would that fragment feed the
+   engine?
+   A related question is whether a lookup target read from persist should be
+   required to have an index on its key, so the memory it costs is visible and
+   owned by the user, or whether the engine should build the arrangement
+   silently as proposed.
 6. **Reference schemas.** The columns in this document are a sketch. Each
    reference's schema is a compatibility commitment and needs its own review,
    along with a policy for evolving one.
