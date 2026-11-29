@@ -34,9 +34,9 @@ This document proposes building that into Materialize as four parts:
    be forgotten.
 3. **A journal**, one persist shard per runtime that only the runtime writes,
    with `compare_and_append` as its fence against a second writer.
-4. **Workers**, processes the customer runs that host the user's code. They
-   connect out to Materialize, through balancerd, directly to the cluster
-   replica that hosts the runtime.
+4. **Workers**, processes the customer runs that host the user's code. A
+   worker asks `environmentd` how to connect, then opens a gRPC stream through
+   balancerd directly to the cluster replica that hosts the runtime.
 
 Users never query the journal. They create tables from a runtime, the way they
 create tables from a source. The main one is a *result table* per workflow,
@@ -254,7 +254,7 @@ flowchart TB
     W1 -->|connect| BAL
     W2 -->|connect| BAL
     BAL -->|relay| DRV
-    W1 -.->|ticket| ENV
+    W1 -.->|handshake| ENV
     APP -->|INSERT, SELECT| ENV
     ENV --> IN
     ENV --- OUT
@@ -924,8 +924,8 @@ customer's environment, natural backpressure, and scaling by adding processes.
 
 | Direction | Message | Purpose |
 |---|---|---|
-| Worker → driver | `Register` | First message: ticket, code version, digest of that version's manifest, kinds of work taken (`invoke`, `observe`, `act`) |
-| Driver → worker | `Registered` or `Refused` | Accept, or refuse with a reason: bad ticket, unknown version, digest mismatch, not the active replica, read-only |
+| Worker → driver | `Register` | First message: the ticket from the handshake, a worker ID, kinds of work taken (`invoke`, `observe`, `act`) |
+| Driver → worker | `Registered` or `Refused` | Accept, or refuse with a reason: bad or expired ticket, not the active replica, read-only |
 | Worker → driver | `Credit` | Grant capacity for N more tasks of a kind |
 | Driver → worker | `Task` | One unit of work with a deadline: run a body, run an observable, or perform an effect |
 | Worker → driver | `Need` | A running body read keys its snapshot lacks |
@@ -937,9 +937,9 @@ customer's environment, natural backpressure, and scaling by adding processes.
 
 **Rules.**
 
-- *Declarations are fixed by DDL.* A worker proves with the digest that it was
-  built against the deployed version. It cannot change declarations by
-  connecting.
+- *Declarations are fixed by DDL.* A worker proves in the handshake, with the
+  digest, that it was built against the deployed version. It cannot change
+  declarations by connecting.
 - *Credits bound work.* The driver never has more tasks outstanding on a
   connection than the worker granted. This is the worker's statement of
   capacity and the only flow control.
@@ -965,10 +965,12 @@ The protocol's full specification, with message schemas and conformance
 vectors for the identity hashes, is a deliverable of this work and lives beside
 the `mz-workflow` crate.
 
-### Networking: through balancerd, directly to the replica
+### Networking: a handshake, then gRPC through balancerd to the replica
 
-Workers connect to the active replica. `environmentd` is not on the data path.
-Its only role is to authenticate a worker and hand it a ticket.
+A worker connects in two steps. It first asks `environmentd` how to connect.
+It then opens a gRPC stream, through balancerd, directly to the replica that
+hosts the runtime. `environmentd` is on the path of the handshake only. No task
+passes through it.
 
 ```mermaid
 sequenceDiagram
@@ -976,11 +978,11 @@ sequenceDiagram
     participant E as environmentd
     participant B as balancerd
     participant C as clusterd (active replica)
-    W->>E: Request a ticket (authenticated as a role)
-    E-->>W: ticket, hostname, expiry
-    W->>B: TLS, SNI = the runtime's hostname
-    B->>C: relay to the worker port
-    W->>C: Register(ticket, version, digest, kinds)
+    W->>E: Connect request: runtime, version, manifest digest (authenticated as a role)
+    E-->>W: address, server name, ticket, expiry
+    W->>B: TLS with ALPN h2, SNI = server name
+    B->>C: relay HTTP/2 to the replica's worker port
+    W->>C: gRPC Connect stream opens, Register(ticket, kinds)
     C-->>W: Registered
     loop
         W->>C: Credit
@@ -989,36 +991,97 @@ sequenceDiagram
     end
 ```
 
+#### The handshake
+
+The worker calls a new endpoint on `environmentd`'s HTTP API, authenticated as
+a role the way any API request is.
+
+```
+POST /api/workflows/connect
+{"runtime": "db.schema.support", "code_version": "42", "manifest_digest": "9f2c..."}
+
+200
+{"address": "<balancerd host>:<worker port>",
+ "server_name": "<name that routes to the active replica>",
+ "ticket": "<signed>",
+ "expires_at": 1793905800000}
+```
+
+`environmentd` does every check that needs the catalog, because it has the
+catalog and `clusterd` does not.
+
+- The role holds `USAGE` on the runtime and `SELECT` on the target of every
+  relation the version reads.
+- The version exists, and the digest matches its deployed manifest.
+- The runtime has an active replica, which the controller knows.
+
+A failure is an ordinary HTTP error with a reason, before any stream is
+opened: `403` for privileges, `404` for an unknown runtime or version, `409`
+for a digest mismatch, `503` with a retry hint when no replica is active or the
+environment is read-only.
+
+On success the response tells the worker how to connect.
+
+- `address` is where to dial: balancerd's worker listener.
+- `server_name` is the TLS server name to present. It encodes the route to the
+  active replica's worker port. The worker treats it as opaque.
+- `ticket` is a short-lived credential naming the role, the runtime, the
+  version, the manifest digest, the replica it was issued for, an expiry and
+  the catalog's privilege epoch. It is signed with a key generated per runtime
+  and stored as an internal secret, which `clusterd` reads with the secrets
+  reader it already has for connections.
+
+The handshake is also how a worker finds the active replica. There is no
+stable per-runtime address to maintain. When the active replica changes, the
+stream closes, the worker repeats the handshake, and the answer names the new
+replica. This is the same step that follows a zero-downtime upgrade, where the
+replica's address changes with the deploy generation.
+
+#### The stream
+
+```proto
+service WorkflowRuntime {
+  rpc Connect(stream WorkerMessage) returns (stream RuntimeMessage);
+}
+```
+
+One bidirectional gRPC stream per worker process carries the messages listed
+under [Workers and the protocol](#workers-and-the-protocol). The driver
+verifies the ticket's signature, expiry, runtime and replica at `Register`. It
+does not consult the catalog. It refuses a ticket issued for another replica
+with `not_leader`, and the worker repeats the handshake.
+
+A ticket lives 15 minutes. Before it expires the worker repeats the handshake
+and presents the new ticket on the open stream. A stream whose ticket lapses is
+closed.
+
+#### What has to be built
+
 This is new ground. Today balancerd routes only to `environmentd`. `clusterd`
 has no externally reachable listener, no TLS and no authentication.
-`environmentd` validates tokens but issues none. The pieces needed:
+`environmentd` validates tokens but issues none.
 
-1. **A worker listener in `clusterd`.** One new port per replica process,
-   serving only while a driver in that process is active.
-2. **A stable address per runtime.** Replica service names contain the replica
-   and the deploy generation, so they change on failover and on upgrade. The
-   controller maintains one service per runtime that points at the active
-   replica's worker port and repoints it when the active replica changes. The
-   orchestrator interface gains the call to do so.
-3. **A route in balancerd.** Balancerd's HTTPS path already picks a target from
-   the SNI name, terminates TLS, optionally re-encrypts to the backend, and
-   relays bytes without parsing them. We add a class of hostname that resolves
-   to a runtime's service. Its tenant extraction, which today assumes the
-   target is `environmentd`, is extended for the new name.
-4. **Tickets.** `environmentd` gains an endpoint that issues a short-lived
-   signed ticket to an authenticated role holding the privileges below. The
-   ticket names the role, the runtime, the version and an expiry. The signing
-   key is generated per runtime and stored as an internal secret, which
-   `clusterd` reads with the secrets reader it already has for connections. The
-   driver verifies the ticket at registration and on each renewal.
-5. **Transport.** Balancerd's relay does no HTTP/2 negotiation today, so gRPC
-   would need ALPN support added on both hops. A WebSocket over HTTP/1.1 passes
-   through the existing relay unchanged and also survives corporate proxies. We
-   propose WebSocket with binary protobuf frames for the first version. See
-   [Open questions](#open-questions).
+1. **The handshake endpoint in `environmentd`,** with ticket signing and a
+   per-runtime key.
+2. **A worker listener in `clusterd`.** One new port per replica process,
+   serving gRPC only while a driver in that process is active, and verifying
+   tickets.
+3. **A worker listener in balancerd.** Balancerd's HTTPS path already picks a
+   target from the SNI name, terminates TLS, optionally re-encrypts to the
+   backend, and relays bytes without parsing them. That relay carries HTTP/2
+   unchanged, but balancerd negotiates no ALPN today, and gRPC clients require
+   `h2`. The worker listener is a separate port that offers only `h2`, and
+   offers it again on the backend hop when internal TLS is on. With internal
+   TLS off, `clusterd` accepts HTTP/2 without TLS.
+4. **Routing to a replica.** Balancerd resolves the server name to the active
+   replica's worker port. Its resolution and tenant extraction assume the
+   target is `environmentd` today and are extended for replica names.
+   `environmentd` composes the server name from the replica's service name,
+   which the controller already has.
 
-In the emulator, and in self-managed deployments without balancerd, a worker
-connects to the replica's worker port directly with the same ticket.
+In the emulator, and in self-managed deployments without balancerd, the
+handshake returns the replica's worker port as the address, and the worker
+connects to it directly with the same ticket.
 
 ### Single writer, failover and upgrades
 
@@ -1031,8 +1094,8 @@ wrong, or two controllers disagree, the epoch still admits one writer.
 
 **Activation.** A newly active driver waits until its engine reflects the
 journal up to its upper, appends its `leader` record, and starts its loops.
-Workers connected to the old replica are disconnected and reconnect to the same
-hostname.
+Workers connected to the old replica are disconnected. They repeat the
+handshake, which now names the new replica.
 
 **Read-only mode.** During a zero-downtime upgrade the new generation's
 replicas start read-only and hydrate. A driver writes and acts on external
@@ -1070,7 +1133,8 @@ on reconnect.
   A worker receives rows of the relations its workflows read. Requiring
   `SELECT` on them keeps registering as a worker from being a way around table
   privileges.
-- **Revocation.** Tickets live 15 minutes. The controller also tells the driver
+- **Revocation.** Tickets live 15 minutes, and a renewal repeats the privilege
+  checks. The controller also tells the driver
   when a relevant privilege is revoked, and the driver closes connections whose
   ticket predates the revocation.
 - **Surface.** The worker listener accepts only protocol messages, only from
@@ -1136,7 +1200,7 @@ testing carries more weight here.
 | Phase | Scope | Exit |
 |---|---|---|
 | 1 | `mz-workflow` crate: engine programs, journal with fence, driver with all loops, retirement. Catalog object, versions, tables from a runtime. Worker listener reached directly, in the emulator. Single-replica clusters. | The reference-engine comparison and the example applications pass |
-| 2 | Tickets, privileges, balancerd route, per-runtime service. `mz_internal` relations and metrics. Read-only mode. | Workers connect in a cloud environment. Upgrade tests pass |
+| 2 | Handshake and tickets, privileges, balancerd worker listener and replica routing. `mz_internal` relations and metrics. Read-only mode. | Workers connect in a cloud environment. Upgrade tests pass |
 | 3 | Multi-replica clusters with controller-driven activation and failover. | Failure-injection suite passes |
 | 4 | Follow-ups: engine replacement without a pause, pushing work to serverless targets, further SDKs. | |
 
@@ -1978,11 +2042,12 @@ stop.
    workflows, which argues against plain `WORKFLOW`. The keyword `RELATION` and
    the shape of its clause are also a sketch. Product should choose before any
    syntax ships.
-2. **Transport.** WebSocket as proposed, or gRPC with ALPN support added to
-   balancerd and the worker listener?
-3. **Per-runtime service.** Is a controller-maintained service per runtime the
-   right way to give balancerd a stable target? How quickly does the route
-   follow a failover?
+2. **Corporate proxies.** gRPC needs HTTP/2 end to end, which some outbound
+   proxies break. Do we need a WebSocket fallback carrying the same messages?
+3. **Replica routing.** How should the server name encode the replica so that
+   balancerd can resolve it without learning the catalog, and should the
+   worker listener be a separate balancerd port as proposed or a class of name
+   on the existing HTTPS port?
 4. **Which controller.** The engine needs to import indexes, which is compute's
    ability. Scheduling one active instance is the storage controller's
    behavior today. The [unified cluster](20260915_unified_cluster.md) narrows
