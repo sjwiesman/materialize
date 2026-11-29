@@ -130,8 +130,8 @@ async def order_exception(ctx, ticket):
     if remedy.kind == "refund":
         if remedy.amount_cents > 20_000:
             await ctx.approval("refund", show=remedy, queue="refunds")  # a person
-        await ctx.act(refund, order_id=ticket.order_id,
-                      amount_cents=remedy.amount_cents)                 # an effect
+        await ctx.maintain(refund, order_id=ticket.order_id,
+                           amount_cents=remedy.amount_cents)            # an effect
     return remedy
 ```
 
@@ -141,6 +141,12 @@ no longer matches, the function runs again, returns `reply_only`, and the
 approval request leaves the reviewer's queue. If the chargeback opens after the
 refund was paid, the new decision no longer declares the refund, and the undo
 that the `refund` action declares is sent.
+
+That is what `maintain` means: the effect holds while the case declares it. The
+other mode is `ctx.commit`, for a write that should happen once and then stand
+whatever changes later, such as a notification. And because this body returns
+a plain value, the case stays live and keeps reacting until its ticket leaves
+`tickets`. A body that wants to finish for good returns `ctx.end(value)`.
 
 ### Terms
 
@@ -154,6 +160,8 @@ that the `refund` action declares is sent.
 | **Declaration** | Something a run states that its case wants: an *effect* (a write to an external system), a *request* (a question for a tool, a model or a person), or a *child* (another case) |
 | **Action** | A named kind of effect, such as `refund`. It declares its *business key* (here `order_id`), whether it is idempotent, how to retry, and optionally its *undo* |
 | **Observable** | A named tool or model call. It may be called more than once, so it must be safe to repeat |
+| **Maintain, commit** | The two ways to declare an effect. A *maintained* effect is undone when an accepted run stops declaring it. A *committed* effect is sent once and never undone |
+| **Scope** | A part of a body whose result can be fixed independently: a step, one iteration of a loop, or a choice among several waits. Once a scope is *sealed*, later runs reuse its result instead of running it again |
 
 ### How a case progresses
 
@@ -189,10 +197,17 @@ that the `refund` action declares is sent.
    | Refused, permanent | `failed` |
    | No answer, or an answer that cannot say | Sent again with the same idempotency key if the action is idempotent and its window is open. Otherwise `unknown`, which waits for an operator |
 
-6. **Undo.** A confirmed effect that no case owns any longer is an *orphan*.
-   Its action's undo is declared on its behalf and passes the same gate.
-7. **Ending.** A case ends when its body returns a final result and that run is
-   accepted, when its row leaves the case relation, or when it is stopped.
+6. **Undo.** A confirmed, maintained effect that no case owns any longer is an
+   *orphan*. Its action's undo is declared on its behalf and passes the same
+   gate. Committed effects are never orphans.
+7. **Ending.** A case ends when its body returns `ctx.end(value)` and that run
+   is accepted, when its row leaves the case relation, or when it is stopped.
+   Ending by `ctx.end` is final: the case keeps its result and what it
+   committed. A case that ends because its row left or it was stopped has what
+   it maintained undone.
+
+This is the model in outline. [Specification](#specification) defines it
+exactly.
 
 ### What the model asks of user code
 
@@ -337,8 +352,9 @@ Rules:
 - A relation has one key. To look the same target up by another key, declare
   it again under another alias.
 - If two rows of a target share a key, the runtime does not choose between
-  them. The lookup is reported in the `attention` output and the cases that
-  read it wait.
+  them. A read of that key fails the run, the case's earlier decision is held,
+  and the key is reported in the `attention` output
+  ([S9](#s9-relations-and-duplicate-keys)).
 - The first version reads only targets that already exist as data, as listed
   above. Pointing a relation at a plain view is an
   [open question](#open-questions).
@@ -591,7 +607,7 @@ What this gives up is in [Alternatives](#alternatives).
 All are on the `EpochMilliseconds` timeline.
 
 **Programs.** The engine is organized as layers. Each reads only the layers
-above it.
+above it. [S6](#s6-derived-relations) defines every relation they compute.
 
 | Program | Computes | Notes |
 |---|---|---|
@@ -641,7 +657,7 @@ without rebuilding state.
 **One shard, one writer.** Everything the driver records goes into a single
 persist shard per runtime. Each record has a kind: run, read, declaration,
 acceptance, request, result, effect transition, stay, ingested input, log,
-leader.
+leader. [S5](#s5-journal-records) lists them with their fields.
 
 One shard, because recording a run writes its reads and its declarations with
 it, and they must become visible together. Persist's unit of atomicity is the
@@ -750,7 +766,8 @@ output reference. It is in `mz_internal`. See
 
 The driver is a component of `clusterd`, in the `mz-workflow` crate, hosted
 beside the engine. It runs one loop per agenda, each with bounded concurrency
-and at most one handler in flight per key.
+and at most one handler in flight per key. This section describes how it
+works. [S8](#s8-the-drivers-steps) gives each step exactly.
 
 **How it reads.** The driver uses the engine in two ways.
 
@@ -1046,6 +1063,725 @@ testing carries more weight here.
 | 2 | Tickets, privileges, balancerd route, per-runtime service. `mz_internal` relations and metrics. Read-only mode. | Workers connect in a cloud environment. Upgrade tests pass |
 | 3 | Multi-replica clusters with controller-driven activation and failover. | Failure-injection suite passes |
 | 4 | Follow-ups: engine replacement without a pause, pushing work to serverless targets, further SDKs. | |
+
+## Specification
+
+This section is normative. It defines the state, the derived relations, the
+driver's steps and the wire payloads precisely enough to implement. The
+sections above explain why. Where the two disagree, this section wins.
+
+A machine-checked form of the same rules, a TLA+ specification, ships with the
+`mz-workflow` crate. Rule names such as K5 below are shared with it.
+
+### S1. Conventions
+
+- **Time.** A *timestamp* is an `mz_timestamp`: milliseconds since the Unix
+  epoch on the `EpochMilliseconds` timeline. Durations are integer
+  milliseconds. Every time a rule compares is a timestamp. No rule reads a
+  process clock.
+- **Stamp.** Every journal record has a stamp, the timestamp of the append
+  that wrote it (see [The journal](#the-journal)). Stamp order is commit order.
+- **Values.** Inside the engine, values are typed rows. On the wire and in
+  identity hashes they are JSON, with these fixed renderings: integers and
+  `numeric` as JSON numbers with their exact digits, `text` and `uuid` as
+  strings, timestamps as ISO 8601 strings, SQL `NULL` in a present row as JSON
+  `null`. A reader parses any number with a fraction or exponent as an
+  arbitrary-precision decimal.
+- **Absent.** A key with no value is *absent*. Absent is distinct from JSON
+  `null` and is itself a value a read can record.
+- **Hash.** `H(tag, doc)` is the first 32 hex characters of
+  `sha256(JCS([tag, 1, doc]))`, where JCS is RFC 8785 canonical JSON and `1` is
+  the identity version. Decimals are encoded as strings before hashing. NaN,
+  infinities, and integers beyond 2^53 that no double carries exactly have no
+  canonical form and fail the run.
+- **Case ID.** For a case from a case relation, the first stay's ID is the
+  row's key rendered as text. Later stays are `<key>~<n>`. For a started or
+  child case it is the ID given.
+
+### S2. The programming interface
+
+What each operation of the body's context reads and declares. "Awaiting" a key
+that is absent ends the run as `pending` on that key.
+
+| Operation | Reads | Declares |
+|---|---|---|
+| `ctx.rows(rel, fields=)[k]`, `.get(k)` | One `row` key per field. `[k]` awaits the row, `.get` returns `None` when absent | |
+| `ctx.rows(rel).peek(k)` | The same keys, as *peeks*: recorded, but a change does not rerun the case | |
+| `ctx.rows(rel).until(k, pred, timeout=)` | The row, then a timer if the predicate does not hold | |
+| `ctx.observe(obs, *args)` | `result` key of the call | A request, if unanswered |
+| `ctx.approval(name, show=, material=, queue=)` | `result` key of the approval | A request to a person, if unanswered |
+| `ctx.maintain(action, args)` | `issue` key of the effect. `outcome` key when awaited | A *maintained* effect: it holds while the case declares it and is undone when an accepted run stops declaring it |
+| `ctx.commit(action, args, once_per=)` | `obligation` key. `outcome` key when awaited | A *committed* effect: sent once for its obligation and never undone |
+| `ctx.undo()` | `undoable` key of the case | The undo of the newest undoable effect the case owns, repeatedly until none is left |
+| `ctx.child(workflow, id, input)` | `child_result` key | A child case |
+| `ctx.step(fn, *args, key=)` | `sealed` key of the step's scope | Runs `fn` as a scope (S7) |
+| `ctx.each(name, items)`, `ctx.loop(name)` | `sealed` or `checkpoint` keys | Iterations as scopes |
+| `ctx.first(*waits, name=)` | `sealed` key, then the waits | A choice as a scope |
+| `ctx.all(*waits)` | Every wait's key | |
+| `ctx.sleep(d, name=)`, `ctx.sleep_until(t)` | `timer` key | Fixes the deadline on first read |
+| `ctx.events(name)`, `ctx.signal(name)` | `events` key | |
+| `ctx.end(value)` | | Returned from the body, asks to end the case with `value` as its result |
+| `ctx.now` | The run's `read_at` | |
+| `ctx.log(...)` | | A log line, recorded with the run |
+
+Any operation that awaits may take `timeout=`. It then reads only a `race` key
+that names the awaited key, so a late answer cannot rerun a body that already
+timed out.
+
+A body that returns without `ctx.end` leaves its case live: its return value is
+the case's current outcome, and the body runs again when something it read
+changes. A body that returns `ctx.end(value)` may not still maintain an effect
+in that run. It commits what should stay.
+
+**Determinism (H3).** A body is a function of its snapshot, `read_at`, the
+deadlines it was given and its code version. The SDK must end a run with
+exceptions user code cannot catch by accident, must offer `ctx.now` in place of
+a clock, and must fail a run that awaits anything other than a context
+operation.
+
+### S3. Keys
+
+A key names one readable value. The engine represents keys as a typed enum.
+The text form is used on the wire and in the `reads` output.
+
+| Key | Value when present | Absent when |
+|---|---|---|
+| `row(relation, id, column)` | The column's value, or an error when the key is duplicated (S9) | No row with that key |
+| `input(case)` | The input a parent or a `starts` row gave | The case does not exist at `read_at` |
+| `result(fingerprint)` | `{result, error}` of a call or an approval | No unexpired answer |
+| `child_result(case)` | `{status: done or failed, output, error, input}` | The child is neither finished nor failed, or its retained result expired |
+| `sealed(case, scope)` | `{status: done or voided, output, input}` | The scope is not sealed |
+| `checkpoint(case, loop)` | The seal of the loop's newest sealed iteration, with its index | No iteration is sealed |
+| `timer(case, name)` | `{fired_at}` | The clock is before the deadline of the latest run's read of it |
+| `race(case, name)` | The raced key's value if it appeared before the deadline, else `{timed_out: true}` | Neither yet |
+| `outcome(effect)` | `{state, result, error}` with state `confirmed`, `failed`, `unknown`, `superseded` or `compensated` | The effect has no final state |
+| `issue(case, effect)` | The first issue at or after `effect`, along the reissue chain, that is not released to the case | Never |
+| `decision(effect)` | An operator's decision on an `unknown` effect | No decision |
+| `obligation(id)` | The effects recorded for a commit obligation, oldest issue first | None recorded |
+| `events(case, name)` | The payloads, oldest first | No events |
+| `undoable(case)` | `{open, undoable}` as defined in S6 | Both empty |
+| `version(case)` | The code version assigned to the case | No rollout assigns it |
+
+`current(k)` is the value of key `k` at a timestamp. It is maintained for every
+key some live read names. The driver computes any other key on demand from the
+same arrangements.
+
+**Body input.** A case from a case relation reads the `row` keys of its own
+row. A started or child case reads its `input` key. If the input is absent the
+body does not run, and the run is `pending` on the input keys alone.
+
+**Deadlines.** `sleep(d, name)` uses the deadline fixed for `(case, name)` if
+one exists, otherwise `read_at + d`. The first recorded read of a timer fixes
+its deadline as a timer seal, and the driver passes fixed deadlines to every
+later run of the case, so a rerun cannot push its own deadline back.
+`sleep_until(t)` always uses `t`, and a run that records a different `t`
+replaces the seal. A name used inside a scope is prefixed with the scope.
+
+### S4. Identities
+
+The SDK computes each identity. The driver recomputes it from the worker's
+answer and rejects a mismatch (K1).
+
+```
+call fingerprint     = H("call",     {workflow, case, scope?, request})
+    request          = {kind: "observe", observable, version, args}
+approval fingerprint = H("approval", {workflow, case, scope?, name, material})
+business key         = JCS([args[f] for f in action.key])
+                       with the target's effect ID appended, for an undo
+effect ID            = H("effect",   {action, key, args: identity_args, issue})
+    identity_args    = args without fields at their declared default,
+                       and without the action's detail fields
+obligation           = H("obligation", {action, key, scope})
+    scope            = {workflow, row}    for once_per = "row" (the default)
+                     | {workflow, case}   for once_per = "case"
+                     | null               for once_per = "key"
+committed effect ID  = H("commit",   {obligation, issue})
+step label           = key's text, else H("step", args)[:16]
+iteration chain(i)   = H("each", [chain(i-1), item_i]), chain(-1) = H("each_seed", [input, init])
+idempotency key      = effect ID
+```
+
+Consequences an implementer must preserve:
+
+- A maintained effect's ID does not include its case. Two cases that declare
+  equal arguments under one business key declare the same effect, and it is
+  sent once.
+- Unequal arguments under one business key are two *versions* of the key, and
+  the gate sees a conflict (S6).
+- An approval's `show` and `queue` are not in its fingerprint. Rewording what a
+  reviewer sees keeps an answer already given. Changing a `material` field
+  asks again.
+- `issue` is 0 unless the declaration reissues. Issue `i + 1` carries
+  `reissue_of` naming issue `i`.
+
+### S5. Journal records
+
+Every record carries its stamp. Records are immutable. The only change to the
+journal besides appending is retraction by retirement (S10).
+
+| Record | Fields | Written by |
+|---|---|---|
+| `Leader` | epoch, replica | Activation |
+| `Run` | workflow, case, number, status (`done`, `pending`, `failed`), ends, output, error, reason, suspended_on, sleeps_until, read_at, code_version | Invoke |
+| `Read` | run, key, value or absent, premise, scope, fire_at, ref | Invoke |
+| `EffectDecl` | run, effect ID, action, key, args, issue, reissue_of, compensates, mode (`maintain`, `commit`), obligation, commit_after, commit_at, ready_at, scope, spend | Invoke |
+| `ChildDecl` | run, workflow, case, input, retain, scope | Invoke |
+| `ScopeEnd` | run, scope, output, input | Invoke |
+| `Declared` | case, kind (`effect`, `child`), ref | Invoke |
+| `Request` | fingerprint, kind (`observe`, `approval`), case, scope, request body, code_version | Invoke |
+| `Log` | run, level, message, fields | Invoke |
+| `TimerSeal` | case, name, fire_at | Invoke |
+| `Accepted` | run, scope | Settle |
+| `Result` | fingerprint, result or error, expires_at | Call, Ingest |
+| `Outbox` | effect ID, state (`attempting`, `retryable`, `confirmed`, `failed`, `unknown`), result, error, replaces, ended | Gate |
+| `Commitment` | effect ID, obligation, issue, effect_issue | Gate, Commit |
+| `Stay` | workflow, row key, n, event (`arrive`, `leave`, `back`, `depart`) | Stays |
+| `Input` | id, kind, fields of that input reference | Ingest |
+| `InputRejected` | id, reason | Ingest |
+
+Definitions over these records:
+
+- `runs(c)` is the `Run` records of case `c` in number order.
+- A read is a *premise* unless the run peeked it.
+- A *timed wait* is a pending run whose `suspended_on` holds only timer keys,
+  each read with a deadline after the run's `read_at`. Its deadline,
+  `sleeps_until`, is the least of them.
+- `attempts(e)` is the number of `attempting` rows of effect `e` over its whole
+  life.
+- `e` is *dirty* when one of its `attempting` rows is directly followed by
+  another `attempting` row. Otherwise it is *clean*.
+- The *window* of `e` opens at its first `attempting` row after its newest
+  `retryable` row.
+
+The driver also keeps memory that a crash erases, and nothing may depend on it
+surviving: the snapshot of an invocation in flight, the verdict of a settle
+check, and for each effect whether this process wrote its newest `attempting`
+row and has not yet sent the request. Such an effect is *fresh*. An effect that
+is `attempting` and not fresh is *uncertain*.
+
+### S6. Derived relations
+
+Each is a function of the journal and the other inputs at one timestamp. The
+engine programs compute them. Names in the left column are the terms the rules
+use.
+
+**Runs and ownership.**
+
+| Relation | Definition |
+|---|---|
+| `base(c)` | The newest run of `c` with an `Accepted` record for scope `''` |
+| `finished(c)` | `base(c)` has `ends`. That run is the *sealed run* of `c` and its output is the case's result |
+| `latest(c)` | For a finished case, its sealed run. Otherwise the newest run not retired |
+| `owning(c)` | The runs from `base(c)` to `latest(c)` inclusive. Every run when there is no base |
+| `sealed(c, S)` | The run with an `Accepted` record for scope `S`, with the output it recorded for `S` |
+| `live_reads(c)` | The premises of `latest(c)` of an unfinished case, except those made in a sealed scope |
+| `rolled_back(c)` | Some live read of `c` differs from `current` |
+| `owned(c)` | For `c` in `cases`: the effects and children the runs of `owning(c)` declare, in the body or in a sealed scope the run reaches |
+| `outcome(c)` | For a finished case, the sealed run's output. Otherwise the output of the newest done run |
+
+**Existence and certainty.**
+
+| Relation | Definition |
+|---|---|
+| `stopped(c)` | The row of `c` departed after its grace, or an ingested stop names `c` |
+| `cases` | A root that is not stopped, or a finished case, or a child that an owning run of a case in `cases` declares and that is not stopped. A root is a stay of a case relation's row, a started case, or a derived undo or check case. A finished case is in `cases` whatever else holds |
+| `settled(c)` | A root, a finished case, or a child that `latest(p)` declares for a parent `p` that stands |
+| `stands(c)` | `c` is settled, and `latest(c)` is neither failed nor rolled back |
+| `decided(c)` | `c` stands and `latest(c)` is `base(c)` |
+
+These nest: a decided case stands, a case that stands is settled, a settled
+case is in `cases`. A declaration is *held* when it is owned and its case does
+not want it through a latest run that stands.
+
+**Effects.**
+
+| Relation | Definition |
+|---|---|
+| `state(e)` | `compensated` when the undo of `e`, or an update that replaced `e`, is `confirmed`. Otherwise `idle` when `e` has no `Outbox` row or its newest is `retryable`. Otherwise its newest row's state |
+| `valid(e)` | `latest(c)` names `e` for some `c` that stands |
+| `wants(c, k)` | The effects of business key `k` that `latest(c)` names. When it names none, those in `owned(c)` |
+| `contended(e)` | Some case in `cases` wants another effect of `e`'s key whose state is `idle` |
+| `conflict(e)` | The key has an ingested resolution naming another effect, or it has none and `e` is contended. Under the action's `on_conflict = first`, the version with the earliest `ready_at` has no conflict |
+| `yields(f, e)` | `f` is `failed` or `unknown`, `e` is declared as the reissue of `f`, and `valid(e)`. Or `f` is `failed` and the key's resolution names `e` |
+| `blocks(f, e)` | `f` is another effect of `e`'s key, `state(f)` is not `idle` or `compensated`, `f` has not ended, and not `yields(f, e)` |
+| `committed(e)` | A `Commitment` record names `e` |
+| `kept_by_parent(e)` | A finished parent's sealed run declares a child, and `base` of that child declares `e` |
+| `ended(e)` | `state(e)` is `confirmed` or `failed`, `e` is committed or a sealed run declares it, and no live unfinished case owns it. Or some `Outbox` row lists `e` in `ended` |
+| `orphaned(e)` | `state(e)` is `attempting` or `confirmed`, `e` compensates nothing, no case in `cases` owns it, it is not committed, and no finished parent keeps it |
+| `blocked(e)` | The action is paused, or its check case has not returned false on current data, or a budget has no room, or the clock is before `ready_at` |
+| `admissible(e)` | `state(e)` is `idle`, `valid(e)`, not `conflict(e)`, no effect blocks `e`, and not `blocked(e)`. For an undo, see below |
+| `eligible(e)` | `admissible(e)`. This is the gate's agenda |
+
+**Undo.**
+
+| Relation | Definition |
+|---|---|
+| `askers(e)` | The cases with a `Declared` effect record for `e`, and every case with a `Declared` child record for an asker |
+| `undo_case(e)` | `e` is an orphan, `confirmed`, its action declares an undo, no live case declares another version of its key under an action with `update`, and no related orphan with an undo is in flight or was confirmed later. Two effects are related when one case has `Declared` records for both |
+| `undo_admissible(e)` | `undo_case(e)`, and every asker of `e` in `cases` is decided |
+| `asks(c, e)` | `c` stands and `latest(c)` names the undo of `e` |
+| `asked_undo(e)` | `e` is `confirmed`, some case asks for its undo, every case in `cases` that owns `e` asks for it, and every other asker in `cases` is decided |
+| Admissible, for an undo `u` of target `e` | `state(u)` is `idle`, `undo_admissible(e)` or `asked_undo(e)`, no admitted update of `e` is `attempting` or `unknown`, no effect blocks `u`, and not `blocked(u)` |
+| `undoable(c)` | The effects in `owned(c)` that are `confirmed`, not committed, and whose action declares an undo, newest confirmed first |
+| `open(c)` | The effects in `owned(c)` that compensate nothing and are `idle`, `attempting`, or `unknown` with no decision |
+| `released(c, e)` | `e` is `compensated` and `c` has no `Declared` record for the undo of `e` |
+| `updates(f, e)` | `f`'s action declares `update`, `f` is `confirmed`, not committed, owned by no case, not kept by a parent, no undo of `f` is `attempting` or `unknown`, and the latest run of a live case declares `e`, another version of `f`'s key |
+
+**Agenda.**
+
+| Agenda | Definition |
+|---|---|
+| `due(c)` | `c` is in `cases`, unfinished, and has no run or is rolled back |
+| `open_calls(fp)` | A `Request` of kind `observe` with no unexpired `Result`, read by the latest run of a case that stands |
+| `acceptable(c, '')` | `c` stands, is neither decided nor finished, and `latest(c)` is `done` or a timed wait |
+| `acceptable(c, S)` | `c` is settled and unfinished, `S` is not sealed, `latest(c)` ended `S`, and every premise made in `S` or under it is current |
+| `eligible(e)` | As above |
+| `commit_due(e)` | `e` is past the gate and not committed, no undo of `e` and no update replacing it has an `attempting` row, and either the latest run of a case that stands declares `e` in `commit` mode, or `e` is maintained with a commit time that has passed while an owning run of a live case declares it |
+| `stay_changes` | A row of a case relation with no open stay (`arrive`). An open stay whose row is gone (`leave`). A left stay whose row is back within the workflow's grace (`back`). A left stay whose grace has passed (`depart`) |
+| `inbox(id)` | A row of an input table with no `Input` or `InputRejected` record for its `id` |
+| `retirable` | S10 |
+
+**Shown to people.** An approval appears in the `approvals` output exactly
+while it has no answer and the latest run of a case that stands reads its
+result. It disappears while its run is rolled back and returns unchanged if the
+rerun asks again with the same fingerprint.
+
+**Derived cases.** For each effect with `undo_case(e)`, a case of the derived
+workflow `undo:<action>` exists with the effect's ID as its case ID and
+`{effect_id, args, result}` as input. Its body declares the action's undo with
+`compensates = e`. For each `idle`, valid effect of an action with a check, a
+case of `hold:<action>` exists with input `{effect_id, args}`. Its body may
+only read, and returns a boolean. The effect is blocked until that case's
+latest run is done, current, and returned false. Neither kind of case may
+declare an effect that can itself be orphaned (H7).
+
+### S7. Scopes
+
+A step, a loop iteration and a choice run inside the case's own run, as a
+*scope*. A scope's result can be fixed independently of the rest of the body.
+
+- **Names.** `step:<fn>:<label>`, `each:<name>:<index>`, `loop:<name>:<index>`,
+  `first:<name>`, nested with `/`. Reads, calls, approvals, effects and timers
+  made in a scope carry it, and calls and approvals hash it into their
+  fingerprint.
+- **Ending.** A run that finishes a scope reports it with the scope's output
+  and input. The driver records a `ScopeEnd`.
+- **Sealing.** When `acceptable(c, S)` holds, the settle step records
+  `Accepted(run, S)`. That is the scope's *seal*. An iteration is sealed only
+  after the one before it.
+- **Effect of a seal.** Reads made in a sealed scope stop being live, so they
+  no longer rerun the case. A later run that reaches the scope reads its
+  `sealed` key and takes the output without running the scope. A keyed step
+  whose sealed input differs from the arguments now given fails the run.
+- **Racing executions.** A run that executed a scope afresh is rolled back
+  once another run's execution of that scope is sealed, and its rerun reads
+  the seal.
+- **Ownership.** A case declares what a sealed scope declared, in the run that
+  sealed it, while one of its owning runs reaches the scope. A sealed scope no
+  owning run reaches is unreached, and its effects are orphans.
+- **After an undo.** A sealed scope that declared an effect the engine later
+  compensated is *voided*. A body that reaches it again runs it afresh as its
+  next generation, `step:<fn>~<g>:<label>`.
+- **Choices.** `ctx.first` ends its scope with the first wait to resolve, in
+  argument order. Once sealed, a wait that resolves later changes nothing.
+
+### S8. The driver's steps
+
+Each step below is one handler. A handler takes its decision from lookups it
+makes itself at a stated timestamp, never from the agenda item that woke it.
+"Append" means include in the driver's next journal append and wait for it to
+be durable.
+
+#### Invoke (K1)
+
+Input: a case `c` from `due`. One handler per case.
+
+1. Choose `read_at`, the newest timestamp the engine is complete for. Hold
+   compaction at `read_at`.
+2. Build the warm snapshot at `read_at`: the case's input keys, every key the
+   previous run of `c` read, and `version(c)`. If `version(c)` is absent and
+   more than one version serves the workflow, stop and wait.
+3. Send a worker registered for that version an invoke task with the snapshot,
+   the reason, and the case's fixed deadlines.
+4. Answer each `Need` with `current` at `read_at` for the keys asked. Refuse a
+   key outside the runtime's declared relations.
+5. If `max_needs` or `max_hold` is reached, cancel the task, release the hold,
+   and start again from step 1 with every key learned so far in the warm set.
+   Give up and report after `max_keys`.
+6. On the result, release the hold and verify (below). On failure record
+   nothing, count the violation, and back off the case.
+7. Compute `ready_at` for each declared effect: if the previous latest run of
+   `c` declared the same effect ID, keep its `ready_at`. Otherwise
+   `read_at + action.settle`.
+8. Append, in one append: the `Run`. One `Read` per key reported, with the
+   value the driver sent. One `EffectDecl`, `ChildDecl` and `ScopeEnd` per
+   declaration. One `Declared` per effect and child not already recorded for
+   `c`. One `Request` per unanswered call and approval not already recorded.
+   One `TimerSeal` per timer read with no fixed deadline, or with a different
+   `sleep_until` time. The `Log` lines.
+
+The append is unconditional: it reads nothing, accepts nothing and is never
+refused. A run recorded after one of its values changed is simply rolled back
+on arrival. A run recorded after its case finished is never read.
+
+**Verification.** Reject the answer if any of these fails.
+
+- Every key in `reads` was sent in the snapshot or a `Values` message.
+- Every fingerprint, effect ID, obligation and scope label equals the value
+  recomputed by S4.
+- Every argument, result and output fits the types the version declares.
+- `suspended_on` is non-empty exactly for `pending`, and each of its keys is in
+  `reads`.
+- `sleeps_until` equals the value recomputed from the reads.
+- `reissue_of` is absent on issue 0.
+- `ends` accompanies `done` only, and the run maintains no effect outside a
+  scope unless it read that effect failed or compensated.
+
+**Answering inline.** As an optimization, when a recorded run waits only on
+calls it asked for the first time, the handler may run the Call step for up to
+`eager_calls` of them and invoke the case again without waiting for the agenda.
+The result must be indistinguishable from the agenda doing the same work.
+
+#### Call
+
+Input: a fingerprint from `open_calls`. One handler per fingerprint.
+
+1. Look up that the call is still open.
+2. Send an observe task to a worker whose version declares the observable.
+3. On `ok`, append a `Result` with the result, and with
+   `expires_at = stamp + expire_after` if the call declared one.
+4. On a retryable error, a lost task, or an expired lease, retry by the
+   observable's policy. After the last attempt, or on a permanent error, append
+   a `Result` with the error and `expires_at = stamp + error_retry`. The body
+   sees the error raised. When it expires and a run still awaits the call, the
+   call is open again.
+
+#### Settle (K7)
+
+Input: `(c, scope)` from `acceptable`. One handler per case, so an acceptance
+and a scope seal of one case never overlap.
+
+1. Let `r` be `latest(c)`. Wait until the engine's frontier is past the stamp
+   of `r`.
+2. Look up `acceptable(c, scope)` at that frontier. If it does not hold, stop.
+3. Append `Accepted(r, scope)`.
+
+For scope `''`, if `r` has `ends`, this record is the *case seal*: from it on,
+the case is finished, `latest(c)` is `r`, and no later run of `c` is read. It
+is final. For any other scope the record is that scope's seal. The verdict of
+step 2 lives in memory between steps 2 and 3. A crash there writes nothing and
+the item is offered again.
+
+When the record ends a child that every parent declared with a retention, its
+`child_result` key becomes absent that long after the stamp.
+
+#### Gate (K5)
+
+Input: an effect `e` from `eligible`, or from the sweep. One handler per
+business key, holding an in-process lock on the key for each step. Undos pass
+the same handler on their own keys.
+
+```
+             admissible                  ok             its undo confirms
+  idle ------------------> attempting ------> confirmed - - - - - - - -> compensated
+    ^                       |  ^   |
+    |  retryable refusal,   |  |   |  uncertain and window open:
+    +- clean, attempt left -+  +---+  sent again
+                            |
+                            +----> failed    any other refusal, clean
+                            +----> unknown   any other refusal, dirty
+                            +----> unknown   uncertain and window closed
+```
+
+**Attempt.** Read `state(e)` and whether `e` is fresh.
+
+- `idle`: look up `admissible(e)`. If it holds, append an `Outbox` row
+  `attempting`. In the same append, if a standing run declares `e` in `commit`
+  mode, append its `Commitment`. On the row record `replaces`, the orphan this
+  version updates, if `updates(f, e)` holds for some `f`, and `ended`, the
+  ended effects of the key that the admission passes. If it does not hold,
+  append nothing.
+- `attempting` and uncertain: if the stamp of the next append would fall
+  inside `e`'s window, that is before window start plus `action.ttl` minus the
+  task timeout, append another `attempting` row, whatever `admissible` says.
+  Otherwise append `unknown`.
+- Anything else: stop.
+
+After an `attempting` row is durable, mark `e` fresh and go to Send.
+
+**Send.** Clear the fresh mark. Send an act task carrying the action, the
+arguments, the effect ID as idempotency key, and the attempt number. If an
+update replaces an orphan, the update action runs in place of the action. A
+lost task, after the reconnect grace, appends nothing and leaves `e`
+uncertain. Any answer is recorded by this table, where *left* means
+`attempts(e) < action.max_attempts`.
+
+| Answer | `e` is clean | `e` is dirty |
+|---|---|---|
+| `ok` | `confirmed`, with the result | `confirmed`, with the result |
+| `retryable`, attempt left | `retryable`: `e` is `idle` again and gives its key back | Nothing: `e` stays uncertain |
+| `retryable`, none left | `failed` | `unknown` |
+| `permanent` | `failed` | `unknown` |
+| `unknown`, attempt left | Nothing: `e` is uncertain | Nothing: `e` stays uncertain |
+| `unknown`, none left | `unknown` | `unknown` |
+
+A dirty refusal never records `failed` and never makes the effect idle,
+because the refusal says nothing about the earlier request. An exception the
+action body does not classify is the answer `unknown`.
+
+**Budget refusal.** An `idle`, valid effect that is over a budget declared with
+`on_exceed = fail` gets a `failed` row without being sent.
+
+**Sweep.** On activation and every `sweep` interval, find every effect that is
+`attempting` and not fresh, and run Attempt for it. This is the only recovery
+the gate needs.
+
+**The lock.** An effect holds its business key while its state is
+`attempting`, `confirmed`, `failed` or `unknown`. A `retryable` row gives the
+key back. So does the confirmation of its undo. A `failed` or `unknown` effect
+yields the key only as `yields` defines. An ended effect holds no key. A
+`failed` or `unknown` effect is never sent again.
+
+**Retry timing.** After a `retryable` refusal the handler waits the action's
+backoff before the next Attempt. This is timing only. No rule reads it.
+
+#### Commit (K9)
+
+Input: an effect from `commit_due`. Same handler and lock as the gate.
+
+1. Look up that `commit_due(e)` still holds.
+2. Append a `Commitment` for `e` with its obligation.
+
+A commitment is written in exactly three places: with the `attempting` row of
+an effect a standing run commits, here for an effect past the gate that a
+standing run commits (a *conversion*), and here for a maintained effect whose
+commit time passed. A committed effect is never an orphan and is never listed
+as undoable.
+
+#### Stays
+
+Input: an item from `stay_changes`. One handler per row key. Look up that the
+change still applies and append the `Stay` record. `arrive` opens stay `n`,
+which is case `<key>` for `n = 0` and `<key>~<n>` after. `depart` stops the
+case: what it maintains is orphaned and undone, and what it committed stays.
+
+#### Ingest
+
+Input: an input row from `inbox`. One handler per `id`.
+
+1. Validate: a start names a workflow of a live version and an unused case ID.
+   An event or stop names an existing case. An approval response names an open
+   approval. A conflict resolution names an effect of a contended key. An
+   effect decision names an `unknown` effect with no decision.
+2. Append an `Input` record with the row's fields, or an `InputRejected` with
+   the reason.
+
+An approval response's `Input` is what makes the approval's `result` key
+present. A decision is never taken back: an effect has at most one.
+
+#### Tick
+
+Every `tick`, if the driver has appended nothing since the last tick, make an
+empty append at the current wall-clock timestamp. It advances the journal's
+upper and writes no record.
+
+#### Activation and recovery
+
+On becoming active: wait until the engine reflects the journal up to its
+upper, append `Leader(epoch + 1)`, run the gate's sweep, start the loops. No
+other recovery exists. An invocation in flight recorded nothing, so its case
+is still due. A settle verdict in memory wrote nothing. An `idle` effect is
+attempted when admissible. An `attempting` effect is uncertain and takes the
+uncertain branch of Attempt.
+
+On any failed append: read the journal forward. If a `Leader` record with a
+higher epoch exists, stop all handlers and close worker connections.
+Otherwise retry.
+
+### S9. Relations and duplicate keys
+
+A `row` key reads the declared relation's arrangement by key. The engine
+counts rows per key for every relation whose key the planner cannot prove
+unique.
+
+- **Lookup.** If more than one row has the key at `read_at`, the key's value is
+  an error. The body's read raises `DuplicateKeyError`. Uncaught, the run is
+  `failed`, with the read recorded. A failed run withdraws nothing, so what the
+  case decided before is held: nothing new is sent and nothing is undone. When
+  the duplicate goes away the recorded read no longer matches and the case runs
+  again. The key is never treated as absent, since `.get` would then report a
+  missing row.
+- **Case relation.** Rows that share a key are one case, which exists while at
+  least one such row does. Its input read fails as above.
+- **Reporting.** Each duplicated `(relation, key)` appears in `attention` as
+  `duplicate_key` for as long as it lasts.
+- **NULL keys.** A row with NULL in a key column cannot be looked up and starts
+  no case.
+
+### S10. Retirement
+
+`retirable` is the set of journal records that satisfy one of the rules below.
+The Retire step retracts them, in ordinary appends, at a bounded rate. Each
+rule must be *monotone*: a record that satisfies it at one timestamp satisfies
+it at every later one.
+
+| Rule | Retirable records |
+|---|---|
+| Stale runs | The `Run`, `Read`, `EffectDecl`, `ChildDecl`, `ScopeEnd` and `Log` records of a run that is not an owning run of its case, that no `Accepted` record names, and that is not the newest done run of its case |
+| Sealed reads | `Read` records made in a sealed scope, of a run the seal does not need |
+| Superseded results | A `Result` that a newer `Result` for the same fingerprint replaced |
+| Dead requests | A `Request` and its `Result` that no kept run reads |
+| Ended cases | Every record of a case that is finished or stopped, whose effects all have final states with no undo outstanding and none inside a budget window, whose children are all retirable, that no kept run of another case names, and whose end is older than the runtime's `RETENTION` |
+| Applied inputs | An `Input` or `InputRejected` whose case is retired |
+
+Never retired while the case is kept: `Declared`, `Accepted`, and `Outbox`
+records. When a case is retired, each of its confirmed or failed effects keeps
+one `Outbox` record so its business key is never admitted again.
+
+Retirement must be invisible: retracting a retirable record changes no
+relation in S6.
+
+### S11. Versions and rollout
+
+- Each workflow has rollout settings: a live version, optionally a canary
+  version with a percentage, and a drain flag.
+- `version(c)` is the canary version when `crc32(case ID) mod 100` is below the
+  canary percentage, otherwise the live version. With drain, a case that has
+  run keeps the version of its newest run.
+- Every run reads `version(c)` and records it as a read. Changing a rollout
+  therefore rolls back the runs of the affected cases, and they run again on
+  their new version.
+- An undo or check case runs on the live version of the workflow whose case
+  declared the effect.
+- Two versions that declare the same action or observable must declare it
+  identically. `ADD VERSION` refuses otherwise.
+
+### S12. Task payloads
+
+Payloads are JSON. Field names are normative.
+
+**Invoke request.**
+
+| Field | Meaning |
+|---|---|
+| `invocation_id` | Unique per invocation. For logs and tracing only |
+| `workflow`, `case_id`, `code_version` | What to run |
+| `reason` | Why the case is due. For logs only. A body must not branch on it |
+| `read_at` | The timestamp of every value. Becomes `ctx.now` |
+| `snapshot` | `{values: {key: value}, absent: [key]}`. A key in neither is not in the snapshot |
+| `timers` | Deadlines the case already fixed, by timer or race key |
+
+**Invoke result.**
+
+| Field | Meaning |
+|---|---|
+| `status` | `pending`, `done` or `failed`. Over a transport without `Need`, also `needs` with only `missing` set |
+| `reads` | `{key, premise, scope, fire_at, ref}` for every key read, in first-read order. Keys only, no values |
+| `calls` | `{fingerprint, request, scope}` for each call whose result was absent |
+| `approvals` | `{fingerprint, name, queue, show, material, scope}` for each approval whose result was absent |
+| `effects` | `{effect_id, action, key, args, issue, reissue_of, compensates, mode, obligation, commit_after_ms, commit_at_ms, scope, spend}` for every effect declared this run |
+| `children` | `{workflow, case_id, input, retain_ms, scope}` |
+| `scopes_done` | `{scope, output, input}` for each scope that ended in this run |
+| `output` | The return value, or the value given to `ctx.end` |
+| `ends` | True when the body returned `ctx.end`. With `done` only |
+| `error` | `{type, message, traceback}` for `failed` |
+| `suspended_on` | For `pending`, the keys whose absence made the body wait |
+| `sleeps_until` | For a timed wait, its deadline |
+| `logs` | `{level, message, fields}` |
+
+**Observe.** Request `{observable, version, args, fingerprint, attempt}`.
+Result `{status: ok, result}` or
+`{status: error, class: retryable or permanent, error}`.
+
+**Act.** Request
+`{action, effect_id, idempotency_key, args, attempt, replaces}`. Result
+`{status: ok, result}` or
+`{status: error, class: retryable, permanent or unknown, error}`.
+
+### S13. Assumptions
+
+The guarantees below hold under these.
+
+| # | Assumption |
+|---|---|
+| A1 | Persist's `compare_and_append` is linearizable, and a shard's contents at a timestamp below its upper never change |
+| A2 | A body is a function of its snapshot, `read_at`, its fixed deadlines and its code version |
+| A3 | An observable may be called more than once |
+| A4 | An action body classifies outcomes honestly: `ok` means the write happened, `retryable` and `permanent` mean this request did not write, `unknown` means either. A lost answer also means either |
+| A5 | The target of an action with a nonzero `ttl` deduplicates by idempotency key and replays the first result for at least `ttl` plus one task timeout |
+| A6 | No undo or check case declares an effect that can be orphaned, and child nesting is acyclic |
+| A7 | An `unknown` effect is reissued only on an operator's decision |
+| A8 | For liveness only: handlers with work run, a replica becomes active, workers answer, and inputs change finitely often |
+
+Single-writer and commit-ordered stamps are not assumptions. The journal
+provides them.
+
+### S14. Properties the implementation must uphold
+
+These are the acceptance criteria for the engine and driver. The TLA+
+specification states each, and the test suites check them.
+
+| Property | Statement |
+|---|---|
+| Seal is final | A finished case stays finished with the same sealed run. A sealed scope keeps its run and output |
+| Accepted was valid | An accepted run was, at some instant after it was recorded, the latest run of a settled case, current, and done or a timed wait |
+| Withdrawal is decided | An effect becomes an orphan only because a valid run of each case that declared it omits it, and so does every later run |
+| No held admission | An `attempting` row is written for an idle effect only if the newest run of a settled case names it, is current and did not fail |
+| No undo while undecided | An `attempting` row is written for an idle undo only if every case that asked for its target and still exists is decided, or asks for the undo |
+| Recorded before applied | A write happens at a target only for an effect with an `attempting` row |
+| Applied once | An effect's write happens at most once. For a nonzero `ttl` this relies on A5 |
+| One write per key | Of the effects of one business key, at most one is written and not compensated, not counting an `unknown` effect whose reissue an operator chose, an ended effect, or an orphan an update replaced |
+| Outcome is true | A `confirmed` effect was written. A `failed` effect was not |
+| Final is stable | A `confirmed`, `failed` or `unknown` row never changes |
+| Given up is dead | A `failed` or `unknown` effect is never sent again |
+| Once per obligation | For a commit obligation, at most one effect is `attempting`, `confirmed` or `unknown` |
+| Committed is kept | A committed effect is never compensated |
+| Undo newest first | Orphans one case declared are undone newest confirmed first, one at a time |
+| Retirement is invisible | Retracting a retirable record changes no derived relation |
+| Reactive | Under A8, the newest run of every unfinished case becomes current, a current done run is accepted, and no effect stays `attempting` or admissible |
+
+### S15. What is not guaranteed
+
+Users and implementers should not assume these.
+
+- **Atomicity with the outside world.** An `attempting` row and an acceptance
+  each stand on a lookup. A change that lands after the lookup does not stop
+  the write that follows, and a change after an `attempting` row does not stop
+  its send. The consequence is an undo, not prevention.
+- **Progress while a case is undecided.** A case that stays pending on anything
+  but time, failed, or rolled back keeps what it holds, keeps a contended key
+  contended, and keeps undos of what it asked for waiting.
+- **No repeat after an undo.** A maintained effect that was undone and is
+  declared again is sent again, under its next issue. A write that must not
+  repeat is committed.
+- **A zero `ttl` and a crash.** A crash between an `attempting` row and its
+  send cannot be told from one after it. Such an effect ends `unknown`.
+- **Uncertainty resolves itself.** An `unknown` effect, and an undo that ends
+  `failed` or `unknown`, wait for an operator.
+- **Effects of one run together.** The effects one run declares are admitted
+  one by one.
+- **First through the gate.** Of two versions of a key declared at different
+  times, the first to get its `attempting` row takes the key.
+- **Deduplication across runtimes.** A business key is exclusive within one
+  runtime only.
+
+### S16. Configuration
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `tick` | 1 s | Longest the journal's upper stands still |
+| `max_needs` | 8 | `Need` messages answered in one invoke task |
+| `max_hold` | 5 s | Longest an invocation holds its read timestamp |
+| `max_keys` | 10,000 | Keys learned across restarts of one invocation |
+| `eager_calls` | 4 | Calls one invocation may answer inline |
+| `sweep` | 60 s | Interval of the gate's sweep |
+| `error_retry` | 5 min | How long a call's error result stands |
+| `lease` | 30 s | Task lease, renewed by heartbeats |
+| `resume_grace` | 60 s | How long a lost act task waits for its worker to reconnect |
+| `retire_rate` | 1,000 records per append | Bound on retractions per append |
+| Per action | | `key`, `settle`, `ttl` (0 means not idempotent), `max_attempts`, `backoff`, `on_conflict` (`hold` or `first`), `undo`, `update`, budgets, check |
+| Per observable | | `version`, `max_attempts`, `backoff` |
+| Per workflow | | case relation, `grace` |
 
 ## Minimal Viable Prototype
 
