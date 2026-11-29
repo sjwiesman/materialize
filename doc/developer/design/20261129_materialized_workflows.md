@@ -39,8 +39,9 @@ This document proposes building that into Materialize as four parts:
    replica that hosts the runtime.
 
 Users never query the journal. They create tables from a runtime, the way they
-create tables from a source, to see its cases and effects and to send it
-input.
+create tables from a source. The main one is a *result table* per workflow,
+holding what the workflow returned for each case. Others are for introspection
+and for sending input.
 
 ## The Problem
 
@@ -247,7 +248,7 @@ flowchart TB
         end
         J[(Journal)]
         IN[(Input tables)]
-        OUT[(Output tables)]
+        OUT[(Result and introspection tables)]
         UR[(User relations)]
     end
     W1 -->|connect| BAL
@@ -393,8 +394,9 @@ Unrelated applications belong in separate runtimes:
 
 - *Isolation.* A runtime is the unit of cluster placement, failure and engine
   restart. One team's `ADD RELATION` should not pause another team's cases.
-- *Ownership and privileges.* Output tables cover every workflow of a runtime,
-  so table privileges cannot separate two teams inside one.
+- *Ownership and privileges.* Result tables are per workflow, but
+  introspection tables cover every workflow of a runtime, so table privileges
+  cannot fully separate two teams inside one.
 - *Settings.* Retention, declared relations and worker access are per runtime.
 
 The boundary has a consequence users must know: **deduplication stops at the
@@ -409,28 +411,96 @@ Its production default is a product decision.
 
 Users see and drive a runtime through tables they create from it, following
 the pattern of [`CREATE TABLE ... FROM SOURCE`](20240625_source_versioning__table_from_sources.md).
+There are three kinds.
 
 ```sql
-CREATE TABLE support_cases   FROM WORKFLOW RUNTIME support (REFERENCE cases);
-CREATE TABLE support_waits   FROM WORKFLOW RUNTIME support (REFERENCE waits);
+-- A result table: what a workflow returns, one row per case.
+CREATE TABLE ticket_remedies FROM WORKFLOW RUNTIME support
+    (WORKFLOW order_exception);
 
--- Typed by the user's own declarations.
+-- Introspection tables: how the runtime is getting there.
+CREATE TABLE support_waits   FROM WORKFLOW RUNTIME support (INTROSPECTION waits);
 CREATE TABLE refunds         FROM WORKFLOW RUNTIME support
-    (REFERENCE effects FOR ACTION refund);
-CREATE TABLE ticket_cases    FROM WORKFLOW RUNTIME support
-    (REFERENCE cases FOR WORKFLOW order_exception);
+    (INTROSPECTION effects FOR ACTION refund);
 
--- An input.
+-- An input table.
 CREATE TABLE support_answers FROM WORKFLOW RUNTIME support
-    (REFERENCE approval_responses);
+    (INPUT approval_responses);
 ```
 
-A reference names one relation the runtime offers. It is either an *output*,
-which the runtime writes and users read, or an *input*, which users write with
-`INSERT` and the runtime reads. A user creates only the tables they want, in
-any schema, under any name, and grants privileges on each as on any table.
+A user creates only the tables they want, in any schema, under any name, and
+grants privileges on each as on any table. Result and introspection tables are
+written by the runtime and read by users. Input tables are written by users
+with `INSERT` and read by the runtime.
 
-**Schemas are typed.** Three rules apply to every reference.
+##### Result tables
+
+A result table is the main thing a workflow produces for SQL users. A workflow
+is a function from a case to a value, and its result table is that function as
+a relation: one row per case, holding what the workflow returned for it. It is
+to a workflow what a materialized view's contents are to its query.
+
+For the example workflow, whose cases come from `tickets` keyed by `case_id`
+and whose body returns a `Remedy`:
+
+```
+ticket_remedies (
+    case_id        text,      -- the case relation's key column, with its type
+    kind           text,      -- the fields of Remedy
+    amount_cents   int8,
+    rationale      text
+)
+```
+
+```sql
+-- Tickets the workflow decided to refund, joined with business data.
+SELECT t.customer_id, r.amount_cents
+FROM ticket_remedies r JOIN support.open_tickets t USING (case_id)
+WHERE r.kind = 'refund';
+```
+
+- **Columns.** First the case's key: for a workflow with a case relation, the
+  relation's key columns under their own names and types. For a workflow whose
+  cases are started explicitly or by a parent, one column `case_id text`. Then
+  the fields of the workflow's return type, typed as described below. A
+  workflow that returns a single value has one column, `result`. A workflow
+  that returns nothing has key columns only, and its table is the set of cases
+  that have reached a decision.
+- **Which value.** The row holds the output of the case's newest *accepted*
+  done run. That is the decision the runtime acts on: effects follow it too.
+  For a case that ended with `ctx.end(value)` it is that value, and it is
+  final.
+- **While a case is deciding again.** A case that is running again, waiting or
+  failed keeps its row as it was. This is the same hold that applies to its
+  effects. The row changes when a new run is accepted. A case that has never
+  had an accepted done run has no row.
+- **When a row leaves.** When the case's row leaves the case relation, or the
+  case is stopped, its result row is retracted. A case that ended with
+  `ctx.end` keeps its row until the case is retired, `RETENTION` after it
+  ended.
+- **Stays.** For a case relation, the row is that of the row's current stay.
+- **Consistency.** A result table is a deterministic function of the journal
+  at each timestamp, so it is consistent with the introspection tables and with
+  other result tables read at the same timestamp. It is not transactionally
+  consistent with the case relation: a new ticket has no result row until its
+  workflow has decided.
+
+Result tables are ordinary persisted collections. They can be indexed, joined,
+used in materialized views, sunk to Kafka, and read by other workflows as
+declared relations.
+
+##### Introspection tables
+
+A result table says what was decided. Introspection tables say everything
+else: which cases exist and what each waits on, what was read, which effects
+were declared and why one has not been sent, what needs a person. They serve
+operators, reviewers' queues, alerting and debugging.
+
+They are created on demand like result tables, from a fixed set of
+*introspection references* that Materialize defines.
+
+**Schemas are typed.** Three rules apply to every introspection and input
+reference.
 
 - *Every column has a SQL type.* Times are `timestamptz`, counts are integers,
   flags are `bool`. A column that holds one of a fixed set of values is `text`
@@ -438,15 +508,13 @@ any schema, under any name, and grants privileges on each as on any table.
 - *No column is a bag.* Where a value would be a list or a nested object, it is
   a relation of its own. What a case waits on is the `waits` reference, not a
   list column on `cases`.
-- *User-shaped data gets the user's types.* A refund's arguments, a workflow's
-  result and an event's payload differ per declaration, so they cannot be
-  columns of a table that covers every declaration. They appear in a *typed
-  reference*, `REFERENCE ... FOR ...`, whose extra columns come from that one
-  declaration. Nothing is `jsonb` unless the user's own type is.
+- *User-shaped data gets the user's types.* A refund's arguments and an
+  event's payload differ per declaration, so they cannot be columns of a table
+  that covers every declaration. They appear in a *typed reference*,
+  `... FOR ...`, whose extra columns come from that one declaration. Nothing is
+  `jsonb` unless the user's own type is.
 
 **General references** cover a whole runtime and have only system columns.
-
-*Outputs.*
 
 | Reference | One row per | Columns |
 |---|---|---|
@@ -464,7 +532,9 @@ any schema, under any name, and grants privileges on each as on any table.
 
 `logs.fields` is the one `jsonb` column. Log fields are free-form by nature.
 
-*Inputs.* Every input row carries a caller-chosen `id text`. Rows with the same
+##### Input tables
+
+Every input row carries a caller-chosen `id text`. Rows with the same
 `id` are one input, so a client can retry an `INSERT` safely.
 
 | Reference | A row means | Columns besides `id` |
@@ -482,10 +552,10 @@ no generic command table with a kind and a payload.
 
 | Reference | Direction | System columns | Added columns |
 |---|---|---|---|
-| `cases FOR WORKFLOW w` | Output | As `cases`, without `workflow` | The case's input, prefixed `input_`. The workflow's result, prefixed `result_` |
-| `effects FOR ACTION a` | Output | As `effects`, without `action` | The action's arguments, prefixed `arg_`. Its result, prefixed `result_` |
-| `calls FOR OBSERVABLE o` | Output | As `calls`, without `observable` | Arguments, prefixed `arg_`. Result, prefixed `result_` |
-| `approvals FOR APPROVAL w.name` | Output | As `approvals`, without `workflow` and `name` | What the reviewer is shown, prefixed `show_` |
+| `cases FOR WORKFLOW w` | Introspection | As `cases`, without `workflow` | The case's input, prefixed `input_`. The workflow's result is in its result table |
+| `effects FOR ACTION a` | Introspection | As `effects`, without `action` | The action's arguments, prefixed `arg_`. Its result, prefixed `result_` |
+| `calls FOR OBSERVABLE o` | Introspection | As `calls`, without `observable` | Arguments, prefixed `arg_`. Result, prefixed `result_` |
+| `approvals FOR APPROVAL w.name` | Introspection | As `approvals`, without `workflow` and `name` | What the reviewer is shown, prefixed `show_` |
 | `starts FOR WORKFLOW w` | Input | `id`, `case_id` | The workflow's input, prefixed `input_` |
 | `events FOR EVENT w.name` | Input | `id`, `case_id` | The event's payload, prefixed `payload_` |
 | `effect_decisions FOR ACTION a` | Input | As `effect_decisions` | The result to record when the choice is `done`, prefixed `result_` |
@@ -503,8 +573,9 @@ result_provider_ref text
 `starts` and `events` exist only as typed references, because a start's input
 and an event's payload have no type outside one declaration.
 
-**Where the types come from.** A version's manifest carries, for each workflow
-input and result, action arguments and result, observable arguments and
+**Where the types come from.** This applies to result tables and typed
+references alike. A version's manifest carries, for each workflow input and
+result, action arguments and result, observable arguments and
 result, approval and event, a list of columns with SQL types. The SDK derives
 them from the code's type annotations.
 
@@ -540,12 +611,12 @@ default. This is the rule tables from sources follow.
   is refused at `ADD VERSION`, with the tables named. The user drops those
   tables, or declares the changed action or workflow under a new name. This is
   how any dependency on a column behaves in the catalog.
-- General references never change with user code.
+- General introspection and input references never change with user code.
 
 **What this looks like in use.**
 
 ```sql
--- What is this ticket waiting on?
+-- A ticket has no remedy yet. What is it waiting on?
 SELECT kind, subject, since FROM support_waits
 WHERE workflow = 'order_exception' AND case_id = 'ticket-3';
 
@@ -561,12 +632,16 @@ VALUES ('a-881', '9a8b7c', 'approved', 'ana');
 SELECT kind, action, effect_id, message FROM support_attention;
 ```
 
-Output tables are ordinary persisted collections. They can be indexed, joined
-with business data, used in materialized views and sunk to Kafka. The Python
-SDK's client and a future Console are thin layers over the same tables.
+Introspection tables are ordinary persisted collections too. The Python SDK's
+client and a future Console are thin layers over these tables, and the SDK's
+deploy command can create a standard set of them.
 
 An input the runtime cannot apply, such as an event for a case that does not
 exist, appears in `attention` as a `rejected_input` with the reason.
+
+Runtime-level status that is not about individual cases, such as connected
+workers and backlog, is in `mz_internal`. See
+[Observability](#observability-and-autoscaling).
 
 **The journal is not a reference.** It is internal, its format is not stable,
 and nothing above exposes it.
@@ -620,7 +695,7 @@ above it. [S6](#s6-derived-relations) defines every relation they compute.
 | **Orphans** | Confirmed effects no case owns, and whether each undo may proceed | Recursive: an undo waits for every case that asked for its target |
 | **Agenda** | The work for the driver, below | |
 | **Retirement** | Journal records that no program can ever read again | See [continuous maintenance](#continuous-maintenance) |
-| **Exports** | The output references | Rendered only for references that have tables |
+| **Exports** | Workflow results and the introspection references | Rendered only for those that have tables |
 
 **The agenda.** These collections are the engine's instructions to the driver.
 
@@ -738,15 +813,16 @@ One thing is kept on purpose. A confirmed effect leaves a single small record
 for its business key after everything else about it is retired, so the same
 effect can never be admitted twice. See [Open questions](#open-questions).
 
-Output tables follow the same retention: a finished case's rows are retracted
+Result and introspection tables follow the same retention: a finished case's rows are retracted
 from `cases`, `runs` and the others when the case is retired. Users who want
 history for longer keep it the way they keep any history in Materialize, with a
 sink or their own table.
 
 ### Output tables
 
-Each output reference is a collection the engine derives from the journal and
-its other inputs. For each reference that has at least one table, the engine
+Each result table and each introspection reference is a collection the engine
+derives from the journal and its other inputs. For each one that has at least
+one table, the engine
 renders an export that writes the collection to the table's shard with the
 self-correcting persist sink that materialized views use.
 
@@ -759,7 +835,7 @@ self-correcting persist sink that materialized views use.
 - Exports obey read-only mode like any persist sink.
 
 Information about connected workers is not deterministic, so it is not an
-output reference. It is in `mz_internal`. See
+introspection reference. It is in `mz_internal`. See
 [Observability](#observability-and-autoscaling).
 
 ### The driver
@@ -1008,7 +1084,7 @@ New relations in `mz_internal`:
 |---|---|
 | `mz_workflow_runtimes` | Runtime, cluster, active replica, epoch, status |
 | `mz_workflow_versions` | Runtime, version, manifest digest, rollout state, cases assigned |
-| `mz_workflow_tables` | Runtime, table, reference, direction |
+| `mz_workflow_tables` | Runtime, table, kind (`result`, `introspection`, `input`), workflow or reference |
 | `mz_workflow_workers` | Runtime, connection, role, version, kinds, credits, tasks in flight, connected since |
 | `mz_workflow_backlog` | Runtime, version, kind, actionable count, age of the oldest |
 | `mz_workflow_runtime_statuses` | Status history, as sources and sinks have |
@@ -1278,6 +1354,7 @@ use.
 | `rolled_back(c)` | Some live read of `c` differs from `current` |
 | `owned(c)` | For `c` in `cases`: the effects and children the runs of `owning(c)` declare, in the body or in a sealed scope the run reaches |
 | `outcome(c)` | For a finished case, the sealed run's output. Otherwise the output of the newest done run |
+| `result(c)` | For `c` in `cases`: the output of the newest run of `c` that is `done` and has an `Accepted` record for scope `''`. This is the row of `c` in its workflow's result table. It differs from `outcome(c)`, which a parent reads and which may come from a run not yet accepted |
 
 **Existence and certainty.**
 
@@ -1925,24 +2002,35 @@ stop.
    record types or flattening are alternatives. And refusing a version that
    retypes a column some table has is the safe default, but it lets an
    introspection table block a deploy.
-7. **History.** Output tables forget a case after `RETENTION`. Is "keep it
+7. **Result rows.** Three points need a decision. Whether the row should show
+   the newest accepted output, as proposed, or the newest output accepted or
+   not, which is fresher but may be withdrawn. Whether a result table should
+   carry a column saying the case is deciding again, or leave that to
+   introspection. And whether a case that ended with `ctx.end` should keep its
+   row only for `RETENTION`.
+   Also open is whether introspection needs a form that requires no setup, for
+   example relations served directly from the engine's arrangements on the
+   runtime's cluster, as per-replica introspection relations are today. That
+   would cost nothing when unused and would always be available for debugging,
+   but it could not carry user-typed columns or per-table privileges.
+8. **History.** Output tables forget a case after `RETENTION`. Is "keep it
    yourself with a sink" enough, or do we want an append-only `history`
    reference that is never retracted?
-8. **Input table growth.** Ingested input rows stay in the user's table until
+9. **Input table growth.** Ingested input rows stay in the user's table until
    the user deletes them. Should the runtime, or a table option, expire them?
-9. **Business key records.** One record per confirmed effect is kept so its
+10. **Business key records.** One record per confirmed effect is kept so its
    business key is never admitted twice. Should an action be able to declare
    how long that matters?
-10. **Group commit.** Is "one handler per key, each waiting for durability"
+11. **Group commit.** Is "one handler per key, each waiting for durability"
     enough to guarantee no rule compares two records of one append? The
     specification must answer this before group commit is enabled.
-11. **Journal format migrations.** A Materialize release may change record
+12. **Journal format migrations.** A Materialize release may change record
     shapes or engine rules. How are existing journals migrated, and how does
     that interact with zero-downtime upgrades, where two versions of the engine
     read one journal?
-12. **Isolation and limits.** Should a runtime require a dedicated cluster?
+13. **Isolation and limits.** Should a runtime require a dedicated cluster?
     What are the limits on manifest size, imported relations, tables and
     workers per runtime, and is 5 s the right bound on holding a read
     timestamp?
-13. **Where the SDK lives,** and how it relates to the packages the
+14. **Where the SDK lives,** and how it relates to the packages the
     [Materialize SDK](20260706_materialize_sdk.md) design proposes.
