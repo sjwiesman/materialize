@@ -32,8 +32,9 @@ This document proposes building that into Materialize as four parts:
 2. **An engine written as differential dataflow programs**, which decides
    continuously what should run, what may be sent, what is settled and what can
    be forgotten.
-3. **A journal**, one persist shard per runtime that only the runtime writes,
-   with `compare_and_append` as its fence against a second writer.
+3. **A journal**, one persist shard per runtime. Any replica of the cluster may
+   append to it, and `compare_and_append` keeps their appends consistent. Only
+   one replica at a time hands work to workers.
 4. **Workers**, processes the customer runs that host the user's code. A
    worker asks `environmentd` how to connect, then opens a gRPC stream through
    balancerd directly to the cluster replica that hosts the runtime.
@@ -85,7 +86,8 @@ complement.
 - An external effect is sent at most once per business key, or is marked as
   uncertain for an operator. This holds across replica failure and
   zero-downtime upgrades.
-- At most one writer acts for a runtime at any time, enforced by the system.
+- At most one replica hands work to workers at any time, enforced by the
+  system. Every replica may record to the journal without corrupting it.
 - No user code and no user credentials for external systems run or live inside
   `environmentd` or `clusterd`.
 - Workers need outbound network access to Materialize only.
@@ -727,32 +729,52 @@ without rebuilding state.
 
 ### The journal
 
-**One shard, one writer.** Everything the driver records goes into a single
-persist shard per runtime. Each record has a kind: run, read, declaration,
-acceptance, request, result, effect transition, stay, ingested input, log,
-leader. [S5](#s5-journal-records) lists them with their fields.
+**One shard.** Everything a driver records goes into a single persist shard
+per runtime. Each record has a kind: run, read, declaration, acceptance,
+request, result, effect transition, stay, ingested input, log, dispatcher.
+[S5](#s5-journal-records) lists them with their fields.
 
 One shard, because recording a run writes its reads and its declarations with
 it, and they must become visible together. Persist's unit of atomicity is the
 shard. Atomic writes across shards are txn-wal's job, only `environmentd`
 drives txn-wal, and writing a table's shard from `clusterd` is undefined
-behavior by txn-wal's own warning. A single shard gives the driver an atomic
+behavior by txn-wal's own warning. A single shard gives a driver an atomic
 write of any mix of records with one `compare_and_append`.
 
-**The append is the fence.** `compare_and_append` succeeds only when the
-caller's expected upper equals the shard's upper, and it linearizes all
-writers. A driver whose append succeeds has therefore seen every record written
-before its own. When a driver becomes active it appends a `leader` record with
-a new epoch. A driver whose append fails reads forward, finds a higher epoch
-than its own, and stops. A deposed driver can never record anything after its
-successor's first write, whatever answers it still receives from workers.
+**Any replica may append.** Every replica runs a driver, and every driver may
+write the journal. What keeps them from contradicting each other is how they
+append, not who they are.
+
+`compare_and_append` succeeds only when the caller's expected upper equals the
+shard's upper, and it linearizes all writers. A driver makes a decision from
+its engine's view at a frontier that covers the journal up to some upper `u`,
+and appends expecting `u`. If the append succeeds, no record was written
+between the view and the append, so the decision was made with everything
+before it in sight. If it fails, another replica wrote first. The driver waits
+for its engine to reach the new upper, checks each pending decision again, and
+appends what still holds.
+
+Two replicas therefore cannot both accept the same run, ingest the same input
+twice, or retract the same record twice. The second to try sees the first's
+record before it can append, and finds it has nothing left to do. This is the
+critical section that optimistic concurrency control needs, and the journal
+provides it without a leader.
+
+**One replica dispatches.** A record derived from the journal alone can be
+written by anyone. Handing a task to a worker is different. Two replicas that
+both send the same effect have sent it twice, and a replica that finds another
+replica's attempt in flight cannot tell a live attempt from an abandoned one.
+So exactly one replica is the *dispatcher*: the only one that accepts worker
+connections and sends tasks. On every other replica, the worker-facing half of
+the driver does nothing. See
+[One dispatcher](#one-dispatcher-failover-and-upgrades).
 
 **Stamps are write timestamps.** Each append happens at one timestamp, the
 shard's upper, and advances the upper past it. Every record in the append
 carries that timestamp as its stamp. Three useful properties follow.
 
-- Stamps are in commit order, because one fenced writer takes them from the
-  shard's own upper.
+- Stamps are in commit order, because every writer takes them from the shard's
+  own upper.
 - Two appends never share a stamp.
 - The driver knows the timestamp of its own write. "Check strictly after it was
   recorded" means waiting for the engine's frontier to pass that timestamp.
@@ -765,8 +787,8 @@ before its next step. Where a rule orders records of different effects, it
 breaks ties by effect ID ([I10](#i10-rules-the-earlier-sections-left-loose)).
 
 **Keeping time moving.** The engine's frontier cannot pass the journal's upper.
-If the upper stood still, no timer would fire and no input would be seen. The
-active driver advances it with empty appends so that it follows the engine's
+If the upper stood still, no timer would fire and no input would be seen. A
+driver advances it with empty appends so that it follows the engine's
 other inputs, a little behind them. Why behind, and by how much, is in
 [I4](#i4-timestamps).
 
@@ -806,7 +828,8 @@ Two properties make this safe.
   a retraction computed at one timestamp is still correct when it is written
   later. The implementation must uphold this for every rule above, and tests
   must check it.
-- *Retraction goes through the fence.* Only the active driver retracts.
+- *Retraction is a conditional append* like any other, so two replicas cannot
+  retract one record twice.
 
 One thing is kept on purpose. A confirmed effect leaves a single small record
 for its business key after everything else about it is retired, so the same
@@ -924,7 +947,7 @@ customer's environment, natural backpressure, and scaling by adding processes.
 | Direction | Message | Purpose |
 |---|---|---|
 | Worker → driver | `Register` | First message: the ticket from the handshake, a worker ID, kinds of work taken (`invoke`, `observe`, `act`) |
-| Driver → worker | `Registered` or `Refused` | Accept, or refuse with a reason: bad or expired ticket, not the active replica, read-only |
+| Driver → worker | `Registered` or `Refused` | Accept, or refuse with a reason: bad or expired ticket, not the dispatcher, read-only |
 | Worker → driver | `Credit` | Grant capacity for N more tasks of a kind |
 | Driver → worker | `Task` | One unit of work with a deadline: run a body, run an observable, or perform an effect |
 | Worker → driver | `Need` | A running body read keys its snapshot lacks |
@@ -976,7 +999,7 @@ sequenceDiagram
     participant W as Worker
     participant E as environmentd
     participant B as balancerd
-    participant C as clusterd (active replica)
+    participant C as clusterd (dispatcher replica)
     W->>E: Connect request: runtime, version, manifest digest (authenticated as a role)
     E-->>W: address, server name, ticket, expiry
     W->>B: TLS with ALPN h2, SNI = server name
@@ -1001,7 +1024,7 @@ POST /api/workflows/connect
 
 200
 {"address": "<balancerd host>:<worker port>",
- "server_name": "<name that routes to the active replica>",
+ "server_name": "<name that routes to the dispatcher replica>",
  "ticket": "<signed>",
  "expires_at": 1793905800000}
 ```
@@ -1012,25 +1035,25 @@ catalog and `clusterd` does not.
 - The role holds `USAGE` on the runtime and `SELECT` on the target of every
   relation the version reads.
 - The version exists, and the digest matches its deployed manifest.
-- The runtime has an active replica, which the controller knows.
+- A replica of the runtime's cluster is ready to take worker connections.
 
 A failure is an ordinary HTTP error with a reason, before any stream is
 opened: `403` for privileges, `404` for an unknown runtime or version, `409`
-for a digest mismatch, `503` with a retry hint when no replica is active or the
+for a digest mismatch, `503` with a retry hint when no replica is ready or the
 environment is read-only.
 
 On success the response tells the worker how to connect.
 
 - `address` is where to dial: balancerd's worker listener.
 - `server_name` is the TLS server name to present. It encodes the route to the
-  active replica's worker port. The worker treats it as opaque.
+  chosen replica's worker port. The worker treats it as opaque.
 - `ticket` is a short-lived credential naming the role, the runtime, the
   version, the manifest digest, the replica it was issued for, an expiry and
   the catalog's privilege epoch. It is signed by `environmentd` with a key
   whose public half the replicas hold ([I7](#i7-handshake-and-tickets)).
 
-The handshake is also how a worker finds the active replica. There is no
-stable per-runtime address to maintain. When the active replica changes, the
+The handshake is also how a worker finds the dispatcher. There is no
+stable per-runtime address to maintain. When the dispatcher changes, the
 stream closes, the worker repeats the handshake, and the answer names the new
 replica. This is the same step that follows a zero-downtime upgrade, where the
 replica's address changes with the deploy generation.
@@ -1047,7 +1070,7 @@ One bidirectional gRPC stream per worker process carries the messages listed
 under [Workers and the protocol](#workers-and-the-protocol). The driver
 verifies the ticket's signature, expiry, runtime and replica at `Register`. It
 does not consult the catalog. It refuses a ticket issued for another replica
-with `not_leader`, and the worker repeats the handshake.
+with `not_dispatcher`, and the worker repeats the handshake.
 
 A ticket lives 15 minutes. Before it expires the worker repeats the handshake
 and presents the new ticket on the open stream. A stream whose ticket lapses is
@@ -1071,7 +1094,7 @@ has no externally reachable listener, no TLS and no authentication.
    from balancerd to `clusterd` is HTTP/2 without TLS, as controller traffic to
    `clusterd` is today.
 4. **Routing to a replica.** Balancerd turns the server name into the address
-   of the active replica's pod. How the name encodes the replica, and what
+   of the chosen replica's pod. How the name encodes the replica, and what
    differs between cloud, self-managed and the emulator, is in
    [I8](#i8-routing-a-worker-to-the-replica).
 
@@ -1079,35 +1102,82 @@ Where there is no balancer, in the emulator or when workers run inside the
 cluster network, the handshake returns the replica's worker address and the
 worker connects to it directly with the same ticket.
 
-### Single writer, failover and upgrades
+### One dispatcher, failover and upgrades
 
-**One active driver.** Every replica runs the engine. One replica's driver is
-active. The compute controller chooses it by the rule the storage controller
-already uses for sinks and single-replica sources: the replica with the lowest
-ID, moving only when that replica goes away
-([I5](#i5-choosing-the-active-replica)). The controller's choice gives
-stability and liveness. The journal's epoch gives safety. If the controller is
-wrong, or two controllers disagree, the epoch still admits one writer.
+Every replica runs the engine and a driver. The driver has two halves.
 
-**Activation.** A newly active driver waits until its engine reflects the
-journal up to its upper, appends its `leader` record, and starts its loops.
-Workers connected to the old replica are disconnected. They repeat the
-handshake, which now names the new replica.
+| Half | Steps | Runs on |
+|---|---|---|
+| Journal only | Settle, Stays, Ingest, Commit, Retire, following the upper | Every replica |
+| Worker facing | Invoke, Call, Gate, and accepting worker connections | The dispatcher |
+
+**Why the gate needs one replica.** The gate records `attempting` before it
+sends. A replica that finds an `attempting` record it did not write must treat
+it as an attempt that may have been abandoned, and resend or give up. That rule
+is right when the writer is gone, and wrong when the writer is alive and about
+to get its answer. So only one replica may run the gate at a time.
+
+**How a replica becomes the dispatcher.** The handshake is the mechanism.
+There is no separate election and no new controller command.
+
+1. `environmentd` chooses a replica for worker connections: the lowest replica
+   ID among those reported ready, moving only when that replica goes away. This
+   is the rule the storage controller uses for sinks.
+2. Each ticket names that replica and carries a *dispatch epoch*, a number that
+   `environmentd` takes from the timestamp oracle, so later tickets carry
+   larger epochs.
+3. A replica that receives a valid ticket naming itself, while the journal's
+   newest `Dispatcher` record names another replica or none, appends
+   `Dispatcher(replica, epoch)` with the ticket's epoch. The epoch must exceed
+   the recorded one.
+4. From that record on, the replica is the dispatcher. It runs the gate's
+   sweep and starts its worker-facing loops.
+
+**How the others become no-ops.** A replica's worker-facing half checks one
+thing before it accepts a connection or sends a task: that the journal's
+newest `Dispatcher` record names it. If not, it sends nothing. A replica that
+was the dispatcher finds out the same way every writer finds out anything: its
+next conditional append fails, its engine catches up, and the newest
+`Dispatcher` record names someone else. It closes its worker connections, and
+its workers repeat the handshake.
+
+**What a former dispatcher may still record.** Answers already on their way
+are not thrown away. A run that a worker returns is recorded, since a run is
+never refused. An effect's outcome is recorded if that effect's newest record
+is still the `attempting` record this replica wrote. Recording a true outcome
+late is better than leaving the effect uncertain.
+
+**No needless failover.** If the dispatcher is healthy and its workers stay
+connected, nothing changes, even if `environmentd` briefly believes otherwise.
+A change happens only when a worker shows up at another replica with a newer
+ticket.
+
+**No workers, no dispatcher.** With no worker connected anywhere, nothing can
+be dispatched, and no replica claims the role. Effects left `attempting` stay
+that way until a worker connects and a dispatcher runs the sweep.
 
 **Read-only mode.** During a zero-downtime upgrade the new generation's
-replicas start read-only and hydrate. A driver writes and acts on external
-systems, so while read-only it does nothing: no appends, no listener, no tasks.
-It may activate only once the controller allows writes to the journal, as for
-any persist sink. The old generation serves until cutover. At cutover the new
-driver's first append fences the old one.
+replicas start read-only and hydrate. A driver there appends nothing and opens
+no listener until the controller allows writes to the journal, as for any
+persist sink. A read-only `environmentd` issues no tickets, so no replica of
+the new generation can claim the dispatcher role before cutover. After cutover
+the new generation's tickets carry newer epochs.
 
-**Effects across a failover.** An effect the old driver had in flight is, to
-the new driver, an `attempting` record with no outcome. The gate's rule for an
-unanswered send applies: send again with the same idempotency key if the action
-is idempotent and its window is open, otherwise mark it `unknown`. Failover
-adds no way to send twice. It does make the uncertain case more frequent than a
-crash alone would, which is why a worker may deliver a finished effect's result
-on reconnect.
+**Effects across a change of dispatcher.** An effect the old dispatcher had in
+flight is, to the new one, an `attempting` record with no outcome. The gate's
+rule for an unanswered send applies: send again with the same idempotency key
+if the action is idempotent and its window is open, otherwise mark it
+`unknown`. A change of dispatcher adds no way to send twice. It does make the
+uncertain case more frequent than a crash alone would, which is why a worker
+may deliver a finished effect's result on reconnect, and why the old
+dispatcher may still record an outcome it receives.
+
+**Contention.** With several replicas, journal-only steps are attempted by
+all of them, and all but one attempt at each step fails and is dropped. To
+keep that waste small, a replica that is not the dispatcher waits a short,
+jittered delay before acting on a journal-only agenda item, and acts only if
+the item is still there. In the common case the dispatcher does the work and
+the others stand by, with no rule that says they must.
 
 ### Security
 
@@ -1135,7 +1205,7 @@ on reconnect.
   when a relevant privilege is revoked, and the driver closes connections whose
   ticket predates the revocation.
 - **Surface.** The worker listener accepts only protocol messages, only from
-  holders of a valid ticket, and only on a replica with an active driver.
+  holders of a valid ticket, and only on the dispatcher.
 
 ### Observability and autoscaling
 
@@ -1143,7 +1213,7 @@ New relations in `mz_internal`:
 
 | Relation | Contents |
 |---|---|
-| `mz_workflow_runtimes` | Runtime, cluster, active replica, epoch, status |
+| `mz_workflow_runtimes` | Runtime, cluster, dispatcher replica, dispatch epoch, status |
 | `mz_workflow_versions` | Runtime, version, manifest digest, rollout state, cases assigned |
 | `mz_workflow_tables` | Runtime, table, kind (`result`, `introspection`, `input`), workflow or reference |
 | `mz_workflow_workers` | Runtime, connection, role, version, kinds, credits, tasks in flight, connected since |
@@ -1171,7 +1241,8 @@ testing carries more weight here.
 
 - **A specification.** The execution model is written down as rules and as a
   TLA+ specification, checked by TLC for safety and liveness. It includes the
-  fence, group commit, a deposed writer that still receives answers, and
+  several writers appending conditionally, one dispatcher at a time, a former
+  dispatcher that still receives answers, group commit, and
   monotone retirement.
 - **A reference engine in SQL.** Each engine program has a SQL view that states
   the same logic. In tests, both run over the same recorded journals and their
@@ -1182,7 +1253,7 @@ testing carries more weight here.
   key, nothing admitted for a case whose decision does not stand, nothing
   retired that is later read.
 - **Conformance vectors** for the identity hashes, shared with every SDK.
-- **Failure injection** in mzcompose: kill the active replica with an effect in
+- **Failure injection** in mzcompose: kill the dispatcher replica with an effect in
   flight, partition a worker, restart `environmentd`, run a zero-downtime
   upgrade with cases in every state. Each asserts that no effect is sent
   outside its declared window and no decision is lost.
@@ -1196,9 +1267,9 @@ testing carries more weight here.
 
 | Phase | Scope | Exit |
 |---|---|---|
-| 1 | `mz-workflow` crate: engine programs, journal with fence, driver with all loops, retirement. Catalog object, versions, tables from a runtime. Worker listener reached directly, in the emulator. Single-replica clusters. | The reference-engine comparison and the example applications pass |
+| 1 | `mz-workflow` crate: engine programs, journal with conditional appends, driver with all loops, retirement. Catalog object, versions, tables from a runtime. Worker listener reached directly, in the emulator. Single-replica clusters. | The reference-engine comparison and the example applications pass |
 | 2 | Handshake and tickets, privileges, balancerd worker listener and replica routing. `mz_internal` relations and metrics. Read-only mode. | Workers connect in a cloud environment. Upgrade tests pass |
-| 3 | Multi-replica clusters with controller-driven activation and failover. | Failure-injection suite passes |
+| 3 | Multi-replica clusters: several writers, one dispatcher, and changes of dispatcher. | Failure-injection suite passes |
 | 4 | Follow-ups: engine replacement without a pause, pushing work to serverless targets, further SDKs. | |
 
 ## Specification
@@ -1358,7 +1429,7 @@ journal besides appending is retraction by retirement (S10).
 
 | Record | Fields | Written by |
 |---|---|---|
-| `Leader` | epoch, replica | Activation |
+| `Dispatcher` | replica, epoch | Claiming dispatch |
 | `Run` | workflow, case, number, status (`done`, `pending`, `failed`), ends, output, error, reason, suspended_on, sleeps_until, read_at, code_version | Invoke |
 | `Read` | run, key, value or absent, premise, scope, fire_at, ref | Invoke |
 | `EffectDecl` | run, effect ID, action, key, args, issue, reissue_of, compensates, mode (`maintain`, `commit`), obligation, commit_after, commit_at, ready_at, scope, spend | Invoke |
@@ -1724,18 +1795,44 @@ minimum frontier of the engine's other inputs, make an empty append that
 advances it to that frontier minus `margin`. It writes no record
 ([I4](#i4-timestamps)).
 
-#### Activation and recovery
+#### Appending
 
-On becoming active: wait until the engine reflects the journal up to its
-upper, append `Leader(epoch + 1)`, run the gate's sweep, start the loops. No
-other recovery exists. An invocation in flight recorded nothing, so its case
-is still due. A settle verdict in memory wrote nothing. An `idle` effect is
-attempted when admissible. An `attempting` effect is uncertain and takes the
-uncertain branch of Attempt.
+Every step above ends in an append. All appends follow one procedure.
 
-On any failed append: read the journal forward. If a `Leader` record with a
-higher epoch exists, stop all handlers and close worker connections.
-Otherwise retry.
+1. Collect the records of every handler that is ready. Each came from a
+   decision made at a view of the engine whose frontier covers the journal up
+   to the upper `u`.
+2. `compare_and_append` them, expecting `u`.
+3. On success, the records are durable. Handlers continue.
+4. On a mismatch, another replica appended. Wait until the engine's frontier
+   covers the new upper. For each pending record, check its step's condition
+   again by lookup. Keep those that still hold, drop the rest, and go to 2.
+
+A `Run` record and its companions have no condition: a run is never refused.
+They are retried as they are. An `Outbox` outcome's condition is that the
+effect's newest record is the `attempting` record this replica wrote.
+
+#### Claiming dispatch
+
+On receiving a valid `Register` whose ticket names this replica: look up the
+newest `Dispatcher` record. If it names this replica, proceed. If the ticket's
+epoch does not exceed the recorded epoch, refuse with `not_dispatcher`.
+Otherwise append `Dispatcher(this replica, ticket epoch)` by the procedure
+above. Once it is durable, run the gate's sweep and start the Invoke, Call and
+Gate loops.
+
+Before accepting a connection or sending any task, check that the newest
+`Dispatcher` record names this replica. If it does not, send nothing, close
+worker connections, and stop the worker-facing loops. Journal-only steps
+continue.
+
+#### Recovery
+
+No recovery step exists beyond the above. An invocation in flight recorded
+nothing, so its case is still due. A settle verdict in memory wrote nothing.
+An `idle` effect is attempted when admissible. An `attempting` effect that the
+dispatcher did not just write is uncertain and takes the uncertain branch of
+Attempt.
 
 ### S9. Relations and duplicate keys
 
@@ -1852,8 +1949,8 @@ The guarantees below hold under these.
 | A7 | An `unknown` effect is reissued only on an operator's decision |
 | A8 | For liveness only: handlers with work run, a replica becomes active, workers answer, and inputs change finitely often |
 
-Single-writer and commit-ordered stamps are not assumptions. The journal
-provides them.
+Consistent appends from several writers and commit-ordered stamps are not
+assumptions. The journal provides them.
 
 ### S14. Properties the implementation must uphold
 
@@ -1996,10 +2093,11 @@ driver reads manifests for verification from the same arrangement.
 
 ### I3. The driver inside clusterd
 
-**Where it runs.** The driver is an async task in process 0 of the replica.
+**Where it runs.** The driver is an async task in process 0 of each replica.
 The controller already sends commands to process 0 only
-(`src/compute-client/src/service.rs`). It starts when the journal collection
-receives `AllowWrites` (I5).
+(`src/compute-client/src/service.rs`). Its journal-only half starts when the
+journal collection receives `AllowWrites`. Its worker-facing half starts when
+it claims dispatch (I5).
 
 **Agenda.** Each agenda collection ends in an operator that exchanges every
 record to worker 0 and pushes updates and frontier progress into a channel the
@@ -2059,35 +2157,32 @@ So the journal runs slightly behind its sibling inputs.
 still strictly increasing and in commit order, because the upper only moves
 forward.
 
-### I5. Choosing the active replica
+### I5. Writers and the dispatcher
 
-Compute has no single-replica scheduling. It has a static `target_replica`
-chosen when a dataflow is created, and nothing re-places a targeted dataflow
-when its replica goes away. The storage controller does have what is needed
-(`update_scheduling` in `src/storage-controller/src/instance.rs`): run on the
-replica with the lowest ID, and move only when that replica is dropped.
+Nothing about a runtime is targeted at one replica by the controller.
 
-The engine and table dataflows are not targeted. They run everywhere. Only
-permission to write the journal is targeted.
-
-- The compute controller keeps, per runtime, a `writer_replica`, chosen as the
-  lowest replica ID and re-chosen when that replica is removed or stays
-  disconnected past a grace period.
-- `AllowWrites(journal)` is sent to the writer replica only. The controller
-  already routes `AllowWrites` per target. A driver starts when it receives
-  it.
-- A replica that was the writer and is replaced is not told. It learns it was
-  fenced when its next append fails and it finds a higher epoch.
-- `AllowWrites` for result and introspection tables goes to every replica,
-  since their sinks are deterministic and converge.
-- A read-only controller sends no `AllowWrites` at all
+- The engine and table dataflows run on every replica.
+- `AllowWrites` for the journal goes to every replica, as it does for a
+  materialized view's shard. A driver starts its journal-only half when it
+  receives it. A read-only controller sends no `AllowWrites` at all
   (`ComputeController::allow_writes`), so during a zero-downtime upgrade no
-  driver in the new generation starts until it is promoted.
+  driver in the new generation writes until it is promoted.
+- Compute needs no single-replica scheduling for this. That matters, because
+  it has none: only a static `target_replica` chosen when a dataflow is
+  created, and nothing that re-places a targeted dataflow when its replica
+  goes away.
 
-With the [unified cluster](20260915_unified_cluster.md), a storage-style
-object can run on the compute cluster and get the storage controller's
-scheduling. If that becomes the only topology, the writer choice could move
-there.
+The one thing that is single, dispatching to workers, is settled between
+`environmentd`, the ticket and the journal, as described under
+[One dispatcher](#one-dispatcher-failover-and-upgrades).
+
+- The coordinator chooses the replica to hand out in the handshake from the
+  replica statuses it already tracks (`cluster_replica_statuses`), lowest ID
+  among those ready.
+- The dispatch epoch is a timestamp from the oracle, so it increases across
+  `environmentd` restarts and deploy generations with nothing extra stored.
+- The replica's claim is a journal record, appended conditionally like any
+  other.
 
 ### I6. Journal format and upgrades
 
@@ -2118,8 +2213,8 @@ there.
 - **Checks.** The handler sends a new adapter command, following the pattern
   of `Command::InjectAuditEvents`. The coordinator resolves the runtime, runs
   the privilege checks against the session's role, checks the version and
-  digest, reads the writer replica from the compute controller, and returns
-  the route and a ticket.
+  digest, chooses the replica for worker connections (I5), and returns the
+  route and a ticket carrying the dispatch epoch.
 - **Tickets.** A ticket is a JWT signed with EdDSA, using `jsonwebtoken` with
   the `aws_lc_rs` backend, both already workspace dependencies. Ed25519 key
   generation with `aws_lc_rs` already exists in `src/ssh-util/src/keys.rs`.
@@ -2217,7 +2312,7 @@ kind, and the list follows what it touched.
 | Durable catalog | A new item variant and proto version with a no-op upgrade. The table data source `WorkflowExport` |
 | In-memory catalog | `CatalogItem::WorkflowRuntime` holding relations, versions, rollout, and the IDs of its journal and engine arrangements |
 | Adapter | Sequencing for each statement. Bootstrap that recreates the relation indexes, the engine and the table dataflows. Drop handling. The handshake command. Builtin table updates for `mz_workflow_config` and the `mz_internal` relations |
-| Compute types and client | `DataflowDescription.workflow_engine`. The writer replica and targeted `AllowWrites`. The ticket key in `ComputeParameters` |
+| Compute types and client | `DataflowDescription.workflow_engine`. The ticket key in `ComputeParameters` |
 | Compute | The engine branch in dataflow rendering. Hosting the driver task. The agenda and lookup operators |
 | `mz-workflow` (new) | Engine programs, journal codec, driver, worker protocol and gRPC server, identity hashing, verification |
 | clusterd and orchestration | The `worker` port and listener. Reporting TCP addresses in the process orchestrator |
@@ -2322,7 +2417,7 @@ and DBOS.
 The prototype's SQL views are the starting point for the reference engine used
 in testing.
 
-A good next prototype is a thin slice of phase 1: the journal with its fence,
+A good next prototype is a thin slice of phase 1: the journal with conditional appends,
 the Validity and Agenda programs, and the body-running loop against a scripted
 worker. It would measure what a step costs once the SQL session is gone, and
 test whether the dataflows are as tractable to write as we expect.
@@ -2441,7 +2536,9 @@ server name routes to a replica. What remains is below.
 
 11. **Step cost and the timestamp margin.** I4 and I11 are reasoned, not
     measured. The first slice should measure a step and how far behind its
-    inputs the journal must run.
+    inputs the journal must run. It should also measure how much work is
+    wasted when several replicas attempt the same journal-only steps, and
+    whether the standby delay is enough to keep that small.
 12. **Memory for large relations.** Each declared relation is fully arranged on
     every replica. Whether very large relations need an alternative, such as
     arranging a declared projection of columns, depends on what users point
