@@ -387,6 +387,11 @@ def get_variable_system_parameters(
             ["true", "false"],
         ),
         VariableSystemParameter(
+            "enable_tumble_windows",
+            "true",
+            ["true", "false"],
+        ),
+        VariableSystemParameter(
             "enable_compute_sync_mv_sink",
             "true",
             ["true", "false"],
