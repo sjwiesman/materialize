@@ -18,13 +18,17 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use crate::plan::{
+    AlterQueryPolicyPlan, CreateQueryPolicyPlan, QueryPlanFeature, QueryPolicyMode, QueryPolicyRule,
+};
 use chrono::DateTime;
 use itertools::Itertools;
 use mz_adapter_types::compaction::{CompactionWindow, DEFAULT_LOGICAL_COMPACTION_WINDOW_DURATION};
 use mz_arrow_util::builder::ArrowBuilder;
 use mz_auth::password::Password;
+use mz_compute_types::sinks::FreezeSpec;
 use mz_controller_types::{ClusterId, DEFAULT_REPLICA_LOGGING_INTERVAL, ReplicaId};
-use mz_expr::{CollectionPlan, UnmaterializableFunc};
+use mz_expr::{CollectionPlan, LocalId, UnmaterializableFunc};
 use mz_interchange::avro::{AvroSchemaGenerator, DocTarget};
 use mz_ore::cast::{CastFrom, TryCastFrom};
 use mz_ore::collections::{CollectionExt, HashSet};
@@ -85,6 +89,10 @@ use mz_sql_parser::ast::{
     UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName, UnresolvedSchemaName, Value,
     ViewDefinition, WithOptionValue,
 };
+use mz_sql_parser::ast::{
+    AlterQueryPolicyStatement, CreateQueryPolicyStatement, QueryPolicyOption,
+    QueryPolicyRuleDefinition, QueryPolicyRuleOption, QueryPolicyRuleOptionName,
+};
 use mz_sql_parser::ident;
 use mz_sql_parser::parser::StatementParseResult;
 use mz_storage_types::connections::inline::ReferencedConnection;
@@ -128,8 +136,9 @@ use prost::Message;
 
 use crate::ast::display::AstDisplay;
 use crate::catalog::{
-    CatalogCluster, CatalogDatabase, CatalogError, CatalogItem, CatalogItemType,
-    CatalogRecordField, CatalogType, CatalogTypeDetails, ObjectType, SystemObjectType,
+    CatalogCluster, CatalogCollectionItem, CatalogDatabase, CatalogError, CatalogItem,
+    CatalogItemType, CatalogRecordField, CatalogType, CatalogTypeDetails, ObjectType,
+    SystemObjectType,
 };
 use crate::iceberg::IcebergSinkConfigOptionExtracted;
 use crate::kafka_util::{KafkaSinkConfigOptionExtracted, KafkaSourceConfigOptionExtracted};
@@ -326,6 +335,12 @@ pub fn plan_create_table(
     let mut keys = Vec::new();
 
     for (i, c) in columns.into_iter().enumerate() {
+        if c.collation
+            .as_ref()
+            .is_some_and(|collation| !query::is_supported_collation(collation))
+        {
+            bail_unsupported!("COLLATE");
+        }
         let aug_data_type = &c.data_type;
         let ty = query::scalar_type_from_sql(scx, aug_data_type)?;
         let mut nullable = true;
@@ -348,14 +363,14 @@ pub fn plan_create_table(
                         nullable = false;
                     }
                 }
-                ColumnOption::Versioned { action, version } => {
+                ColumnOption::Versioned { version, .. } => {
                     let version = normalize::relation_version(*version);
                     versioned = true;
 
                     let name = normalize::column_name(c.name.clone());
                     let typ = ty.clone().nullable(nullable);
 
-                    changes.insert(version, (action.clone(), name, typ));
+                    changes.insert(version, (name, typ));
                 }
                 other => {
                     bail_unsupported!(format!("CREATE TABLE with column constraint: {}", other))
@@ -462,16 +477,7 @@ pub fn plan_create_table(
         });
     }
 
-    let desc = RelationDesc::new(typ, names);
-    let mut desc = VersionedRelationDesc::new(desc);
-    for (version, (_action, name, typ)) in changes.into_iter() {
-        let new_version = desc.add_column(name, typ);
-        if version != new_version {
-            return Err(PlanError::InvalidTable {
-                name: full_name.item,
-            });
-        }
-    }
+    let desc = versioned_table_desc(RelationDesc::new(typ, names), changes, &full_name.item)?;
 
     let create_sql = normalize::create_statement(scx, Statement::CreateTable(stmt.clone()))?;
 
@@ -504,6 +510,30 @@ pub fn plan_create_table(
         table,
         if_not_exists: *if_not_exists,
     }))
+}
+
+fn versioned_table_desc(
+    base: RelationDesc,
+    changes: BTreeMap<RelationVersion, (ColumnName, SqlColumnType)>,
+    table_name: &str,
+) -> Result<VersionedRelationDesc, PlanError> {
+    // At a repeated version only the last addition contributes a column to the table.
+    if !changes.is_empty() {
+        let added_names = changes.values().map(|(name, _)| name);
+        if let Some(dup) = base.iter_names().chain(added_names).duplicates().next() {
+            sql_bail!("column {} specified more than once", dup.quoted());
+        }
+    }
+
+    let mut desc = VersionedRelationDesc::new(base);
+    for (version, (name, typ)) in changes {
+        if desc.add_column(name, typ) != version {
+            return Err(PlanError::InvalidTable {
+                name: table_name.to_owned(),
+            });
+        }
+    }
+    Ok(desc)
 }
 
 pub fn describe_create_table_from_source(
@@ -544,6 +574,7 @@ generate_extracted_config!(
     PgConfigOption,
     (Details, String),
     (Publication, String),
+    (Failover, bool, Default(false)),
     (TextColumns, Vec::<UnresolvedItemName>, Default(vec![])),
     (ExcludeColumns, Vec::<UnresolvedItemName>, Default(vec![]))
 );
@@ -601,6 +632,13 @@ pub fn plan_create_webhook_source(
         // are older than a certain threshold.
         if expression.contains_unmaterializable_except(&[UnmaterializableFunc::CurrentTimestamp]) {
             return Err(PlanError::WebhookValidationNonDeterministic);
+        }
+        // Validation runs in `environmentd`, on every request.
+        if let Some(func) = expression.unbounded_func() {
+            bail_unsupported!(format!(
+                "{} in a webhook CHECK expression",
+                mz_expr::func_for_error(func)
+            ));
         }
     }
 
@@ -1167,6 +1205,7 @@ fn plan_postgres_source_connection(
     let PgConfigOptionExtracted {
         details,
         publication,
+        failover,
         // text columns are already part of the source-exports and are only included
         // in these options for round-tripping of a `CREATE SOURCE` statement. This should
         // be removed once we drop support for implicitly created subsources.
@@ -1175,8 +1214,11 @@ fn plan_postgres_source_connection(
         // in these options for round-tripping of a `CREATE SOURCE` statement. This should
         // be removed once we drop support for implicitly created subsources.
         exclude_columns: _,
-        seen: _,
+        seen,
     } = options.clone().try_into()?;
+    if seen.contains(&PgConfigOptionName::Failover) {
+        scx.require_feature_flag(&vars::ENABLE_POSTGRES_SOURCE_FAILOVER)?;
+    }
     let details = details
         .as_ref()
         .ok_or_else(|| internal_err!("Postgres source missing details"))?;
@@ -1191,6 +1233,7 @@ fn plan_postgres_source_connection(
         // Validated during purification.
         publication: publication.ok_or_else(|| internal_err!("PUBLICATION option is required"))?,
         publication_details,
+        failover,
     })
 }
 
@@ -2879,6 +2922,10 @@ pub fn plan_create_materialized_view(
     let partial_name = normalize::unresolved_item_name(stmt.name)?;
     let name = scx.allocate_qualified_name(partial_name.clone())?;
 
+    let (frozen, pane_id) = match plan_tumble_freeze(scx, &stmt.query)? {
+        Some((frozen, pane_id)) => (Some(frozen), Some(pane_id)),
+        None => (None, None),
+    };
     let query::PlannedRootQuery {
         expr,
         mut desc,
@@ -2890,6 +2937,14 @@ pub fn plan_create_materialized_view(
         &finishing,
         expr.arity()
     ));
+    if let Some(pane_id) = pane_id {
+        if !query::is_tumble_passthrough(&expr, 0, pane_id) {
+            sql_bail!(
+                "the query around TUMBLE ... PER PANE may only project and filter its rows, and \
+                 must keep the first column of the PER PANE body first"
+            );
+        }
+    }
     if expr.contains_parameters()? {
         return Err(PlanError::ParameterNotAllowed(
             "materialized views".to_string(),
@@ -3043,7 +3098,33 @@ pub fn plan_create_materialized_view(
         }
     };
 
+    if frozen.is_some() && refresh_schedule.is_some() {
+        sql_bail!("TUMBLE ... PER PANE is not compatible with REFRESH options");
+    }
+    // The optimizer conjoins the freeze predicate, `mz_now() < close`, with the view's own
+    // temporal filters. A filter such as `mz_now() >= close` then leaves every pane that is open
+    // at creation an empty range of times, so it never appears in the output.
+    if frozen.is_some() && expr.contains_temporal() {
+        sql_bail!("mz_now() is not supported in a materialized view over TUMBLE ... PER PANE");
+    }
+
     let as_of = stmt.as_of.map(Timestamp::from);
+    let freeze = match &frozen {
+        Some(frozen) => {
+            let Some(initial_as_of) = as_of else {
+                bail_internal!("purification chooses the initial as-of of a frozen view");
+            };
+            let close_after = frozen
+                .size
+                .checked_add(&frozen.close_delay)
+                .ok_or_else(|| sql_err!("TUMBLE SIZE plus CLOSE DELAY is out of range"))?
+                .duration()?;
+            let spec = FreezeSpec::new(&desc, close_after, initial_as_of)
+                .map_err(|e| internal_err!("{e}"))?;
+            Some(spec)
+        }
+        None => None,
+    };
     let compaction_window = plan_retain_history_option(scx, retain_history)?;
     let mut non_null_assertions = assert_not_null
         .into_iter()
@@ -3147,6 +3228,29 @@ pub fn plan_create_materialized_view(
             );
         }
 
+        // The replacement writes into the target's shard, so the sink must derive the same
+        // freeze time from every persisted row as the target did, or it would retract rows of
+        // open panes at the wrong time and duplicate them in the output.
+        let target_frozen = plan_frozen_definition_of_item(scx, &*target)?;
+        let target_name = scx.catalog.minimal_qualification(target.name());
+        match (&frozen, &target_frozen) {
+            (None, None) => {}
+            (Some(_), None) => sql_bail!(
+                "cannot replace {target_name} with a materialized view that freezes panes, \
+                 because it does not freeze panes"
+            ),
+            (None, Some(_)) => sql_bail!(
+                "cannot replace {target_name} with a materialized view that does not freeze \
+                 panes, because it freezes panes"
+            ),
+            (Some(new), Some(old)) if new != old => sql_bail!(
+                "cannot replace {target_name} because the replacement changes its window: the \
+                 windowed input, the event-time column, SIZE, OFFSET, and CLOSE DELAY must \
+                 stay the same"
+            ),
+            (Some(_), Some(_)) => {}
+        }
+
         // Check for dependency cycles.
         for dependent in scx.catalog.item_dependents(target.id()) {
             if let ObjectId::Item(id) = dependent
@@ -3205,6 +3309,7 @@ pub fn plan_create_materialized_view(
             compaction_window,
             refresh_schedule,
             as_of,
+            freeze,
         },
         replace,
         drop_ids,
@@ -3220,6 +3325,68 @@ generate_extracted_config!(
     (RetainHistory, OptionalDuration),
     (Refresh, RefreshOptionValue<Aug>, AllowMultiple)
 );
+
+/// How a materialized view freezes its panes.
+///
+/// A replacement must keep its target's definition, so this covers everything the sink derives
+/// a persisted row's freeze time from, plus the window that assigns rows to panes.
+#[derive(Debug, PartialEq)]
+struct FrozenDefinition {
+    input: CatalogItemId,
+    time_column: ColumnName,
+    size: Interval,
+    offset: Interval,
+    close_delay: Interval,
+}
+
+/// Plans how an existing materialized view freezes its panes, from its `create_sql`.
+fn plan_frozen_definition_of_item(
+    scx: &StatementContext,
+    item: &dyn CatalogCollectionItem,
+) -> Result<Option<FrozenDefinition>, PlanError> {
+    let stmts = mz_sql_parser::parser::parse_statements(item.create_sql())?;
+    let [stmt]: [StatementParseResult; 1] = stmts.try_into().map_err(|_| {
+        internal_err!("create SQL of materialized view was not exactly one statement")
+    })?;
+    let Statement::CreateMaterializedView(stmt) = stmt.ast else {
+        bail_internal!("create SQL of materialized view is not a CREATE MATERIALIZED VIEW");
+    };
+    if crate::plan::tumble_table_factors(&stmt.query).is_empty() {
+        return Ok(None);
+    }
+    let (stmt, _) = names::resolve(scx.catalog, stmt)?;
+    Ok(plan_tumble_freeze(scx, &stmt.query)?.map(|(frozen, _)| frozen))
+}
+
+/// Derives the freeze of a materialized view over `TUMBLE ... PER PANE`, or `None` if `query`
+/// contains no `TUMBLE`. Also returns the id of the `TUMBLE`'s pane binding, which identifies it in
+/// the planned query, see [`crate::plan::query::is_tumble_passthrough`].
+fn plan_tumble_freeze(
+    scx: &StatementContext,
+    query: &mz_sql_parser::ast::Query<Aug>,
+) -> Result<Option<(FrozenDefinition, LocalId)>, PlanError> {
+    let tumbles = crate::plan::tumble_table_factors(query);
+    let Some(tumble) = tumbles.first() else {
+        return Ok(None);
+    };
+    scx.require_feature_flag(&vars::ENABLE_TUMBLE_WINDOWS)?;
+    if tumbles.len() > 1 {
+        sql_bail!("a materialized view may contain only one TUMBLE ... PER PANE");
+    }
+    let ResolvedItemName::Item { id: input, .. } = &tumble.input else {
+        sql_bail!("TUMBLE input must be a catalog object");
+    };
+
+    let (size, offset, close_delay) = crate::plan::query::plan_tumble_intervals(tumble)?;
+    let definition = FrozenDefinition {
+        input: *input,
+        time_column: normalize::column_name(tumble.time_column.clone()),
+        size,
+        offset,
+        close_delay,
+    };
+    Ok(Some((definition, tumble.pane_id)))
+}
 
 pub fn describe_create_sink(
     _: &StatementContext,
@@ -4918,6 +5085,112 @@ pub fn plan_create_role(
     }))
 }
 
+generate_extracted_config!(
+    QueryPolicyRuleOption,
+    (Action, String),
+    (Metric, String),
+    (Value, String)
+);
+
+fn plan_query_policy_options(
+    options: Vec<QueryPolicyOption<Aug>>,
+) -> Result<(Option<QueryPolicyMode>, Option<Vec<QueryPolicyRule>>), PlanError> {
+    let mut mode = None;
+    let mut rules = None;
+    for option in options {
+        match option {
+            QueryPolicyOption::Mode(value) => {
+                if mode.is_some() {
+                    sql_bail!("MODE specified more than once");
+                }
+                mode = Some(match value {
+                    Value::String(value) if value.eq_ignore_ascii_case("warn") => {
+                        QueryPolicyMode::Warn
+                    }
+                    Value::String(value) if value.eq_ignore_ascii_case("enforce") => {
+                        QueryPolicyMode::Enforce
+                    }
+                    _ => sql_bail!("query policy MODE must be 'warn' or 'enforce'"),
+                });
+            }
+            QueryPolicyOption::Rules(definitions) => {
+                if rules.is_some() {
+                    sql_bail!("RULES specified more than once");
+                }
+                let mut names = BTreeSet::new();
+                let mut planned = Vec::new();
+                for QueryPolicyRuleDefinition { name, options } in definitions {
+                    let name = normalize::ident(name);
+                    if !names.insert(name.clone()) {
+                        sql_bail!("duplicate query policy rule name {name}");
+                    }
+                    let QueryPolicyRuleOptionExtracted {
+                        action,
+                        metric,
+                        value,
+                        ..
+                    } = options.try_into()?;
+                    let (Some(action), Some(metric), Some(value)) = (action, metric, value) else {
+                        sql_bail!(
+                            "ACTION, METRIC, and VALUE must be specified for each query policy rule"
+                        );
+                    };
+                    if !action.eq_ignore_ascii_case("reject") {
+                        sql_bail!(
+                            "unsupported query policy action: {action}. Only 'reject' is supported"
+                        );
+                    }
+                    if !metric.eq_ignore_ascii_case("query_plan_includes") {
+                        sql_bail!(
+                            "unsupported query policy metric: {metric}. Only 'query_plan_includes' is supported"
+                        );
+                    }
+                    let value = match value.to_ascii_lowercase().as_str() {
+                        "temporary_dataflow" => QueryPlanFeature::TemporaryDataflow,
+                        "storage_read" => QueryPlanFeature::StorageRead,
+                        _ => sql_bail!("unsupported query policy value: {value}"),
+                    };
+                    planned.push(QueryPolicyRule { name, value });
+                }
+                rules = Some(planned);
+            }
+        }
+    }
+    Ok((mode, rules))
+}
+
+pub fn plan_create_query_policy(
+    scx: &StatementContext,
+    CreateQueryPolicyStatement { name, options }: CreateQueryPolicyStatement<Aug>,
+) -> Result<Plan, PlanError> {
+    scx.require_feature_flag(&vars::ENABLE_QUERY_POLICIES)?;
+    let (mode, rules) = plan_query_policy_options(options)?;
+    let Some(rules) = rules else {
+        sql_bail!("RULES must be specified when creating query policies");
+    };
+    Ok(Plan::CreateQueryPolicy(CreateQueryPolicyPlan {
+        name: normalize::ident(name),
+        mode: mode.unwrap_or_default(),
+        rules,
+    }))
+}
+
+pub fn plan_alter_query_policy(
+    scx: &StatementContext,
+    AlterQueryPolicyStatement { name, options }: AlterQueryPolicyStatement<Aug>,
+) -> Result<Plan, PlanError> {
+    scx.require_feature_flag(&vars::ENABLE_QUERY_POLICIES)?;
+    let name = normalize::ident(name);
+    let policy = scx.catalog.resolve_query_policy(&name)?;
+    let (mode, rules) = plan_query_policy_options(options)?;
+    Ok(Plan::AlterQueryPolicy(AlterQueryPolicyPlan {
+        id: policy.id(),
+        name,
+        mode: mode.unwrap_or_else(|| policy.mode()),
+        rules: rules.unwrap_or_else(|| policy.rules().to_vec()),
+    }))
+}
+
 pub fn plan_create_network_policy(
     ctx: &StatementContext,
     CreateNetworkPolicyStatement { name, options }: CreateNetworkPolicyStatement<Aug>,
@@ -5054,7 +5327,8 @@ generate_extracted_config!(
     (ReplicationFactor, u32),
     (Size, String),
     (Schedule, ClusterScheduleOptionValue),
-    (WorkloadClass, OptionalString)
+    (WorkloadClass, OptionalString),
+    (QueryPolicy, OptionalString)
 );
 
 generate_extracted_config!(
@@ -5160,6 +5434,7 @@ pub fn plan_create_cluster_inner(
         disk,
         schedule,
         workload_class,
+        query_policy,
     }: ClusterOptionExtracted = options.try_into()?;
 
     let managed = managed.unwrap_or_else(|| replicas.is_none());
@@ -5175,6 +5450,15 @@ pub fn plan_create_cluster_inner(
 
     let schedule = schedule.unwrap_or(ClusterScheduleOptionValue::Manual);
     let workload_class = workload_class.and_then(|v| v.0);
+    let query_policy = match query_policy {
+        Some(name) => {
+            scx.require_feature_flag(&vars::ENABLE_QUERY_POLICIES)?;
+            name.0
+                .map(|name| scx.catalog.resolve_query_policy(&name).map(|p| p.id()))
+                .transpose()?
+        }
+        None => None,
+    };
 
     if managed {
         if replicas.is_some() {
@@ -5283,6 +5567,7 @@ pub fn plan_create_cluster_inner(
             }),
             workload_class,
             if_not_exists,
+            query_policy,
         })
     } else {
         let Some(replica_defs) = replicas else {
@@ -5331,6 +5616,7 @@ pub fn plan_create_cluster_inner(
             variant: CreateClusterVariant::Unmanaged(CreateClusterUnmanagedPlan { replicas }),
             workload_class,
             if_not_exists,
+            query_policy,
         })
     }
 }
@@ -5348,6 +5634,7 @@ pub fn unplan_create_cluster(
         variant,
         workload_class,
         if_not_exists,
+        query_policy,
     }: CreateClusterPlan,
 ) -> Result<CreateClusterStatement<Aug>, PlanError> {
     match variant {
@@ -5443,6 +5730,9 @@ pub fn unplan_create_cluster(
                 size: Some(size),
                 schedule: Some(schedule),
                 workload_class,
+                query_policy: query_policy.map(|id| {
+                    OptionalString(Some(scx.catalog.get_query_policy(&id).name().to_string()))
+                }),
             };
             let options = options_extracted.into_values(scx.catalog);
             let name = Ident::new_unchecked(name);
@@ -5823,6 +6113,12 @@ pub fn plan_create_secret(
     } = &stmt;
 
     let name = scx.allocate_qualified_name(normalize::unresolved_item_name(name.to_owned())?)?;
+    if !if_not_exists && let Some(item) = scx.catalog.get_item_by_name(&name) {
+        return Err(PlanError::ItemAlreadyExists {
+            name: scx.catalog.resolve_full_name(&name).to_string(),
+            item_type: item.item_type(),
+        });
+    }
     let mut create_sql_statement = stmt.clone();
     create_sql_statement.value = Expr::Value(Value::String("********".to_string()));
     let create_sql =
@@ -5986,6 +6282,13 @@ pub fn plan_drop_objects(
             UnresolvedObjectName::NetworkPolicy(name) => {
                 plan_drop_network_policy(scx, if_exists, name)?.map(ObjectId::NetworkPolicy)
             }
+            UnresolvedObjectName::QueryPolicy(name) => {
+                match scx.catalog.resolve_query_policy(name.as_str()) {
+                    Ok(policy) => Some(ObjectId::QueryPolicy(policy.id())),
+                    Err(_) if if_exists => None,
+                    Err(error) => return Err(error.into()),
+                }
+            }
         };
         match id {
             Some(id) => referenced_ids.push(id),
@@ -6016,6 +6319,7 @@ pub fn plan_drop_objects(
     let drop_ids = scx.catalog.object_dependents(&referenced_ids);
 
     Ok(Plan::DropObjects(DropObjectsPlan {
+        cascade,
         referenced_ids,
         drop_ids,
         object_type,
@@ -6249,7 +6553,8 @@ fn dependency_prevents_drop(object_type: ObjectType, dep: &dyn CatalogItem) -> b
         | ObjectType::Database
         | ObjectType::Schema
         | ObjectType::Func
-        | ObjectType::NetworkPolicy => match dep.item_type() {
+        | ObjectType::NetworkPolicy
+        | ObjectType::QueryPolicy => match dep.item_type() {
             CatalogItemType::Func
             | CatalogItemType::Table
             | CatalogItemType::Source
@@ -6473,6 +6778,18 @@ pub fn plan_drop_owned(
     }
 
     // System
+    for policy in scx.catalog.get_query_policies() {
+        if role_ids.contains(&policy.owner_id()) {
+            drop_ids.push(ObjectId::QueryPolicy(policy.id()));
+        }
+        update_privilege_revokes(
+            SystemObjectId::Object(ObjectId::QueryPolicy(policy.id())),
+            policy.privileges(),
+            &role_ids,
+            &mut privilege_revokes,
+        );
+    }
+
     update_privilege_revokes(
         SystemObjectId::System,
         scx.catalog.get_system_privileges(),
@@ -6512,6 +6829,7 @@ pub fn plan_drop_owned(
     }
 
     Ok(Plan::DropOwned(DropOwnedPlan {
+        cascade,
         role_ids: role_ids.into_iter().collect(),
         drop_ids,
         privilege_revokes,
@@ -6739,6 +7057,7 @@ pub fn plan_alter_cluster(
                 disk,
                 schedule,
                 workload_class,
+                query_policy,
             }: ClusterOptionExtracted = set_options.try_into()?;
 
             if !scx.catalog.active_role_id().is_system() {
@@ -6971,6 +7290,18 @@ pub fn plan_alter_cluster(
             if let Some(workload_class) = workload_class {
                 options.workload_class = AlterOptionParameter::Set(workload_class.0);
             }
+            if let Some(query_policy) = query_policy {
+                // Detaching must remain available after a feature-flag rollback.
+                if query_policy.0.is_some() {
+                    scx.require_feature_flag(&vars::ENABLE_QUERY_POLICIES)?;
+                }
+                options.query_policy = AlterOptionParameter::Set(
+                    query_policy
+                        .0
+                        .map(|name| scx.catalog.resolve_query_policy(&name).map(|p| p.id()))
+                        .transpose()?,
+                );
+            }
         }
         AlterClusterAction::ResetOptions(reset_options) => {
             use AlterOptionParameter::Reset;
@@ -7003,6 +7334,7 @@ pub fn plan_alter_cluster(
                     Size => options.size = Reset,
                     Schedule => options.schedule = Reset,
                     WorkloadClass => options.workload_class = Reset,
+                    QueryPolicy => options.query_policy = Reset,
                 }
             }
         }
@@ -7052,7 +7384,8 @@ pub fn plan_alter_item_set_cluster(
         | ObjectType::Database
         | ObjectType::Schema
         | ObjectType::Func
-        | ObjectType::NetworkPolicy => {
+        | ObjectType::NetworkPolicy
+        | ObjectType::QueryPolicy => {
             bail_never_supported!(
                 format!("ALTER {object_type} SET CLUSTER"),
                 "sql/alter-set-cluster/",
@@ -7495,7 +7828,8 @@ pub fn plan_alter_object_swap(
             | ObjectType::Connection
             | ObjectType::Database
             | ObjectType::Func
-            | ObjectType::NetworkPolicy,
+            | ObjectType::NetworkPolicy
+            | ObjectType::QueryPolicy,
             _,
             _,
         ) => Err(PlanError::Unsupported {
@@ -8191,8 +8525,7 @@ pub fn plan_alter_role(
             PlannedAlterRoleOption::Attributes(attrs)
         }
         AlterRoleOption::Variable(variable) => {
-            let var = plan_role_variable(scx, variable)?;
-            PlannedAlterRoleOption::Variable(var)
+            PlannedAlterRoleOption::Variable(plan_role_variable(scx, variable)?)
         }
     };
 
@@ -8470,6 +8803,13 @@ pub fn plan_comment(
         CommentObjectType::NetworkPolicy { name } => {
             (CommentObjectId::NetworkPolicy(name.id), None)
         }
+        CommentObjectType::QueryPolicy { name } => {
+            scx.require_feature_flag(&vars::ENABLE_QUERY_POLICIES)?;
+            (
+                CommentObjectId::QueryPolicy(scx.catalog.resolve_query_policy(name.as_str())?.id()),
+                None,
+            )
+        }
     };
 
     // Note: the `mz_comments` table uses an `Int4` for the column position, but in the catalog storage we
@@ -8589,7 +8929,8 @@ pub(crate) fn resolve_item_or_type<'a>(
         | ObjectType::Database
         | ObjectType::Schema
         | ObjectType::Func
-        | ObjectType::NetworkPolicy => scx.catalog.resolve_item(&name),
+        | ObjectType::NetworkPolicy
+        | ObjectType::QueryPolicy => scx.catalog.resolve_item(&name),
     };
 
     match catalog_item {
@@ -8627,10 +8968,35 @@ fn ensure_cluster_is_not_managed(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use mz_repr::{RelationDesc, RelationVersion, SqlScalarType};
+
     use super::{
         METRIC_SINK_CURATED_PREFIX_MARKER, METRIC_SINK_PREFIX_MARKER,
-        validate_user_metric_sink_prefix,
+        validate_user_metric_sink_prefix, versioned_table_desc,
     };
+
+    #[mz_ore::test]
+    fn duplicate_names_in_table_history() {
+        let typ = SqlScalarType::Int32.nullable(true);
+        let base = RelationDesc::builder()
+            .with_column("a", typ.clone())
+            .finish();
+        let addition = |name: &str| (name.into(), typ.clone());
+        let error = |changes| {
+            versioned_table_desc(base.clone(), changes, "t")
+                .unwrap_err()
+                .to_string()
+        };
+        let first = RelationVersion::root().bump();
+
+        let changes = BTreeMap::from([(first, addition("a"))]);
+        assert_eq!(error(changes), "column \"a\" specified more than once");
+
+        let changes = BTreeMap::from([(first, addition("b")), (first.bump(), addition("b"))]);
+        assert_eq!(error(changes), "column \"b\" specified more than once");
+    }
 
     #[mz_ore::test]
     fn user_metric_sink_prefix_cannot_reach_the_curated_prefix() {

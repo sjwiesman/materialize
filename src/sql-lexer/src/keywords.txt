@@ -121,6 +121,7 @@ Create
 Createcluster
 Createdb
 Createnetworkpolicy
+Createquerypolicy
 Createrole
 Creation
 Credential
@@ -146,12 +147,14 @@ Decoding
 Decorrelated
 Default
 Defaults
+Delay
 Delegation
 Delete
 Delimited
 Delimiter
 Delta
 Desc
+Descriptor
 Details
 Direction
 Discard
@@ -188,6 +191,7 @@ Expressions
 External
 Extract
 Factor
+Failover
 False
 Fast
 Features
@@ -355,11 +359,13 @@ Outer
 Over
 Owned
 Owner
+Pane
 Partition
 Partitions
 Password
 Path
 Pattern
+Per
 Physical
 Plan
 Plans
@@ -510,6 +516,7 @@ Transform
 Trim
 True
 Try_Cast
+Tumble
 Tunnel
 Type
 Types

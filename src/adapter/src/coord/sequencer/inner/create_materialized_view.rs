@@ -53,6 +53,18 @@ use crate::session::Session;
 use crate::util::ResultExt;
 use crate::{AdapterNotice, CollectionIdBundle, ExecuteContext, TimestampProvider, catalog};
 
+/// The initial as-of of a frozen materialized view, as chosen during purification, and how it
+/// constrains the dataflow's as-of.
+enum FrozenAsOf {
+    /// A new view backfills the panes that closed before its initial as-of from the inputs at
+    /// that time, so its dataflow must start exactly there.
+    Backfill(mz_repr::Timestamp),
+    /// A replacement inherits its target's initial as-of. It parameterizes the freeze predicate
+    /// only, so that the replacement and the target freeze the same rows of the shared shard at
+    /// the same times. The dataflow starts after it.
+    Inherited(mz_repr::Timestamp),
+}
+
 impl Staged for CreateMaterializedViewStage {
     type Ctx = ExecuteContext;
 
@@ -71,7 +83,9 @@ impl Staged for CreateMaterializedViewStage {
     ) -> Result<StageResult<Box<Self>>, AdapterError> {
         match self {
             CreateMaterializedViewStage::Optimize(stage) => {
-                coord.create_materialized_view_optimize(stage).await
+                coord
+                    .create_materialized_view_optimize(ctx.session().conn_id().clone(), stage)
+                    .await
             }
             CreateMaterializedViewStage::Finish(stage) => {
                 coord.create_materialized_view_finish(ctx, stage).await
@@ -420,6 +434,7 @@ impl Coordinator {
     #[instrument]
     async fn create_materialized_view_optimize(
         &mut self,
+        conn_id: mz_adapter_types::connection::ConnectionId,
         CreateMaterializedViewOptimize {
             validity,
             plan,
@@ -435,6 +450,7 @@ impl Coordinator {
                     cluster_id,
                     non_null_assertions,
                     refresh_schedule,
+                    freeze,
                     ..
                 },
             ..
@@ -467,6 +483,7 @@ impl Coordinator {
             column_names.clone(),
             non_null_assertions.clone(),
             refresh_schedule.clone(),
+            freeze.clone(),
             debug_name,
             optimizer_config,
             self.optimizer_metrics(),
@@ -553,6 +570,11 @@ impl Coordinator {
                         }
                     };
 
+                    tracing::debug!(
+                        target: "mz_adapter::catalog_preparation",
+                        %conn_id, kind = "materialized_view", "catalog preparation complete"
+                    );
+                    fail::fail_point!("catalog_materialized_view_ready");
                     Ok(Box::new(stage))
                 })
             },
@@ -583,6 +605,7 @@ impl Coordinator {
                             non_null_assertions,
                             compaction_window,
                             refresh_schedule,
+                            freeze,
                             ..
                         },
                     drop_ids,
@@ -638,8 +661,16 @@ impl Coordinator {
             &read_holds_owned
         };
 
-        let (dataflow_as_of, storage_as_of, until) =
-            self.select_timestamps(id_bundle, refresh_schedule.as_ref(), read_holds)?;
+        let frozen_as_of = freeze.as_ref().map(|f| match replacement_target {
+            None => FrozenAsOf::Backfill(f.initial_as_of()),
+            Some(_) => FrozenAsOf::Inherited(f.initial_as_of()),
+        });
+        let (dataflow_as_of, storage_as_of, until) = self.select_timestamps(
+            id_bundle,
+            refresh_schedule.as_ref(),
+            frozen_as_of,
+            read_holds,
+        )?;
 
         tracing::info!(
             dataflow_as_of = ?dataflow_as_of,
@@ -677,12 +708,13 @@ impl Coordinator {
         let local_mir_for_cache = local_mir_plan.expr();
 
         let ops = vec![
-            catalog::Op::DropObjects(
-                drop_ids
+            catalog::Op::DropObjects {
+                objects: drop_ids
                     .into_iter()
                     .map(catalog::DropObjectInfo::Item)
                     .collect(),
-            ),
+                cascade: false,
+            },
             catalog::Op::CreateItem {
                 id: item_id,
                 name: name.clone(),
@@ -700,6 +732,7 @@ impl Coordinator {
                     non_null_assertions,
                     custom_logical_compaction_window: compaction_window,
                     refresh_schedule: refresh_schedule.clone(),
+                    freeze,
                     initial_as_of: Some(initial_as_of.clone()),
                     optimized_plan: None,
                     physical_plan: None,
@@ -863,6 +896,7 @@ impl Coordinator {
         &self,
         id_bundle: CollectionIdBundle,
         refresh_schedule: Option<&RefreshSchedule>,
+        frozen_as_of: Option<FrozenAsOf>,
         read_holds: &ReadHolds,
     ) -> Result<
         (
@@ -882,6 +916,28 @@ impl Coordinator {
         let least_valid_read = read_holds.least_valid_read();
         let mut dataflow_as_of = least_valid_read.clone();
         let mut storage_as_of = least_valid_read.clone();
+
+        match frozen_as_of {
+            Some(FrozenAsOf::Backfill(initial_as_of)) => {
+                let initial_as_of = Antichain::from_elem(initial_as_of);
+                if !timely::PartialOrder::less_equal(&least_valid_read, &initial_as_of) {
+                    return Err(AdapterError::internal(
+                        "create materialized view",
+                        "inputs not readable at the initial as-of chosen during purification",
+                    ));
+                }
+                dataflow_as_of.clone_from(&initial_as_of);
+                storage_as_of = initial_as_of;
+            }
+            // The target backfilled its closed panes at `initial_as_of` and froze them right
+            // after. Starting the replacement past that instant keeps it out of the backfill,
+            // so the only panes it computes and corrects are the ones still open.
+            Some(FrozenAsOf::Inherited(initial_as_of)) => {
+                dataflow_as_of.join_assign(&Antichain::from_elem(initial_as_of.step_forward()));
+                storage_as_of = Antichain::from_elem(initial_as_of);
+            }
+            None => {}
+        }
 
         // For MVs with non-trivial REFRESH schedules:
         // 1. it's important to set the `storage_as_of` to the first refresh. This is because we'd
@@ -1054,13 +1110,9 @@ impl Coordinator {
             as_of,
             mz_now,
             read_holds,
-            plan.source_imports.into_iter().filter_map(|(id, import)| {
-                import
-                    .desc
-                    .arguments
-                    .operators
-                    .map(|plan| (id, plan.into_map_filter_project()))
-            }),
+            plan.source_imports
+                .into_iter()
+                .filter_map(|(id, import)| import.desc.arguments.operators.map(|plan| (id, plan))),
         )
         .await
     }

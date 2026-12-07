@@ -126,7 +126,7 @@ MATERIALIZED VIEW
 materialize
 mz_catalog
 mz_columns
-BASE TABLE
+MATERIALIZED VIEW
 materialize
 mz_catalog
 mz_connections
@@ -154,7 +154,7 @@ MATERIALIZED VIEW
 materialize
 mz_catalog
 mz_index_columns
-BASE TABLE
+MATERIALIZED VIEW
 materialize
 mz_catalog
 mz_indexes
@@ -289,6 +289,14 @@ mz_aws_privatelink_connection_statuses
 VIEW
 materialize
 mz_internal
+mz_builtin_columns
+VIEW
+materialize
+mz_internal
+mz_builtin_index_columns
+VIEW
+materialize
+mz_internal
 mz_builtin_indexes
 VIEW
 materialize
@@ -298,6 +306,10 @@ VIEW
 materialize
 mz_internal
 mz_builtin_materialized_views
+VIEW
+materialize
+mz_internal
+mz_builtin_object_mappings
 VIEW
 materialize
 mz_internal
@@ -313,8 +325,20 @@ mz_builtin_views
 VIEW
 materialize
 mz_internal
+mz_catalog_item_metadata
+VIEW
+materialize
+mz_internal
+mz_catalog_items
+MATERIALIZED VIEW
+materialize
+mz_internal
 mz_catalog_raw
 SOURCE
+materialize
+mz_internal
+mz_catalog_state
+MATERIALIZED VIEW
 materialize
 mz_internal
 mz_cluster_auto_scaling_strategies
@@ -465,6 +489,10 @@ mz_mcp_data_product_details
 VIEW
 materialize
 mz_internal
+mz_mcp_data_product_reads
+VIEW
+materialize
+mz_internal
 mz_mcp_data_products
 VIEW
 materialize
@@ -583,6 +611,18 @@ materialize
 mz_internal
 mz_prepared_statement_history
 SOURCE
+materialize
+mz_internal
+mz_query_policies
+MATERIALIZED VIEW
+materialize
+mz_internal
+mz_query_policy_attachments
+MATERIALIZED VIEW
+materialize
+mz_internal
+mz_query_policy_rules
+MATERIALIZED VIEW
 materialize
 mz_internal
 mz_recent_activity_log
@@ -710,6 +750,10 @@ VIEW
 materialize
 mz_internal
 mz_show_object_privileges
+VIEW
+materialize
+mz_internal
+mz_show_query_policies
 VIEW
 materialize
 mz_internal

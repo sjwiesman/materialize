@@ -481,7 +481,13 @@ pub(crate) fn render<'scope>(
                 let main_slot = &connection.publication_details.slot;
 
                 tracing::info!(%id, "ensuring replication slot {main_slot} exists");
-                super::ensure_replication_slot(&client, main_slot, slot_creation_timeout).await?;
+                super::ensure_replication_slot(
+                    &client,
+                    main_slot,
+                    connection.failover,
+                    slot_creation_timeout,
+                )
+                .await?;
                 Some(client)
             } else {
                 None
@@ -842,7 +848,7 @@ pub(crate) fn render<'scope>(
                 &format!("PgCastSnapshotRows({output_index})"),
                 |_, _| {
                     move |input, output| {
-                        input.for_each_time(|time, data| {
+                        input.for_each_stamp(|time, data| {
                             let mut session = output.session(&time);
                             for (event, time, diff) in data.flat_map(|data| data.drain(..)) {
                                 let info = info

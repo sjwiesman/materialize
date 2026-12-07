@@ -20,7 +20,8 @@ SERVICES = [
     Service(
         name="js",
         config={
-            "image": "node:20.10.0",
+            # renovate: datasource=docker depName=node versioning=docker
+            "image": "node:24@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc",
             "volumes": [
                 "../../../:/workdir",
             ],

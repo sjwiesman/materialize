@@ -80,15 +80,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate, StatusNamespace};
-use crate::metrics::sink::kafka::KafkaSinkMetrics;
-use crate::render::sinks::{PkViolationWarner, SinkBatchStream, SinkRender};
-use crate::statistics::SinkStatistics;
-use crate::storage_state::StorageState;
 use anyhow::{Context, anyhow, bail};
 use differential_dataflow::{AsCollection, Hashable, VecCollection};
 use futures::StreamExt;
 use maplit::btreemap;
+use mz_ccsr::PublishError;
 use mz_expr::{Eval, MirScalarExpr};
 use mz_interchange::avro::{AvroEncoder, AvroSchemaId};
 use mz_interchange::encode::Encode;
@@ -110,6 +106,7 @@ use mz_persist_client::Diagnostics;
 use mz_persist_client::write::WriteHandle;
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_repr::{Datum, DatumVec, Diff, GlobalId, RelationDesc, Row, RowArena, Timestamp};
+use mz_storage_client::sink::GlueSchemaIncompatibleError;
 use mz_storage_client::sink::progress_key::ProgressKey;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -146,6 +143,12 @@ use timely::progress::{Antichain, Timestamp as _};
 use tokio::sync::watch;
 use tokio::time::{self, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
+
+use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate, StatusNamespace};
+use crate::metrics::sink::kafka::KafkaSinkMetrics;
+use crate::render::sinks::{PkViolationWarner, SinkBatchStream, SinkRender};
+use crate::statistics::SinkStatistics;
+use crate::storage_state::StorageState;
 
 impl<'scope> SinkRender<'scope> for KafkaSinkConnection {
     fn get_key_indices(&self) -> Option<&[usize]> {
@@ -743,11 +746,8 @@ fn sink_collection<'scope>(
                 // ..but the since frontier is now beyond that
                 !PartialOrder::less_equal(&as_of, &resume_upper);
             if overcompacted {
-                let err = format!(
-                    "{name}: input compacted past resume upper: as_of {}, resume_upper: {}",
-                    as_of.pretty(),
-                    resume_upper.pretty()
-                );
+                let err =
+                    super::overcompacted_error(&name, &as_of, &resume_upper, "recreate the sink");
                 // This would normally be an assertion but because it can happen after a
                 // Materialize backup/restore we log an error so that it appears on Sentry but
                 // leaves the rest of the objects in the cluster unaffected.
@@ -1612,8 +1612,12 @@ fn encode_collection<'scope>(
 
             while let Some(event) = input.next().await {
                 if let Event::Data(cap, mut batches) = event {
-                    for batch in batches.drain(..) {
-                        for_each_diff_pair(&batch, |key, time, value| {
+                    for span in batches.drain(..) {
+                        // A span with no updates carries no batch to encode.
+                        let Some(batch) = &span.inner else {
+                            continue;
+                        };
+                        for_each_diff_pair(batch, |key, time, value| {
                             if let Some(warner) = pk_warner.as_mut() {
                                 warner.observe(key, time);
                             }
@@ -1699,13 +1703,30 @@ fn encode_collection<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Kafka,
-    });
+    let statuses = errors.map(|error| encode_error_status(&error));
 
     (stream.as_collection(), statuses, button.press_on_drop())
+}
+
+/// The status the encode operator reports for `error`.
+fn encode_error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    // A restart publishes the same schema. NOTE: a fix made in the registry needs a sink restart.
+    let incompatible = error.is::<GlueSchemaIncompatibleError>()
+        || matches!(
+            error.downcast_ref::<PublishError>(),
+            Some(PublishError::IncompatibleSchema)
+        );
+    let update = if incompatible {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Kafka,
+    }
 }
 
 fn encode_headers(datum: Datum) -> Vec<KafkaHeader> {
@@ -1761,6 +1782,35 @@ mod test {
     use mz_ore::assert_err;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn encode_error_status_suspends_only_schema_incompatibility() {
+        use crate::healthcheck::StallAction;
+
+        let action = |error: anyhow::Error| {
+            let error = error.context("error publishing schemas for sink");
+            encode_error_status(&error).update.stall_action()
+        };
+
+        let glue = GlueSchemaIncompatibleError {
+            version_id: uuid::Uuid::nil(),
+        };
+        assert_eq!(action(glue.into()), StallAction::Suspend);
+        assert_eq!(
+            action(PublishError::IncompatibleSchema.into()),
+            StallAction::Suspend
+        );
+
+        let server = PublishError::Server {
+            code: 500,
+            message: "unavailable".into(),
+        };
+        assert_eq!(action(server.into()), StallAction::Restart);
+        assert_eq!(
+            action(anyhow!("registry unreachable")),
+            StallAction::Restart
+        );
+    }
 
     #[mz_ore::test]
     fn progress_record_migration() {
