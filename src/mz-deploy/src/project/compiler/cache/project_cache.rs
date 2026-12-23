@@ -19,6 +19,7 @@ use crate::types::{ColumnType, ObjectKind};
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use tower_lsp::lsp_types::Url;
 
 /// Full metadata for one project object.
 #[derive(Debug, Clone)]
@@ -36,6 +37,14 @@ pub struct CachedObject {
     pub grants: Vec<CachedGrant>,
     pub aliases: BTreeMap<String, String>,
     pub infrastructure: Option<CachedInfrastructure>,
+}
+
+impl CachedObject {
+    /// Whether the file at `uri` is the variant this object was compiled from.
+    pub fn is_defined_in(&self, uri: &Url, root: &Path) -> bool {
+        uri.to_file_path()
+            .is_ok_and(|path| path == root.join(&self.file_path))
+    }
 }
 
 /// Lightweight summary of a project object (no SQL text or sub-collections).

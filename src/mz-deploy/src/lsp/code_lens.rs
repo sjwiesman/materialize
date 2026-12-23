@@ -39,26 +39,16 @@ pub(super) fn code_lenses(
         None => return Vec::new(),
     };
 
-    let (default_db, default_schema) = match ObjectId::default_db_schema_from_uri(file_uri, root) {
-        Some(pair) => pair,
-        None => return Vec::new(),
+    let Some(file_object_id) = ObjectId::from_model_uri(file_uri, root) else {
+        return Vec::new();
     };
-
-    let object_name = file_uri
-        .to_file_path()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-    let object_name = match object_name {
-        Some(name) => name,
-        None => return Vec::new(),
-    };
-
-    let file_object_id = ObjectId::new(default_db.clone(), default_schema.clone(), object_name);
     let fqn = file_object_id.to_string();
 
     let cached_obj = match project_cache.get_object(&file_object_id) {
-        Some(obj) => obj,
-        None => return Vec::new(),
+        // Explain and test commands run against the active variant, so lenses in
+        // any other file would act on different SQL than they annotate.
+        Some(obj) if obj.is_defined_in(file_uri, root) => obj,
+        _ => return Vec::new(),
     };
 
     let mut lenses = Vec::new();
@@ -162,6 +152,7 @@ fn find_test_line(file_text: &str, test_name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::syntax::profile_files::ProfileChain;
 
     fn write_project_toml(root: &Path) {
         std::fs::write(root.join("project.toml"), "[project]\nname = \"test\"\n").unwrap();
@@ -300,5 +291,44 @@ mod tests {
         let lenses = code_lenses(&uri, &file_text, root.path(), Some(&cache));
 
         assert!(lenses.is_empty());
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn test_lenses_only_on_active_variant() {
+        let root = tempfile::tempdir().unwrap();
+        write_project_toml(root.path());
+        let dir = root.path().join("models/mydb/public");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sql = "CREATE MATERIALIZED VIEW foo IN CLUSTER c AS SELECT 1 AS id;\n";
+        std::fs::write(dir.join("foo.sql"), sql).unwrap();
+        std::fs::write(dir.join("foo#region.sql"), sql).unwrap();
+
+        let dev = ProfileChain::new("dev", vec!["region".to_string()]);
+        crate::project::plan_sync(
+            &crate::fs::FileSystem::new(),
+            root.path(),
+            Some(&dev),
+            None,
+            &Default::default(),
+        )
+        .expect("project should compile");
+        let cache = ProjectCache::open(root.path(), "dev", None, &Default::default())
+            .expect("cache should open")
+            .expect("cache DB should exist");
+
+        let lenses = |file: &str| {
+            let uri = Url::from_file_path(dir.join(file)).unwrap();
+            code_lenses(&uri, sql, root.path(), Some(&cache))
+        };
+        assert!(lenses("foo.sql").is_empty());
+        let active = lenses("foo#region.sql");
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            active[0].command.as_ref().unwrap().arguments,
+            Some(vec![serde_json::Value::String(
+                "mydb.public.foo".to_string()
+            )])
+        );
     }
 }

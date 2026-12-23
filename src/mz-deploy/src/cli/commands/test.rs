@@ -403,7 +403,7 @@ async fn run_tests(
     };
     let planned_project = project::plan(
         directory.clone(),
-        settings.profile_name.clone(),
+        settings.profile().cloned(),
         settings.profile_suffix().map(|s| s.to_owned()),
         settings.variables().clone(),
         fs,

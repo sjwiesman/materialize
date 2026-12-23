@@ -49,25 +49,15 @@ pub(super) fn document_symbols(
     root: &Path,
     project_cache: &ProjectCache,
 ) -> Vec<DocumentSymbol> {
-    let (default_db, default_schema) = match ObjectId::default_db_schema_from_uri(file_uri, root) {
-        Some(pair) => pair,
-        None => return Vec::new(),
+    let Some(id) = ObjectId::from_model_uri(file_uri, root) else {
+        return Vec::new();
     };
-
-    let file_path = match file_uri.to_file_path() {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
-    let object_name = match file_path.file_stem().and_then(|s| s.to_str()) {
-        Some(name) => name.to_string(),
-        None => return Vec::new(),
-    };
-
-    let id = ObjectId::new(default_db, default_schema, object_name);
     let fqn = id.to_string();
     let cached_obj = match project_cache.get_object(&id) {
-        Some(o) => o,
-        None => return Vec::new(),
+        // The cache holds only the active variant, whose indexes, grants, and
+        // tests may differ from those in the open file.
+        Some(o) if o.is_defined_in(file_uri, root) => o,
+        _ => return Vec::new(),
     };
 
     let kind = object_kind_to_symbol_kind(cached_obj.kind);

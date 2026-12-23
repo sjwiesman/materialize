@@ -23,6 +23,7 @@ use crate::cli::CliError;
 use crate::cli::progress;
 use crate::config::Settings;
 use crate::project::ir::graph::Project;
+use crate::project::syntax::profile_files::find_unknown_overrides;
 use crate::{project, verbose};
 use std::time::Instant;
 
@@ -103,10 +104,23 @@ fn run_inner(
     let planned_project = project::plan_sync(
         &fs,
         directory.clone(),
-        settings.profile_name(),
+        settings.profile(),
         settings.profile_suffix(),
         settings.variables(),
     )?;
+
+    for file in find_unknown_overrides(directory, &settings.known_profiles)
+        .map_err(project::error::ProjectError::from)?
+    {
+        progress::warn(&format!(
+            "{} is never used: no profile named '{}' in project.toml or profiles.toml",
+            file.path
+                .strip_prefix(directory)
+                .unwrap_or(&file.path)
+                .display(),
+            file.profile.as_deref().unwrap_or_default(),
+        ));
+    }
 
     let validation = project::analysis::deps::validate_dependencies(
         &settings.dependencies,
@@ -127,6 +141,19 @@ fn run_inner(
     if !validation.undeclared.is_empty() {
         let mut undeclared: Vec<_> = validation.undeclared.into_iter().collect();
         undeclared.sort();
+        let inactive: Vec<_> = undeclared
+            .iter()
+            .filter_map(|id| {
+                let profiles = planned_project.inactive_objects.get(id)?;
+                Some((id.clone(), profiles.clone()))
+            })
+            .collect();
+        if !inactive.is_empty() {
+            return Err(CliError::NotDefinedForProfile {
+                profile: settings.profile_name().map(str::to_string),
+                objects: inactive,
+            });
+        }
         return Err(CliError::UndeclaredDependencies { undeclared });
     }
 

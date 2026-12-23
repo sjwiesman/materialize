@@ -24,6 +24,8 @@ pub struct ObjectVariant {
     pub path: PathBuf,
     /// The profile name, or `None` for the default variant
     pub profile: Option<String>,
+    /// Whether this variant defines the object in the active profile
+    pub active: bool,
     /// The parsed SQL statements from the file, each with its byte offset.
     pub statements: Vec<LocatedStatement>,
 }
@@ -66,6 +68,6 @@ pub struct DatabaseObject {
     pub database: String,
     /// The schema name (directory name)
     pub schema: String,
-    /// All profile variants for this object (at least one)
+    /// The profile variants of this object, at most one of them active
     pub variants: Vec<ObjectVariant>,
 }

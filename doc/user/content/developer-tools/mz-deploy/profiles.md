@@ -126,14 +126,39 @@ Three substitution forms are available:
 - `:'var'` — single-quoted string with escaping.
 - `:"var"` — double-quoted identifier with escaping.
 
-Variables resolve before SQL parsing. If a SQL file references a variable that is
-not defined for the active profile, compilation fails with an error.
+Variables resolve before SQL parsing. If a SQL file used by the active profile
+references a variable that the profile does not define, compilation fails with an
+error.
+
+## Sharing settings between profiles
+
+When several environments share definitions, such as dev and prod in one region,
+name a parent profile with `extends` in `project.toml`:
+
+```toml
+[uk.variables]
+tz = "Europe/London"
+
+[uk_dev]
+extends = "uk"
+profile_suffix = "_dev"
+
+[uk_prod]
+extends = "uk"
+```
+
+A profile inherits its parent's variables and [file
+overrides](#per-profile-file-overrides). If both define the same variable, the
+child wins. Nothing else is inherited, including `profile_suffix` and `security`.
+
+Each profile has at most one parent, and a parent can extend another profile. The
+parent needs no entry in `profiles.toml` unless you connect with it.
 
 ## Per-profile file overrides
 
 For objects that differ structurally across environments (for example, connections
-pointing to different hosts), use file overrides. Add the profile name after a
-hash: `name#<profile>.sql`.
+pointing to different hosts, or views with different logic in each region), use
+file overrides. Add the profile name after a hash: `name#<profile>.sql`.
 
 ```nofmt
 models/materialize/public/pg_conn.sql
@@ -164,13 +189,21 @@ CREATE CONNECTION pg_conn TO POSTGRES (
 
 Resolution rules:
 
-- All variants are validated at compile time, not just the active one.
-- When the active profile matches a variant, that variant wins.
+- The override for the active profile wins, then the override for the closest
+  profile it extends, then the default file.
+- An override replaces the whole file, including indexes, grants, comments, and
+  unit tests.
 - All variants must share the same primary statement type.
-- Views and materialized views cannot have overrides — use variables instead.
+- If no variant matches and there is no default file, the object does not exist
+  for that profile. Compilation fails if another object reads it.
+- Only the variant used by the active profile is type-checked. Run `mz-deploy
+  compile` once per profile to check them all.
+- Variants of a view or materialized view should return the same columns.
+  Otherwise, objects that read it can compile under one profile and fail under
+  another.
 
-File overrides apply to: `models/` (sources, sinks, tables, connections),
-`clusters/`, `roles/`, and `network-policies/`.
+File overrides apply to `models/`, `clusters/`, `roles/`, and
+`network-policies/`.
 
 ## Per-profile secret configuration
 

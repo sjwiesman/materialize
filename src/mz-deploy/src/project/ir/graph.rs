@@ -153,4 +153,7 @@ pub struct Project {
     /// changed (or never compiled before), so the object's typecheck
     /// result must be recomputed.
     pub compile_dirty: BTreeSet<ObjectId>,
+    /// Objects that have source files but no active variant, with the profiles
+    /// that do define them. They are absent from every other field.
+    pub inactive_objects: BTreeMap<ObjectId, Vec<String>>,
 }

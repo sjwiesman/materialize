@@ -132,20 +132,12 @@ fn resolve_context<'a>(
     let (default_db, default_schema) = ObjectId::default_db_schema_from_uri(file_uri, root)?;
 
     // Try to resolve the current file's object for column completions.
-    let file_object = file_uri
-        .to_file_path()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .and_then(|object_name| {
-            let file_object_id =
-                ObjectId::new(default_db.clone(), default_schema.clone(), object_name);
-            project_cache
-                .get_object(&file_object_id)
-                .map(|obj| FileObject {
-                    dependencies: project_cache.get_dependencies(&file_object_id),
-                    alias_map: obj.aliases.clone(),
-                })
-        });
+    let file_object = ObjectId::from_model_uri(file_uri, root).and_then(|id| {
+        project_cache.get_object(&id).map(|obj| FileObject {
+            dependencies: project_cache.get_dependencies(&id),
+            alias_map: obj.aliases,
+        })
+    });
 
     Some(CompletionContext {
         default_db,

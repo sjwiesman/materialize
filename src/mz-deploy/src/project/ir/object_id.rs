@@ -41,6 +41,7 @@
 //!   → ObjectId::new("other_db", "staging", "events" )
 //! ```
 
+use crate::project::syntax::profile_files::parse_file_stem;
 use mz_repr::namespaces::is_system_schema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::path::Path;
@@ -221,6 +222,16 @@ impl ObjectId {
         } else {
             None
         }
+    }
+
+    /// Derive the object a model file defines from the file's URI.
+    ///
+    /// Every profile variant of an object maps to the same id.
+    pub fn from_model_uri(file_uri: &Url, root: &Path) -> Option<ObjectId> {
+        let (database, schema) = Self::default_db_schema_from_uri(file_uri, root)?;
+        let file_path = file_uri.to_file_path().ok()?;
+        let (object, _) = parse_file_stem(file_path.file_stem()?.to_str()?);
+        Some(ObjectId::new(database, schema, object.to_string()))
     }
 }
 

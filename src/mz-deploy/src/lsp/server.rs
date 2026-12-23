@@ -24,8 +24,8 @@
 //! - **`project_diagnostics`** — Project-level (validation + typecheck)
 //!   diagnostics, keyed by URI. Updated on every `rebuild_project`.
 //! - **`root`** — The workspace root directory.
-//! - **`settings`** / **`variables`** — Project and profile configuration,
-//!   reloaded at startup and on every save.
+//! - **`profile`** / **`profile_config`** — The active profile and its
+//!   configuration, reloaded at startup and before every rebuild.
 //!
 //! ## Diagnostic Publishing
 //!
@@ -40,7 +40,7 @@
 //! through [`Backend::publish_merged`] so stale project diagnostics clear
 //! while parse diagnostics for open documents survive.
 
-use crate::config::{ProjectSettings, read_mzprofile};
+use crate::config::{ConfigError, ProfileConfig, ProjectSettings, read_mzprofile};
 use crate::lsp::{
     code_action, code_lens, completion, diagnostics, document_symbol, goto_definition, hover,
     references, semantic_tokens, workspace_symbol,
@@ -50,6 +50,8 @@ use crate::project::compiler::cache::ProjectCache;
 use crate::project::compiler::typecheck::TypeCheckError;
 use crate::project::error::{ProjectError, ValidationErrors};
 use crate::project::ir::graph;
+use crate::project::syntax::profile_files::{ProfileChain, is_inactive_variant};
+use crate::project::syntax::variables::resolve_variables;
 use crate::types;
 use ropey::Rope;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,12 +73,20 @@ const IDLE_REBUILD_DEBOUNCE: Duration = Duration::from_millis(100);
 /// Resolve the active profile for LSP operations.
 ///
 /// The language server has no CLI flags; it reads the project root's
-/// `.mzprofile`. Returns `None` if no profile is set — variable resolution,
-/// suffix lookup, and cluster normalization all degrade gracefully (no
+/// `.mzprofile`. The profile is `None` if none is set. Variable resolution,
+/// suffix lookup, and cluster normalization then degrade gracefully (no
 /// variables, no suffix), and SQL with `:variables` will surface
 /// undefined-variable diagnostics as usual.
-fn resolve_lsp_profile_name(project_root: &Path) -> Option<String> {
-    read_mzprofile(project_root).ok().flatten()
+fn resolve_lsp_profile(
+    project_root: &Path,
+) -> std::result::Result<(Option<ProfileChain>, ProfileConfig), ConfigError> {
+    let settings = ProjectSettings::load(project_root)?;
+    let Some(name) = read_mzprofile(project_root).ok().flatten() else {
+        return Ok((None, ProfileConfig::default()));
+    };
+    let profile = settings.profile_chain(&name)?;
+    let config = settings.config_for_profile(&profile);
+    Ok((Some(profile), config))
 }
 
 /// Try to open a long-lived [`ProjectCache`] (read-only SQLite connection).
@@ -117,13 +127,11 @@ pub(super) struct BackendInner {
     project_diagnostics: Mutex<BTreeMap<Url, Vec<Diagnostic>>>,
     /// Project root directory.
     root: RwLock<PathBuf>,
-    /// Cached project settings loaded from `project.toml`.
-    settings: RwLock<Option<ProjectSettings>>,
-    /// Cached variables from the active profile config.
-    variables: RwLock<BTreeMap<String, String>>,
-    /// Name of the active profile (for hover display). `None` when no profile
-    /// is set in the project — variable references will surface as undefined.
-    profile_name: RwLock<Option<String>>,
+    /// The active profile. `None` when no profile is set in the project, in
+    /// which case variable references surface as undefined.
+    profile: RwLock<Option<ProfileChain>>,
+    /// Cached config of the active profile.
+    profile_config: RwLock<ProfileConfig>,
     /// Monotonic edit version. Bumps on every signal that should cause a
     /// rebuild (didChange, didSave, didChangeWatchedFiles, initialized).
     edit_version: AtomicU64,
@@ -152,9 +160,8 @@ impl Backend {
                 parse_diagnostics: Mutex::new(BTreeMap::new()),
                 project_diagnostics: Mutex::new(BTreeMap::new()),
                 root: RwLock::new(root),
-                settings: RwLock::new(None),
-                variables: RwLock::new(BTreeMap::new()),
-                profile_name: RwLock::new(None),
+                profile: RwLock::new(None),
+                profile_config: RwLock::new(ProfileConfig::default()),
                 edit_version: AtomicU64::new(0),
                 rebuilt_through: AtomicU64::new(0),
                 rebuild_lock: Mutex::new(()),
@@ -162,30 +169,16 @@ impl Backend {
         }
     }
 
-    /// Load project settings and variables from `project.toml`.
+    /// Load the active profile and its config from `project.toml`.
     ///
     /// Silently defaults when `project.toml` is missing (no config is valid).
     /// Called during `initialized` and at the start of each `rebuild_project`.
     async fn load_settings(&self) {
         let root = self.root.read().await.clone();
-        match ProjectSettings::load(&root) {
-            Ok(ps) => {
-                let name = resolve_lsp_profile_name(&root);
-                let config = match &name {
-                    Some(n) => ps.config_for_profile(n),
-                    None => Default::default(),
-                };
-                *self.variables.write().await = config.variables.clone();
-                *self.profile_name.write().await = name;
-                *self.settings.write().await = Some(ps);
-            }
-            Err(_) => {
-                // No project.toml or parse error — use defaults.
-                *self.settings.write().await = None;
-                *self.variables.write().await = BTreeMap::new();
-                *self.profile_name.write().await = None;
-            }
-        }
+        // Without a usable project.toml, fall back to defaults.
+        let (profile, config) = resolve_lsp_profile(&root).unwrap_or_default();
+        *self.profile.write().await = profile;
+        *self.profile_config.write().await = config;
     }
 
     /// Publish parse diagnostics for a single document.
@@ -199,9 +192,20 @@ impl Backend {
         let diags = match path.as_deref() {
             Some(p) if p.extension().and_then(|e| e.to_str()) == Some("toml") => Vec::new(),
             _ => {
-                let variables = self.variables.read().await.clone();
-                let profile = self.profile_name.read().await.clone();
-                diagnostics::diagnose(text, &rope, &variables, profile.as_deref())
+                let variables = self.profile_config.read().await.variables.clone();
+                let profile = self.profile.read().await.clone();
+                // As in `parse_variant`, a file that another profile uses may
+                // reference variables that only that profile defines.
+                let unchecked = path
+                    .as_deref()
+                    .is_some_and(|p| is_inactive_variant(p, profile.as_ref()))
+                    && !resolve_variables(text, &variables).unresolved.is_empty();
+                if unchecked {
+                    Vec::new()
+                } else {
+                    let name = profile.as_ref().map(ProfileChain::name);
+                    diagnostics::diagnose(text, &rope, &variables, name)
+                }
             }
         };
 
@@ -337,30 +341,19 @@ impl Backend {
 
         self.load_settings().await;
         let root = self.root.read().await.clone();
-        let (profile, profile_suffix, variables) = {
-            let settings_guard = self.settings.read().await;
-            match settings_guard.as_ref() {
-                Some(ps) => {
-                    let profile = resolve_lsp_profile_name(&root);
-                    let config = match &profile {
-                        Some(name) => ps.config_for_profile(name),
-                        None => Default::default(),
-                    };
-                    (
-                        profile,
-                        config.profile_suffix.clone(),
-                        config.variables.clone(),
-                    )
-                }
-                None => (None, None, BTreeMap::new()),
-            }
-        };
+        let profile = self.profile.read().await.clone();
+        let ProfileConfig {
+            profile_suffix,
+            variables,
+            ..
+        } = self.profile_config.read().await.clone();
+        let profile_name = profile.as_ref().map_or("", ProfileChain::name);
 
         let fs = self.build_overlay().await;
         let build_result = project::plan_sync(
             &fs,
             &root,
-            profile.as_deref(),
+            profile.as_ref(),
             profile_suffix.as_deref(),
             &variables,
         );
@@ -394,7 +387,7 @@ impl Backend {
             if let Some(tc_err) = self
                 .run_typecheck(
                     Arc::clone(project),
-                    profile.as_deref().unwrap_or(""),
+                    profile_name,
                     profile_suffix.as_deref(),
                     &variables,
                 )
@@ -428,7 +421,7 @@ impl Backend {
             if guard.is_none() {
                 *guard = try_open_project_cache(
                     &root,
-                    profile.as_deref().unwrap_or(""),
+                    profile_name,
                     profile_suffix.as_deref(),
                     &variables,
                 );
@@ -700,13 +693,10 @@ impl LanguageServer for Backend {
         };
 
         // Try variable hover first (pure).
-        let variables = self.variables.read().await;
-        let profile = self.profile_name.read().await;
+        let variables = self.profile_config.read().await.variables.clone();
         if let Some(h) = hover::resolve_variable_hover(&text, byte_offset, &variables) {
             return Ok(Some(h));
         }
-        drop(variables);
-        drop(profile);
 
         // Then object hover (pure).
         let parts = match parts {
@@ -976,5 +966,39 @@ mod tests {
             backend.rebuilt_through.load(Ordering::SeqCst),
             "close should rebuild immediately instead of leaving stale overlay state behind"
         );
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn undefined_variables_are_reported_only_in_the_active_variant() {
+        let root = tempfile::tempdir().unwrap();
+        let models = root.path().join("models/mydb/public");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(root.path().join(".mzprofile"), "dev\n").unwrap();
+        let sql = "CREATE VIEW foo AS SELECT :'region_only' AS x;";
+        std::fs::write(
+            models.join("foo.sql"),
+            "CREATE VIEW foo AS SELECT 'a' AS x;",
+        )
+        .unwrap();
+        std::fs::write(models.join("foo#region.sql"), sql).unwrap();
+        let uri = Url::from_file_path(models.join("foo#region.sql")).unwrap();
+
+        for (project_toml, expected) in [
+            ("[region]\n[dev]\n", 0),
+            ("[region]\n[dev]\nextends = \"region\"\n", 1),
+        ] {
+            std::fs::write(root.path().join("project.toml"), project_toml).unwrap();
+            let (client, _service) = capture_client_with_root(root.path().to_path_buf());
+            let backend = Backend::new_with_root(client, root.path().to_path_buf());
+            backend.load_settings().await;
+            backend.publish_diagnostics(uri.clone(), sql).await;
+            let diagnostics = backend.parse_diagnostics.lock().await;
+            assert_eq!(
+                diagnostics.get(&uri).map_or(0, Vec::len),
+                expected,
+                "{project_toml}"
+            );
+        }
     }
 }

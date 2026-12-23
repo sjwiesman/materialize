@@ -43,6 +43,7 @@
 //!
 //! - the logical object key
 //! - every file variant that can affect active-variant resolution
+//! - which of those variants is active
 //! - the full path of every file variant
 //! - the cached content hash of those variants
 //! - the compile-time variable map
@@ -52,6 +53,8 @@
 //! - editing any variant for an object invalidates that object's cache entry
 //! - changing variables invalidates every object whose fingerprint includes
 //!   those variables
+//! - changing what a profile extends invalidates only the objects whose active
+//!   variant changes
 //! - changing the active profile or suffix moves compilation to a different
 //!   namespace, isolating caches across profiles
 //! - moving the same checkout to a different directory invalidates the cache
@@ -89,7 +92,9 @@ use super::error::{LoadError, ProjectError, ValidationError, ValidationErrors};
 use crate::project::ir::{compiled, graph};
 use crate::project::syntax::input;
 use crate::project::syntax::parser::parse_statements_with_context;
-use crate::project::syntax::profile_files::collect_all_sql_files;
+use crate::project::syntax::profile_files::{
+    FileVariant, ProfileChain, collect_all_sql_files, parse_variant,
+};
 use crate::verbose;
 use cache::BuildArtifact;
 use cache::build_artifact::{CompiledObjectArtifact, CompiledObjectArtifactData, ObjectStateRow};
@@ -154,19 +159,7 @@ struct ObjectDescriptor {
     original_db_name: String,
     schema_name: String,
     object_name: String,
-    variants: Vec<VariantDescriptor>,
-}
-
-/// A single file variant contributing to an [`ObjectDescriptor`].
-///
-/// - `path` — absolute path to the `.sql` file on disk.
-/// - `profile` — `None` for the default variant (`object.sql`), `Some("prod")`
-///   for a profile override (`object#prod.sql`). Used during active-variant
-///   resolution to select which file to compile for the current profile.
-#[derive(Debug, Clone)]
-struct VariantDescriptor {
-    path: PathBuf,
-    profile: Option<String>,
+    variants: Vec<FileVariant>,
 }
 
 /// In-memory representation of a compiled object together with its location.
@@ -239,7 +232,7 @@ enum ObjectPlanResult {
 pub(crate) fn compile_sync<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    profile: Option<&str>,
+    profile: Option<&ProfileChain>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<graph::Project, ProjectError> {
@@ -252,8 +245,7 @@ pub(crate) fn compile_sync<P: AsRef<Path>>(
 /// Runs the full incremental pipeline:
 ///
 /// 1. **Discover** — walk `models/` to find databases, schemas, objects, and
-///    mod files. Build the [`Discovery`] containing all descriptors and the
-///    database name map.
+///    mod files, and select each object's active variant.
 /// 2. **Plan** — fingerprint every object against the cached artifact store.
 ///    Partition objects into cache hits and cache misses (parallel via rayon).
 /// 3. **Compile misses** — parse, validate, and normalize each miss from
@@ -266,7 +258,7 @@ pub(crate) fn compile_sync<P: AsRef<Path>>(
 fn compile_sync_with_stats<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    profile: Option<&str>,
+    profile: Option<&ProfileChain>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<(graph::Project, CompileStats), ProjectError> {
@@ -275,11 +267,11 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
     // for error display. The empty string can't collide with a real profile
     // name (validation rejects it) and produces a stable cache namespace.
     let profile_set = profile.is_some();
-    let profile = profile.unwrap_or("");
+    let profile_name = profile.map_or("", ProfileChain::name);
     let root = root.as_ref();
-    let mut db =
-        BuildArtifact::open(root, profile, profile_suffix, variables).map_err(LoadError::from)?;
-    let discovery = discover_project(fs, root, profile_suffix, variables, profile_set, &mut db)?;
+    let mut db = BuildArtifact::open(root, profile_name, profile_suffix, variables)
+        .map_err(LoadError::from)?;
+    let discovery = discover_project(fs, root, profile, profile_suffix, variables, &mut db)?;
 
     let variant_paths: BTreeSet<PathBuf> = discovery
         .object_descriptors
@@ -382,7 +374,6 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
                     descriptor,
                     object_key,
                     fingerprint,
-                    profile,
                     variables,
                     profile_set,
                     &miss_file_entries,
@@ -438,6 +429,20 @@ fn compile_sync_with_stats<P: AsRef<Path>>(
     }
 
     let mut project = graph::Project::from(compiled_project);
+    project.inactive_objects = discovery
+        .object_descriptors
+        .iter()
+        .filter(|d| d.variants.iter().all(|v| !v.active))
+        .map(|d| {
+            let id = ObjectId::new(
+                d.db_name.clone(),
+                d.schema_name.clone(),
+                d.object_name.clone(),
+            );
+            let profiles = d.variants.iter().filter_map(|v| v.profile.clone());
+            (id, profiles.collect())
+        })
+        .collect();
     project.compile_dirty = miss_keys.iter().filter_map(|k| k.parse().ok()).collect();
 
     // Advisory persist for LSP consumption — failure is logged, not fatal.
@@ -500,11 +505,12 @@ fn build_cluster_name_map(
 fn discover_project(
     fs: &crate::fs::FileSystem,
     root: &Path,
+    profile: Option<&ProfileChain>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
-    profile_set: bool,
     db: &mut BuildArtifact,
 ) -> Result<Discovery, ProjectError> {
+    let profile_set = profile.is_some();
     if !root.exists() {
         return Err(LoadError::RootNotFound {
             path: root.to_path_buf(),
@@ -609,25 +615,12 @@ fn discover_project(
 
             let object_files = collect_all_sql_files(&schema_path)?;
             for object_files in object_files {
-                let mut variants = Vec::new();
-                if let Some(path) = object_files.default {
-                    variants.push(VariantDescriptor {
-                        path,
-                        profile: None,
-                    });
-                }
-                for (variant_profile, path) in object_files.overrides {
-                    variants.push(VariantDescriptor {
-                        path,
-                        profile: Some(variant_profile),
-                    });
-                }
                 object_descriptors.push(ObjectDescriptor {
                     db_name: db_name.clone(),
                     original_db_name: original_db_name.clone(),
                     schema_name: schema_name.clone(),
-                    object_name: object_files.name,
-                    variants,
+                    object_name: object_files.name.clone(),
+                    variants: object_files.into_variants(profile),
                 });
             }
 
@@ -832,7 +825,6 @@ enum ObjectCompileFailure {
 /// This function is pure (no database writes) and runs in parallel via rayon.
 fn compile_object_uncached(
     descriptor: ObjectDescriptor,
-    profile: &str,
     variables: &BTreeMap<String, String>,
     profile_set: bool,
     file_entries: &BTreeMap<PathBuf, String>,
@@ -847,12 +839,15 @@ fn compile_object_uncached(
                 .into(),
             )
         })?;
-        let statements =
-            parse_statements_with_context(&sql, variant.path.clone(), variables, profile_set)
-                .map_err(|err| ObjectCompileFailure::Project(err.into()))?;
+        let Some(statements) = parse_variant(&variant, &sql, variables, profile_set)
+            .map_err(|err| ObjectCompileFailure::Project(err.into()))?
+        else {
+            continue;
+        };
         variants.push(input::ObjectVariant {
             path: variant.path,
             profile: variant.profile,
+            active: variant.active,
             statements,
         });
     }
@@ -869,7 +864,7 @@ fn compile_object_uncached(
         variants,
     };
 
-    match compiled::DatabaseObject::validate(raw_object, profile) {
+    match compiled::DatabaseObject::validate(raw_object) {
         Ok(Some(typed_object)) => Ok(Some(CachedTypedObject {
             db_name: descriptor.db_name,
             schema_name: descriptor.schema_name,
@@ -890,19 +885,17 @@ fn compile_object(
     descriptor: ObjectDescriptor,
     object_key: String,
     fingerprint: String,
-    profile: &str,
     variables: &BTreeMap<String, String>,
     profile_set: bool,
     file_entries: &BTreeMap<PathBuf, String>,
 ) -> ObjectCompileResult {
-    let compiled =
-        match compile_object_uncached(descriptor, profile, variables, profile_set, file_entries) {
-            Ok(compiled) => compiled,
-            Err(ObjectCompileFailure::Validation(errs)) => {
-                return ObjectCompileResult::ValidationErr(errs);
-            }
-            Err(ObjectCompileFailure::Project(err)) => return ObjectCompileResult::ProjectErr(err),
-        };
+    let compiled = match compile_object_uncached(descriptor, variables, profile_set, file_entries) {
+        Ok(compiled) => compiled,
+        Err(ObjectCompileFailure::Validation(errs)) => {
+            return ObjectCompileResult::ValidationErr(errs);
+        }
+        Err(ObjectCompileFailure::Project(err)) => return ObjectCompileResult::ProjectErr(err),
+    };
 
     let artifact = match &compiled {
         Some(object) => CompiledObjectArtifact::Object(compiled_object_to_artifact_data(object)),
@@ -929,7 +922,7 @@ fn compile_object(
 ///
 /// - the object's logical key (`db_name`, `schema_name`, `object_name`)
 /// - every compile-time variable binding (name and value)
-/// - every file variant's path, profile tag, and content hash
+/// - every file variant's path, profile tag, active flag, and content hash
 ///
 /// Two invocations produce the same fingerprint if and only if the object's
 /// identity, variables, file paths, and file contents are all identical.
@@ -958,6 +951,9 @@ fn object_fingerprint(
         hasher.update([0]);
         hasher.update(variant.profile.as_deref().unwrap_or("").as_bytes());
         hasher.update([0]);
+        // The cache namespace covers the profile name but not what it extends,
+        // so without this an edit to `extends` would reuse the old variant.
+        hasher.update([u8::from(variant.active)]);
         let content_hash =
             file_hashes
                 .get(&variant.path)

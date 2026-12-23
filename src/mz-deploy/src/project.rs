@@ -87,7 +87,7 @@ impl SchemaQualifier {
 /// blocking thread pool.
 pub(crate) async fn plan(
     root: PathBuf,
-    profile: Option<String>,
+    profile: Option<syntax::profile_files::ProfileChain>,
     profile_suffix: Option<String>,
     variables: BTreeMap<String, String>,
     fs: crate::fs::FileSystem,
@@ -98,7 +98,7 @@ pub(crate) async fn plan(
             plan_sync(
                 &fs,
                 root,
-                profile.as_deref(),
+                profile.as_ref(),
                 profile_suffix.as_deref(),
                 &variables,
             )
@@ -109,6 +109,7 @@ pub(crate) async fn plan(
 
 #[cfg(test)]
 mod plan_tests {
+    use super::syntax::profile_files::ProfileChain;
     use super::*;
 
     /// Overlay content replaces what's on disk: a project whose disk SQL would
@@ -270,6 +271,129 @@ mod plan_tests {
             "statement's own name should be suffixed; got: {serialized}",
         );
     }
+
+    fn chain(name: &str, ancestors: &[&str]) -> ProfileChain {
+        ProfileChain::new(name, ancestors.iter().map(|a| a.to_string()).collect())
+    }
+
+    /// Writes `files` to `models/app/public` of a new project.
+    fn project_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("project.toml"), "").unwrap();
+        let schema_dir = root.path().join("models/app/public");
+        std::fs::create_dir_all(&schema_dir).unwrap();
+        for (name, sql) in files {
+            std::fs::write(schema_dir.join(name), sql).unwrap();
+        }
+        root
+    }
+
+    fn plan(
+        root: &tempfile::TempDir,
+        profile: &ProfileChain,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<ir::graph::Project, error::ProjectError> {
+        let fs = crate::fs::FileSystem::new();
+        plan_sync(&fs, root.path(), Some(profile), None, variables)
+    }
+
+    fn object_id(name: &str) -> ir::object_id::ObjectId {
+        ir::object_id::ObjectId::new("app".into(), "public".into(), name.into())
+    }
+
+    fn view_sql(project: &ir::graph::Project, name: &str) -> String {
+        let obj = project.find_object(&object_id(name)).unwrap();
+        obj.typed_object.stmt.to_string()
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn plan_sync_selects_view_and_materialized_view_overrides() {
+        let root = project_with(&[
+            ("v.sql", "CREATE VIEW v AS SELECT 'default' AS x;"),
+            (
+                "v#region.sql",
+                "CREATE VIEW v AS SELECT :'region_only' AS x;",
+            ),
+            (
+                "mv.sql",
+                "CREATE MATERIALIZED VIEW mv IN CLUSTER c AS SELECT 'default' AS x;\n\
+                 CREATE INDEX mv_idx IN CLUSTER c ON mv (x);",
+            ),
+            (
+                "mv#region.sql",
+                "CREATE MATERIALIZED VIEW mv IN CLUSTER c AS SELECT 'region' AS x;",
+            ),
+        ]);
+
+        // `region_only` is undefined here, but only the inactive file uses it.
+        let project = plan(&root, &chain("other", &[]), &BTreeMap::new()).unwrap();
+        assert!(view_sql(&project, "v").contains("'default'"));
+        assert!(view_sql(&project, "mv").contains("'default'"));
+
+        let variables = BTreeMap::from([("region_only".to_string(), "from_var".to_string())]);
+        let project = plan(&root, &chain("dev", &["region"]), &variables).unwrap();
+        assert!(view_sql(&project, "v").contains("'from_var'"));
+        assert!(view_sql(&project, "mv").contains("'region'"));
+        let mv = project.find_object(&object_id("mv")).unwrap();
+        assert!(
+            mv.typed_object.indexes.is_empty(),
+            "an override replaces the whole file, including its indexes"
+        );
+
+        assert!(plan(&root, &chain("region", &[]), &BTreeMap::new()).is_err());
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn plan_sync_recompiles_when_only_extends_changes() {
+        let root = project_with(&[
+            ("v.sql", "CREATE VIEW v AS SELECT 'default' AS x;"),
+            ("v#region.sql", "CREATE VIEW v AS SELECT 'region' AS x;"),
+        ]);
+        let variables = BTreeMap::new();
+        for (ancestors, expected) in [
+            (&[][..], "'default'"),
+            (&["region"][..], "'region'"),
+            (&[][..], "'default'"),
+        ] {
+            let project = plan(&root, &chain("dev", ancestors), &variables).unwrap();
+            assert!(view_sql(&project, "v").contains(expected));
+        }
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn plan_sync_reports_objects_defined_for_other_profiles() {
+        let root = project_with(&[
+            ("v#au.sql", "CREATE VIEW v AS SELECT 1 AS x;"),
+            ("v#uk.sql", "CREATE VIEW v AS SELECT 2 AS x;"),
+            ("reader.sql", "CREATE VIEW reader AS SELECT x FROM v;"),
+        ]);
+
+        let project = plan(&root, &chain("nz", &[]), &BTreeMap::new()).unwrap();
+        assert!(project.external_dependencies.contains(&object_id("v")));
+        assert_eq!(
+            project.inactive_objects,
+            BTreeMap::from([(object_id("v"), vec!["au".to_string(), "uk".to_string()])])
+        );
+
+        let project = plan(&root, &chain("uk", &[]), &BTreeMap::new()).unwrap();
+        assert!(project.inactive_objects.is_empty());
+    }
+
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+    #[mz_ore::test]
+    fn plan_sync_rejects_override_with_different_statement_type() {
+        let root = project_with(&[
+            ("v.sql", "CREATE VIEW v AS SELECT 1 AS x;"),
+            (
+                "v#region.sql",
+                "CREATE MATERIALIZED VIEW v IN CLUSTER c AS SELECT 1 AS x;",
+            ),
+        ]);
+        assert!(plan(&root, &chain("other", &[]), &BTreeMap::new()).is_err());
+    }
 }
 
 /// Compile a project root into a planned deployment representation.
@@ -287,7 +411,7 @@ mod plan_tests {
 pub(crate) fn plan_sync<P: AsRef<Path>>(
     fs: &crate::fs::FileSystem,
     root: P,
-    profile: Option<&str>,
+    profile: Option<&syntax::profile_files::ProfileChain>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<ir::graph::Project, error::ProjectError> {

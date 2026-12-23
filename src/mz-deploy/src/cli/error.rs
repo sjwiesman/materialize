@@ -252,6 +252,17 @@ pub enum CliError {
     #[error("undeclared external dependencies")]
     UndeclaredDependencies { undeclared: Vec<ObjectId> },
 
+    /// Project references objects whose files all belong to other profiles
+    #[error("{}", match profile {
+        Some(name) => format!("referenced objects are not defined for profile '{name}'"),
+        None => "referenced objects are only defined for specific profiles".to_string(),
+    })]
+    NotDefinedForProfile {
+        profile: Option<String>,
+        /// Each object, with the profiles that do define it.
+        objects: Vec<(ObjectId, Vec<String>)>,
+    },
+
     /// Declared dependencies not found in the target database during lock
     #[error("declared dependencies not found in target database")]
     DeclaredDependenciesMissing { missing: Vec<ObjectId> },
@@ -590,6 +601,30 @@ impl CliError {
                     dep_list,
                     "mz-deploy lock".if_supports_color(Stream::Stderr, |t| t.cyan())
                 ))
+            }
+            Self::NotDefinedForProfile { profile, objects } => {
+                let list = objects
+                    .iter()
+                    .map(|(id, profiles)| {
+                        format!(
+                            "  {} {} (defined for: {})",
+                            "×".if_supports_color(Stream::Stderr, |t| t.red()),
+                            id,
+                            profiles.join(", ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let fix = match profile {
+                    Some(name) => format!(
+                        "add a `<name>#{name}.sql` override for each object, or a `<name>.sql` \
+                         default that every profile can use."
+                    ),
+                    None => "select a profile with `--profile`, or add a `<name>.sql` default \
+                             for each object."
+                        .to_string(),
+                };
+                Some(format!("{list}\n\n{fix}"))
             }
             Self::DeclaredDependenciesMissing { missing } => {
                 let list = missing

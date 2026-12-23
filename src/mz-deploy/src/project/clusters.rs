@@ -16,10 +16,8 @@
 use crate::project::error::{
     LoadError, ProjectError, ValidationError, ValidationErrorKind, ValidationErrors,
 };
-use crate::project::syntax::parser::{
-    LocatedStatement, parse_statements_with_context, statement_type_name,
-};
-use crate::project::syntax::profile_files::collect_all_sql_files;
+use crate::project::syntax::parser::{LocatedStatement, statement_type_name};
+use crate::project::syntax::profile_files::{ProfileChain, collect_all_sql_files, parse_variant};
 use mz_sql_parser::ast::{
     CommentObjectType, CommentStatement, CreateClusterStatement, GrantPrivilegesStatement,
     GrantTargetSpecification, GrantTargetSpecificationInner, Ident, ObjectType, Raw,
@@ -47,7 +45,7 @@ pub(crate) struct ClusterDefinition {
 /// suffix appended to all cluster name references (CREATE, GRANT, COMMENT).
 pub(crate) fn load_clusters(
     root: &Path,
-    profile: &str,
+    profile: Option<&ProfileChain>,
     profile_suffix: Option<&str>,
     variables: &BTreeMap<String, String>,
 ) -> Result<Vec<ClusterDefinition>, ProjectError> {
@@ -67,50 +65,25 @@ pub(crate) fn load_clusters(
     let mut errors = Vec::new();
 
     for object_files in all_files {
-        let expected_name = &object_files.name;
+        let expected_name = object_files.name.clone();
 
-        // Validate all variants independently
-        let mut all_variant_paths = Vec::new();
-        if let Some(ref default_path) = object_files.default {
-            all_variant_paths.push((default_path.clone(), None));
-        }
-        for (prof, override_path) in &object_files.overrides {
-            all_variant_paths.push((override_path.clone(), Some(prof.as_str())));
-        }
+        // Classify every variant so mistakes in inactive files still surface,
+        // but only keep the active one.
+        for variant in object_files.into_variants(profile) {
+            let sql =
+                std::fs::read_to_string(&variant.path).map_err(|e| LoadError::FileReadFailed {
+                    path: variant.path.clone(),
+                    source: e,
+                })?;
+            let Some(located) = parse_variant(&variant, &sql, variables, true)? else {
+                continue;
+            };
 
-        // Validate each variant independently
-        for (path, _) in &all_variant_paths {
-            let sql = std::fs::read_to_string(path).map_err(|e| LoadError::FileReadFailed {
-                path: path.clone(),
-                source: e,
-            })?;
-            let located = parse_statements_with_context(&sql, path.clone(), variables, true)?;
-
-            if let Err(mut errs) = classify_cluster_statements(expected_name, path, located) {
-                errors.append(&mut errs);
+            match classify_cluster_statements(&expected_name, &variant.path, located) {
+                Ok(def) if variant.active => definitions.push(def),
+                Ok(_) => {}
+                Err(mut errs) => errors.append(&mut errs),
             }
-        }
-
-        // Resolve the active variant: prefer profile match, fall back to default
-        let active_path = object_files
-            .overrides
-            .get(profile)
-            .or(object_files.default.as_ref());
-
-        let active_path = match active_path {
-            Some(p) => p.clone(),
-            None => continue, // no variant for this profile
-        };
-
-        let sql = std::fs::read_to_string(&active_path).map_err(|e| LoadError::FileReadFailed {
-            path: active_path.clone(),
-            source: e,
-        })?;
-        let located = parse_statements_with_context(&sql, active_path.clone(), variables, true)?;
-
-        match classify_cluster_statements(expected_name, &active_path, located) {
-            Ok(def) => definitions.push(def),
-            Err(mut errs) => errors.append(&mut errs),
         }
     }
 
@@ -337,7 +310,7 @@ mod tests {
     #[mz_ore::test]
     fn test_load_clusters_no_directory() {
         let dir = create_test_dir();
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new()).unwrap();
         assert!(
             result.is_empty(),
             "should return empty vec when clusters/ doesn't exist"
@@ -358,7 +331,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "analytics");
         assert_eq!(result[0].grants.len(), 1);
@@ -382,7 +355,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "quickstart");
         assert!(result[0].grants.is_empty());
@@ -401,7 +374,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new());
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when cluster name doesn't match filename"
@@ -420,7 +393,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new());
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when no CREATE CLUSTER statement"
@@ -440,7 +413,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new());
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error on unsupported statement type"
@@ -460,7 +433,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new());
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when grant targets wrong cluster"
@@ -480,7 +453,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new());
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new());
         assert!(
             result.is_err(),
             "should error when comment targets wrong cluster"
@@ -505,7 +478,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 2);
         // Sorted by filename
         assert_eq!(result[0].name, "analytics");
@@ -530,7 +503,13 @@ mod tests {
         .unwrap();
 
         // With staging profile, should pick staging variant
-        let result = load_clusters(dir.path(), "staging", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(
+            dir.path(),
+            Some(&ProfileChain::new("staging", vec![])),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "analytics");
         assert_eq!(
@@ -557,7 +536,13 @@ mod tests {
         .unwrap();
 
         // With prod profile (no match), should fall back to default
-        let result = load_clusters(dir.path(), "prod", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(
+            dir.path(),
+            Some(&ProfileChain::new("prod", vec![])),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "analytics");
         assert_eq!(
@@ -579,7 +564,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new()).unwrap();
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(
             create_sql(&result[0]),
@@ -606,10 +591,43 @@ mod tests {
         )
         .unwrap();
 
-        let result = load_clusters(dir.path(), "default", None, &BTreeMap::new());
+        let result = load_clusters(dir.path(), None, None, &BTreeMap::new());
         assert!(
             result.is_err(),
             "invalid variant should error even when not active profile"
+        );
+    }
+
+    #[mz_ore::test]
+    fn test_load_clusters_inactive_variant_may_use_undefined_variables() {
+        let dir = create_test_dir();
+        let clusters_dir = dir.path().join("clusters");
+        fs::create_dir(&clusters_dir).unwrap();
+        fs::write(
+            clusters_dir.join("analytics.sql"),
+            "CREATE CLUSTER analytics (SIZE = '100cc');",
+        )
+        .unwrap();
+        fs::write(
+            clusters_dir.join("analytics#region.sql"),
+            "CREATE CLUSTER analytics (SIZE = :'region_size');",
+        )
+        .unwrap();
+
+        let other = ProfileChain::new("other", vec![]);
+        let result = load_clusters(dir.path(), Some(&other), None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            create_sql(&result[0]),
+            "CREATE CLUSTER analytics (SIZE = '100cc')"
+        );
+
+        let dev = ProfileChain::new("dev", vec!["region".to_string()]);
+        assert!(load_clusters(dir.path(), Some(&dev), None, &BTreeMap::new()).is_err());
+        let variables = BTreeMap::from([("region_size".to_string(), "25cc".to_string())]);
+        let result = load_clusters(dir.path(), Some(&dev), None, &variables).unwrap();
+        assert_eq!(
+            create_sql(&result[0]),
+            "CREATE CLUSTER analytics (SIZE = '25cc')"
         );
     }
 }

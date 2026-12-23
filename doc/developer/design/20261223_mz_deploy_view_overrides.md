@@ -104,7 +104,7 @@ an edit to `v#uk.sql` does not change the hash anywhere else.
 
 ### Part 2: `extends`
 
-A section in `project.toml` can name a parent:
+A section in `project.toml` can name one parent:
 
 ```toml
 [uk.variables]
@@ -140,9 +140,9 @@ unless someone deploys to it. Developers who use personal profiles with
 
 Two implementation notes:
 
-- The resolution loop exists four times today, in `object_validation.rs`, `clusters.rs`,
-  `roles.rs`, and `network_policies.rs`. It should become one function that
-  takes the ordered chain.
+- The resolution loop exists four times today, in `object_validation.rs`,
+  `clusters.rs`, `roles.rs`, and `network_policies.rs`. It should become one
+  function that takes the ordered chain.
 - The chain must be part of the object fingerprint. The cache is keyed on
   profile name, suffix, and variables. Without the chain, changing only
   `extends` returns the previously compiled variant.
@@ -225,7 +225,7 @@ Materialize. The implementation should extend the `multi-profile` project in
 - **Tag lists instead of `extends`,** such as `overrides = ["uk", "nonprod"]`.
   This handles two independent axes, but when both `v#uk.sql` and
   `v#nonprod.sql` exist, the winner depends on list order in another file.
-  `extends` always has one nearest match. It could accept a list later.
+  `extends` always has one nearest match.
 - **One directory tree per region.** This suits regions that differ in most
   objects. When few objects differ, it hides which ones do.
 - **`CASE` or `UNION ALL` on a region literal.** This keeps one file, but mixes
@@ -235,9 +235,7 @@ Materialize. The implementation should extend the `multi-profile` project in
 
 ## Open questions
 
-1. Is one parent enough, or do users already need region and tier as separate
-   axes?
-2. Should a column mismatch be an error from the start? This document proposes
+1. Should a column mismatch be an error from the start? This document proposes
    that it is. The alternative is a warning for one release.
-3. If DEX-223 slips, should part 3 ship first for projects whose profiles share
+2. If DEX-223 slips, should part 3 ship first for projects whose profiles share
    one valid lock file?

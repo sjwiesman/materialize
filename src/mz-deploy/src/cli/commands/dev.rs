@@ -68,8 +68,8 @@ pub async fn run(
     let profile = settings.connection();
     // `dev` always loads with `needs_connection: true`, so a profile must be set.
     let profile_name = settings
-        .profile_name
-        .clone()
+        .profile_name()
+        .map(str::to_string)
         .expect("dev requires an active profile");
     let project_name = settings
         .directory

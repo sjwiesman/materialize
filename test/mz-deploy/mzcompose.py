@@ -707,9 +707,31 @@ def workflow_basic(c: Composition, parser: WorkflowArgumentParser) -> None:
         assert len(rows) >= 1, f"Expected ops views after v3, got {rows}"
 
 
+def assert_tier_summary(
+    c: Composition, database: str, expected: tuple[str, str], indexes: int
+) -> None:
+    """Check which variant of ``tier_summary`` is deployed in ``database``."""
+    rows = c.sql_query(
+        f"SELECT label, variant FROM {database}.core.tier_summary",
+        database=database,
+        user="deploy_user",
+    )
+    assert [tuple(row) for row in rows] == [expected], f"{database}: got {rows}"
+
+    rows = c.sql_query(
+        "SELECT i.name FROM mz_indexes i "
+        "JOIN mz_materialized_views mv ON i.on_id = mv.id "
+        "JOIN mz_schemas sc ON mv.schema_id = sc.id "
+        "JOIN mz_databases db ON sc.database_id = db.id "
+        f"WHERE mv.name = 'tier_summary' AND sc.name = 'core' AND db.name = '{database}'",
+        database=database,
+    )
+    assert len(rows) == indexes, f"{database}: expected {indexes} indexes, got {rows}"
+
+
 def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> None:
-    """Per-profile name suffixing, variable overrides, and the apply / stage /
-    promote lifecycle across the ``default`` and ``staging`` profiles."""
+    """Per-profile name suffixing, variable and file overrides, ``extends``, and
+    the apply / stage / promote lifecycle across the ``default`` and ``staging`` profiles."""
     setup_base(c)
 
     with c.test_case("mz-deploy-multi-profile"):
@@ -806,6 +828,10 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
             user="deploy_user",
         )
         assert len(rows) == 3, f"Expected 3 rows from ambiguous view, got {rows}"
+
+        # The default profile uses the default view and MV files. The inactive
+        # `tier#nonprod.sql` references a variable this profile doesn't define.
+        assert_tier_summary(c, "app", ("default", "default"), indexes=1)
 
         # ── 3. Apply staging profile ──────────────────────
         result = run_mz_deploy(c, "multi-profile/v1", "apply", "--profile", "staging")
@@ -922,6 +948,13 @@ def workflow_multi_profile(c: Composition, parser: WorkflowArgumentParser) -> No
         assert (
             len(rows) == 3
         ), f"Expected 3 rows from ambiguous view in staging, got {rows}"
+
+        # Staging extends nonprod, so it uses the `#nonprod` view and MV files
+        # and the variable that nonprod defines. The MV override has no index.
+        assert_tier_summary(c, "app__staging", ("nonprod", "nonprod"), indexes=0)
+
+        # Deploying staging's variant must not affect the default profile.
+        assert_tier_summary(c, "app", ("default", "default"), indexes=1)
 
         # ── 5. Idempotent re-apply for both profiles ──────
         # Default

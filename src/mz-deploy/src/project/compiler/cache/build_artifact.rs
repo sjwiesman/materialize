@@ -1442,6 +1442,7 @@ mod tests {
             tests: vec![],
             replacement_schemas: BTreeSet::new(),
             compile_dirty: BTreeSet::new(),
+            inactive_objects: BTreeMap::new(),
         }
     }
 
