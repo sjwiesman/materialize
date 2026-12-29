@@ -766,7 +766,9 @@ async fn upgrade_check(
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
-            | CatalogItem::Connection(_) => None,
+            | CatalogItem::Connection(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         });
 
     let mut storage_errors = BTreeMap::default();

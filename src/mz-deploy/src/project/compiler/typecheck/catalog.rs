@@ -427,6 +427,10 @@ impl CatalogItem for LocalItem {
         None
     }
 
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        None
+    }
+
     fn writable_table_details(&self) -> Option<&[Expr<Aug>]> {
         None
     }
