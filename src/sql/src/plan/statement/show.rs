@@ -811,7 +811,9 @@ pub fn show_columns<'a>(
         | ty @ CatalogItemType::Secret
         | ty @ CatalogItemType::Type
         | ty @ CatalogItemType::Sink
-        | ty @ CatalogItemType::MetricSink => {
+        | ty @ CatalogItemType::MetricSink
+        | ty @ CatalogItemType::DdirRuntime
+        | ty @ CatalogItemType::Container => {
             sql_bail!("{full_name} is a {ty} and so does not have columns");
         }
     }

@@ -600,6 +600,13 @@ static MIGRATIONS: LazyLock<Vec<MigrationStep>> = LazyLock::new(|| {
             MZ_INTERNAL_SCHEMA,
             "mz_statement_execution_history",
         ),
+        // The CASE that names audited object types gained `ddir-runtime`.
+        MigrationStep::replacement(
+            "26.57.0-dev.0",
+            CatalogItemType::MaterializedView,
+            MZ_CATALOG_SCHEMA,
+            "mz_audit_events",
+        ),
     ]
 });
 

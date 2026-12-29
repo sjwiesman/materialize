@@ -3389,7 +3389,7 @@ pub static MZ_AUDIT_EVENTS: LazyLock<BuiltinMaterializedView> = LazyLock::new(||
             ),
             (
                 "object_type",
-                "The type of the affected object: `cluster`, `cluster-replica`, `connection`, `continual-task`, `database`, `func`, `index`, `materialized-view`, `metric-sink`, `network-policy`, `role`, `schema`, `secret`, `sink`, `source`, `system`, `table`, `type`, or `view`.",
+                "The type of the affected object: `cluster`, `cluster-replica`, `connection`, `container`, `continual-task`, `database`, `ddir-runtime`, `func`, `index`, `materialized-view`, `metric-sink`, `network-policy`, `role`, `schema`, `secret`, `sink`, `source`, `system`, `table`, `type`, or `view`.",
             ),
             (
                 "details",
@@ -3469,6 +3469,8 @@ SELECT
         WHEN '17' THEN 'continual-task'
         WHEN '18' THEN 'network-policy'
         WHEN '19' THEN 'metric-sink'
+        WHEN '21' THEN 'ddir-runtime'
+        WHEN '22' THEN 'container'
         WHEN '20' THEN 'query-policy'
     END                                                                     AS object_type,
     mz_internal.parse_catalog_audit_log_details(e->'details')               AS details,
@@ -4357,6 +4359,8 @@ mod tests {
             match proto {
                 ProtoObjectType::Unknown => None,
                 ProtoObjectType::MetricSink => None,
+                ProtoObjectType::DdirRuntime => None,
+                ProtoObjectType::Container => None,
                 ProtoObjectType::Table => Some(SqlObjectType::Table),
                 ProtoObjectType::View => Some(SqlObjectType::View),
                 ProtoObjectType::MaterializedView => Some(SqlObjectType::MaterializedView),
@@ -4400,6 +4404,8 @@ mod tests {
             ProtoObjectType::Func,
             ProtoObjectType::NetworkPolicy,
             ProtoObjectType::MetricSink,
+            ProtoObjectType::DdirRuntime,
+            ProtoObjectType::Container,
             ProtoObjectType::QueryPolicy,
         ];
 

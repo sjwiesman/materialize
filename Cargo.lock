@@ -2349,6 +2349,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "corgi"
+version = "0.1.0"
+source = "git+https://github.com/frankmcsherry/WIP?rev=840141c00ae873e3adc4b4879e450bc202549013#840141c00ae873e3adc4b4879e450bc202549013"
+dependencies = [
+ "bytemuck",
+ "serde",
+ "unicode-ident",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3064,12 +3075,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "differential-dataflow"
+version = "0.26.1"
+source = "git+https://github.com/TimelyDataflow/differential-dataflow?rev=59d36012da39e766784fe46dbcc34739ab9b8074#59d36012da39e766784fe46dbcc34739ab9b8074"
+dependencies = [
+ "columnar",
+ "columnation",
+ "foldhash 0.2.0",
+ "paste",
+ "serde",
+ "smallvec",
+ "timely",
+]
+
+[[package]]
 name = "differential-dogs3"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ff320ea107c9bcfcc4932d7361987677b46b10410dd2899a928c538a75545c4"
 dependencies = [
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "timely",
+]
+
+[[package]]
+name = "differential-dogs3"
+version = "0.26.1"
+source = "git+https://github.com/TimelyDataflow/differential-dataflow?rev=59d36012da39e766784fe46dbcc34739ab9b8074#59d36012da39e766784fe46dbcc34739ab9b8074"
+dependencies = [
+ "differential-dataflow 0.26.1 (git+https://github.com/TimelyDataflow/differential-dataflow?rev=59d36012da39e766784fe46dbcc34739ab9b8074)",
  "serde",
  "timely",
 ]
@@ -5043,6 +5078,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
+name = "interactive"
+version = "0.1.0"
+source = "git+https://github.com/TimelyDataflow/differential-dataflow?rev=59d36012da39e766784fe46dbcc34739ab9b8074#59d36012da39e766784fe46dbcc34739ab9b8074"
+dependencies = [
+ "corgi",
+ "differential-dataflow 0.26.1 (git+https://github.com/TimelyDataflow/differential-dataflow?rev=59d36012da39e766784fe46dbcc34739ab9b8074)",
+ "differential-dogs3 0.26.1 (git+https://github.com/TimelyDataflow/differential-dataflow?rev=59d36012da39e766784fe46dbcc34739ab9b8074)",
+ "serde",
+ "smallvec",
+ "timely",
+]
+
+[[package]]
 name = "inventory"
 version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6274,7 +6322,7 @@ dependencies = [
  "datadriven",
  "dec",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "enum-kinds",
  "fail",
  "futures",
@@ -6302,6 +6350,7 @@ dependencies = [
  "mz-compute-types",
  "mz-controller",
  "mz-controller-types",
+ "mz-ddir-client",
  "mz-dyncfg",
  "mz-dyncfg-launchdarkly",
  "mz-expr",
@@ -6634,7 +6683,7 @@ dependencies = [
  "bytesize",
  "chrono",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "hex",
  "insta",
@@ -6821,7 +6870,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "lgalloc",
  "mz-cluster-client",
@@ -6948,8 +6997,8 @@ dependencies = [
  "columnation",
  "core_affinity",
  "criterion",
- "differential-dataflow",
- "differential-dogs3",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "differential-dogs3 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail",
  "futures",
  "itertools 0.16.0",
@@ -7005,7 +7054,7 @@ dependencies = [
  "bytesize",
  "chrono",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail",
  "futures",
  "mz-build-info",
@@ -7040,7 +7089,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "columnar",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail",
  "itertools 0.16.0",
  "mz-dyncfg",
@@ -7096,6 +7145,57 @@ version = "0.0.0"
 dependencies = [
  "mz-cluster-client",
  "mz-dyncfg",
+]
+
+[[package]]
+name = "mz-ddir-client"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mz-ore",
+ "mz-persist-types",
+ "mz-repr",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mz-ddir-host"
+version = "26.57.0-dev.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "corgi",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "futures",
+ "http",
+ "interactive",
+ "itertools 0.16.0",
+ "mz-build-info",
+ "mz-ddir-client",
+ "mz-orchestrator-tracing",
+ "mz-ore",
+ "mz-persist-client",
+ "mz-persist-types",
+ "mz-repr",
+ "mz-secrets",
+ "mz-secrets-cli",
+ "mz-secrets-loader",
+ "mz-storage-types",
+ "mz-timestamp-oracle",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "timely",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -7189,7 +7289,7 @@ dependencies = [
 name = "mz-durable-cache"
 version = "0.0.0"
 dependencies = [
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "mz-ore",
  "mz-persist-client",
  "mz-persist-types",
@@ -7586,7 +7686,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "itertools 0.16.0",
  "maplit",
  "mz-alloc-default",
@@ -7942,7 +8042,7 @@ dependencies = [
  "criterion",
  "ctor",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "either",
  "futures",
  "hibitset",
@@ -8030,7 +8130,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "deadpool-postgres",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail",
  "futures-util",
  "google-cloud-auth",
@@ -8084,7 +8184,7 @@ dependencies = [
  "clap",
  "criterion",
  "datadriven",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "futures-task",
  "futures-util",
@@ -8428,7 +8528,7 @@ dependencies = [
  "compact_bytes",
  "const-hex",
  "dec",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "enum-kinds",
  "insta",
  "itertools 0.16.0",
@@ -8506,7 +8606,7 @@ dependencies = [
  "ahash",
  "columnar",
  "columnation",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "mz-ore",
  "mz-repr",
  "mz-timely-util",
@@ -8892,7 +8992,7 @@ dependencies = [
  "columnation",
  "crossbeam-channel",
  "dec",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail",
  "futures",
  "humantime",
@@ -8969,7 +9069,7 @@ dependencies = [
  "aws-sdk-glue",
  "aws-smithy-mocks",
  "chrono",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "itertools 0.16.0",
  "mz-aws-glue-schema-registry",
@@ -9008,7 +9108,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "itertools 0.16.0",
  "mz-build-info",
@@ -9052,7 +9152,7 @@ dependencies = [
  "columnation",
  "csv-async",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "glob",
  "http",
@@ -9104,7 +9204,7 @@ dependencies = [
  "csv-core",
  "dec",
  "derivative",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "gcp_auth",
  "hex",
  "http",
@@ -9278,7 +9378,7 @@ dependencies = [
  "columnar",
  "columnation",
  "criterion",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures-util",
  "itertools 0.16.0",
  "lz4_flex 0.14.2",
@@ -9355,7 +9455,7 @@ name = "mz-transform"
 version = "0.0.0"
 dependencies = [
  "datadriven",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "enum-kinds",
  "fail",
  "itertools 0.16.0",
@@ -9379,7 +9479,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "crossbeam-channel",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "itertools 0.16.0",
  "mz-build-tools",
@@ -10525,7 +10625,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
- "differential-dataflow",
+ "differential-dataflow 0.26.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures",
  "humantime",
  "mz-build-info",

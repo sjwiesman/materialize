@@ -47,6 +47,7 @@ use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::NowFn;
 use mz_ore::task::AbortOnDropHandle;
 use mz_ore::tracing::OpenTelemetryContext;
+use mz_ore::url::SensitiveUrl;
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
 use mz_repr::{Datum, GlobalId, Row, Timestamp};
@@ -63,7 +64,12 @@ use timely::progress::Antichain;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::container::ContainerController;
+use crate::ddir::DdirController;
+
 pub mod clusters;
+pub mod container;
+pub mod ddir;
 pub mod replica_http_locator;
 
 // Export this on behalf of the storage controller to provide a unified
@@ -86,6 +92,10 @@ pub struct ControllerConfig {
     pub persist_clients: Arc<PersistClientCache>,
     /// The clusterd image to use when starting new cluster processes.
     pub clusterd_image: String,
+    /// The image of the hosts of DDIR runtimes, without which there cannot be any.
+    pub ddir_host_image: Option<String>,
+    /// The timestamp oracle, for the hosts of DDIR runtimes.
+    pub timestamp_oracle_url: Option<SensitiveUrl>,
     /// The init container image to use for clusterd.
     pub init_container_image: Option<String>,
     /// A number representing the environment's generation.
@@ -163,6 +173,10 @@ pub struct Controller {
     read_only: bool,
     /// The cluster orchestrator.
     orchestrator: Arc<dyn NamespacedOrchestrator>,
+    /// Runs users' containers.
+    pub containers: ContainerController,
+    /// The hosts of DDIR runtimes.
+    pub ddir: DdirController,
     /// Tracks the readiness of the underlying controllers.
     readiness: Readiness,
     /// Tasks for collecting replica metrics.
@@ -290,6 +304,8 @@ impl Controller {
             deploy_generation,
             read_only,
             orchestrator: _,
+            containers: _,
+            ddir: _,
             readiness,
             metrics_tasks: _,
             metrics_tx: _,
@@ -721,6 +737,7 @@ impl Controller {
         )
         .await;
 
+        let persist_location = config.persist_location.clone();
         let storage_collections = Arc::clone(&collections_ctl);
         let compute_controller = ComputeController::new(
             config.build_info,
@@ -742,6 +759,18 @@ impl Controller {
             init_container_image: config.init_container_image,
             deploy_generation: config.deploy_generation,
             read_only,
+            containers: ContainerController::new(
+                config.orchestrator.namespace("container"),
+                config.deploy_generation,
+            ),
+            ddir: DdirController::new(
+                config.orchestrator.namespace("ddir"),
+                config.ddir_host_image,
+                persist_location,
+                config.timestamp_oracle_url,
+                config.deploy_generation,
+                config.secrets_args.clone(),
+            ),
             orchestrator: config.orchestrator.namespace("cluster"),
             readiness: Readiness::NotReady,
             metrics_tasks: BTreeMap::new(),

@@ -18,9 +18,10 @@ use mz_sql_parser::ast::CreateTableFromSourceStatement;
 use crate::ast::visit::{self, Visit};
 use crate::ast::visit_mut::{self, VisitMut};
 use crate::ast::{
-    AstInfo, CreateConnectionStatement, CreateIndexStatement, CreateMaterializedViewStatement,
-    CreateMetricSinkStatement, CreateSecretStatement, CreateSinkStatement, CreateSourceStatement,
-    CreateSubsourceStatement, CreateTableStatement, CreateViewStatement,
+    AstInfo, CreateConnectionStatement, CreateContainerStatement, CreateDdirRuntimeStatement,
+    CreateIndexStatement, CreateMaterializedViewStatement, CreateMetricSinkStatement,
+    CreateSecretStatement, CreateSinkStatement, CreateSourceStatement, CreateSubsourceStatement,
+    CreateTableFromDdirRuntimeStatement, CreateTableStatement, CreateViewStatement,
     CreateWebhookSourceStatement, Expr, Ident, Query, Raw, RawDataType, RawItemName, Statement,
     UnresolvedItemName, ViewDefinition,
 };
@@ -43,6 +44,9 @@ pub fn create_stmt_rename_schema_refs(
         | stmt @ Statement::CreateSubsource(_)
         | stmt @ Statement::CreateSink(_)
         | stmt @ Statement::CreateMetricSink(_)
+        | stmt @ Statement::CreateDdirRuntime(_)
+        | stmt @ Statement::CreateContainer(_)
+        | stmt @ Statement::CreateTableFromDdirRuntime(_)
         | stmt @ Statement::CreateView(_)
         | stmt @ Statement::CreateMaterializedView(_)
         | stmt @ Statement::CreateTable(_)
@@ -57,6 +61,15 @@ pub fn create_stmt_rename_schema_refs(
                 error: None,
             };
             visitor.visit_statement_mut(stmt);
+            if let Statement::CreateDdirRuntime(CreateDdirRuntimeStatement {
+                output_schema, ..
+            }) = stmt
+                && let [in_database, schema] = &mut *output_schema.0
+                && in_database.as_str() == database
+                && schema.as_str() == cur_schema
+            {
+                *schema = Ident::new_unchecked(new_schema);
+            }
 
             if let Some(e) = visitor.error.take() {
                 Err(e)
@@ -174,6 +187,11 @@ pub fn create_stmt_rename(create_stmt: &mut Statement<Raw>, to_item_name: String
         | Statement::CreateMaterializedView(CreateMaterializedViewStatement { name, .. })
         | Statement::CreateTable(CreateTableStatement { name, .. })
         | Statement::CreateTableFromSource(CreateTableFromSourceStatement { name, .. })
+        | Statement::CreateDdirRuntime(CreateDdirRuntimeStatement { name, .. })
+        | Statement::CreateContainer(CreateContainerStatement { name, .. })
+        | Statement::CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement {
+            name, ..
+        })
         | Statement::CreateSecret(CreateSecretStatement { name, .. })
         | Statement::CreateConnection(CreateConnectionStatement { name, .. })
         | Statement::CreateWebhookSource(CreateWebhookSourceStatement { name, .. }) => {
@@ -222,6 +240,22 @@ pub fn create_stmt_rename_refs(
         }
         Statement::CreateSink(CreateSinkStatement { from, .. }) => {
             maybe_update_item_name(from.name_mut());
+        }
+        Statement::CreateDdirRuntime(CreateDdirRuntimeStatement { inputs, .. }) => {
+            for input in inputs {
+                maybe_update_item_name(input.from.name_mut());
+            }
+        }
+        Statement::CreateContainer(CreateContainerStatement { runtime, .. }) => {
+            if let Some(runtime) = runtime {
+                maybe_update_item_name(runtime.name_mut());
+            }
+        }
+        Statement::CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement {
+            runtime,
+            ..
+        }) => {
+            maybe_update_item_name(runtime.name_mut());
         }
         Statement::CreateMetricSink(CreateMetricSinkStatement { from, .. }) => {
             maybe_update_item_name(from.name_mut());

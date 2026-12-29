@@ -18,7 +18,10 @@ use k8s_openapi::{
         },
         rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject},
     },
-    apimachinery::pkg::{apis::meta::v1::LabelSelector, util::intstr::IntOrString},
+    apimachinery::pkg::{
+        apis::meta::v1::{LabelSelector, LabelSelectorRequirement},
+        util::intstr::IntOrString,
+    },
 };
 use kube::{Api, Client, ResourceExt, api::ObjectMeta, runtime::controller::Action};
 use maplit::btreemap;
@@ -34,6 +37,7 @@ use mz_cloud_resources::crd::{
     ManagedResource,
     generated::cert_manager::certificates::{Certificate, CertificatePrivateKeyAlgorithm},
 };
+use mz_orchestrator_kubernetes::UNTRUSTED_LABEL;
 use mz_ore::instrument;
 
 #[derive(Debug, Serialize)]
@@ -141,9 +145,65 @@ fn create_environmentd_network_policies(
                 )]
                 .into(),
             ),
+            // Users' images must not reach what is only for Materialize itself, such as the
+            // internal SQL port, which needs no password.
+            match_expressions: Some(vec![untrusted("DoesNotExist")]),
+        };
+        let resource_id = || {
+            (
+                "materialize.cloud/mz-resource-id".to_owned(),
+                mz.resource_id().to_owned(),
+            )
+        };
+        let untrusted_label_selector = LabelSelector {
+            match_labels: Some([resource_id()].into()),
+            match_expressions: Some(vec![untrusted("Exists")]),
+        };
+        let ddir_host_label_selector = LabelSelector {
+            match_labels: Some(
+                [
+                    resource_id(),
+                    (
+                        "environmentd.materialize.cloud/namespace".to_owned(),
+                        "ddir".to_owned(),
+                    ),
+                ]
+                .into(),
+            ),
             ..Default::default()
         };
         network_policies.extend([
+            // Containers talk to the hosts of their DDIR runtimes, which check a token.
+            NetworkPolicy {
+                metadata: mz.managed_resource_meta(mz.name_prefixed("allow-containers-to-ddir")),
+                spec: Some(NetworkPolicySpec {
+                    ingress: Some(vec![NetworkPolicyIngressRule {
+                        from: Some(vec![NetworkPolicyPeer {
+                            pod_selector: Some(untrusted_label_selector.clone()),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }]),
+                    pod_selector: Some(ddir_host_label_selector.clone()),
+                    policy_types: Some(vec!["Ingress".to_owned()]),
+                    ..Default::default()
+                }),
+            },
+            NetworkPolicy {
+                metadata: mz.managed_resource_meta(mz.name_prefixed("containers-egress")),
+                spec: Some(NetworkPolicySpec {
+                    egress: Some(vec![NetworkPolicyEgressRule {
+                        to: Some(vec![NetworkPolicyPeer {
+                            pod_selector: Some(ddir_host_label_selector),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }]),
+                    pod_selector: Some(untrusted_label_selector),
+                    policy_types: Some(vec!["Egress".to_owned()]),
+                    ..Default::default()
+                }),
+            },
             // Allow all clusterd/environmentd traffic (between pods in the
             // same environment)
             NetworkPolicy {
@@ -282,6 +342,14 @@ fn create_environmentd_network_policies(
         }]);
     }
     network_policies
+}
+
+fn untrusted(operator: &str) -> LabelSelectorRequirement {
+    LabelSelectorRequirement {
+        key: UNTRUSTED_LABEL.to_owned(),
+        operator: operator.to_owned(),
+        values: None,
+    }
 }
 
 fn create_service_account_object(

@@ -106,6 +106,14 @@ impl Coordinator {
                     .boxed_local()
                     .await
             }
+            Message::DdirRuntimeNeedsOutputs {
+                runtime_id,
+                outputs,
+            } => {
+                self.create_ddir_outputs(runtime_id, outputs)
+                    .boxed_local()
+                    .await;
+            }
             Message::GroupCommitInitiate(span, permit) => {
                 // Add an OpenTelemetry link to our current span.
                 tracing::Span::current().add_link(span.context().span().span_context().clone());

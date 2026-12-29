@@ -192,7 +192,7 @@ def environment(args: argparse.Namespace):
     if args.environmentd_version:
         image_tag = args.environmentd_version
     else:
-        for image in ["environmentd", "clusterd", "balancerd", "console"]:
+        for image in ["environmentd", "clusterd", "ddir-host", "balancerd", "console"]:
             acquire(
                 image,
                 dev=args.dev,

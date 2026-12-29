@@ -70,6 +70,9 @@ mod metrics;
 pub mod secrets;
 pub mod util;
 
+/// Marks the pods that run a user's image.
+pub const UNTRUSTED_LABEL: &str = "environmentd.materialize.cloud/untrusted";
+
 const FIELD_MANAGER: &str = "environmentd";
 const NODE_FAILURE_THRESHOLD_SECONDS: i64 = 30;
 /// How many attempts of a failed worker command log at warn level before later attempts log at
@@ -633,6 +636,10 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         Ok(metrics)
     }
 
+    fn supports_untrusted(&self) -> bool {
+        true
+    }
+
     fn ensure_service(
         &self,
         id: &str,
@@ -655,6 +662,8 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             disk_limit,
             swap_enabled,
             node_selector,
+            env: env_in,
+            untrusted,
         }: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error> {
         // This is extremely cheap to clone, so just look into the lock once.
@@ -689,6 +698,10 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         labels.extend(standard_labels.clone());
 
         labels.insert(self.make_label_key("scale"), scale.to_string());
+        if untrusted {
+            // Network policies keep these pods away from the rest of the environment.
+            labels.insert(UNTRUSTED_LABEL.into(), "true".into());
+        }
 
         for port in &ports_in {
             labels.insert(
@@ -779,7 +792,7 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             listen_addrs: &listen_addrs,
             peer_addrs: &peer_addrs,
         });
-        if !swap_enabled {
+        if !swap_enabled && !untrusted {
             args.push("--no-swap".into());
         }
 
@@ -1017,12 +1030,16 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             affinity.merge_from(serde_json::from_str(service_affinity)?);
         }
 
-        let container_name = image
-            .rsplit_once('/')
-            .and_then(|(_, name_version)| name_version.rsplit_once(':'))
-            .context("`image` is not ORG/NAME:VERSION")?
-            .0
-            .to_string();
+        let container_name = if untrusted {
+            "container".to_string()
+        } else {
+            image
+                .rsplit_once('/')
+                .and_then(|(_, name_version)| name_version.rsplit_once(':'))
+                .context("`image` is not ORG/NAME:VERSION")?
+                .0
+                .to_string()
+        };
 
         let container_security_context = if scheduling_config.security_context_enabled {
             Some(SecurityContext {
@@ -1093,8 +1110,15 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             }]
         });
 
-        let mut env = vec![];
-        if self.config.coverage {
+        let mut env: Vec<_> = env_in
+            .into_iter()
+            .map(|(name, value)| EnvVar {
+                name,
+                value: Some(value),
+                ..Default::default()
+            })
+            .collect();
+        if self.config.coverage && !untrusted {
             env.push(EnvVar {
                 name: "LLVM_PROFILE_FILE".to_string(),
                 value: Some(format!("/coverage/{}-%p-%9m%c.profraw", self.namespace)),
@@ -1163,7 +1187,9 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         // The init container image is supplied by the deployment and not
         // audited for writes, so only the main container is read-only.
         let mut main_container_security_context = container_security_context;
-        if let Some(ctx) = &mut main_container_security_context {
+        if let Some(ctx) = &mut main_container_security_context
+            && !untrusted
+        {
             ctx.read_only_root_filesystem = Some(true);
             // `/tmp` holds SSH tunnel keys, heap profile dumps and, through
             // `XDG_STATE_HOME`, the SSH control sockets openssh would otherwise
@@ -1185,7 +1211,9 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             });
         }
 
-        if let Some(bundle) = &self.config.additional_trust_bundle {
+        if let Some(bundle) = &self.config.additional_trust_bundle
+            && !untrusted
+        {
             let (volume, volume_mount) = additional_trust_bundle_volume(bundle)?;
             volumes.push(volume);
             volume_mounts.push(volume_mount);
@@ -1194,7 +1222,9 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             ));
         }
 
-        if let Some(name_prefix) = &self.config.name_prefix {
+        if let Some(name_prefix) = &self.config.name_prefix
+            && !untrusted
+        {
             args.push(format!("--secrets-reader-name-prefix={}", name_prefix));
         }
 
@@ -1288,7 +1318,8 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                 containers: vec![Container {
                     name: container_name,
                     image: Some(image),
-                    args: Some(args),
+                    // An empty list would replace the image's default arguments.
+                    args: (!untrusted || !args.is_empty()).then_some(args),
                     image_pull_policy: Some(self.config.image_pull_policy.to_string()),
                     ports: Some(
                         ports_in
@@ -1322,7 +1353,11 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                 node_selector: Some(node_selector),
                 scheduler_name: self.config.scheduler_name.clone(),
                 priority_class_name: self.config.priority_class_name.clone(),
-                service_account: self.config.service_account.clone(),
+                // The account can read secrets and may have access to cloud resources.
+                service_account: (!untrusted)
+                    .then(|| self.config.service_account.clone())
+                    .flatten(),
+                automount_service_account_token: untrusted.then_some(false),
                 affinity: Some(affinity),
                 topology_spread_constraints: topology_spread,
                 tolerations,

@@ -1,0 +1,25 @@
+-- Decides each claim once, against a limit less what was accepted before.
+type Text = List(int);
+input limits : (Text, int);            -- (account, limit)
+input claims : ((Text, int), int);     -- ((account, id), amount)
+
+var decided : ((Text, int), (int, int));   -- ((account, id), (amount, accepted))
+let known = decided | map((k, _) -> (k, ()));
+let fresh = claims - (claims | join(known, (k, (amount, ())) -> (k, amount)));
+let spent = decided
+    | filter((_, (_, accepted)) -> (accepted, 1) eq)
+    | map(((account, _), (amount, _)) -> (account, amount));
+let left = (limits | scale) - (spent | scale) | count;
+let accepted = fresh
+    | map(((account, id), amount) -> (account, (id, amount)))
+    | join(left, (account, ((id, amount), left)) -> ((account, id), (amount, left)))
+    | filter((_, (amount, left)) -> (amount, left) le)
+    | map((k, (amount, _)) -> (k, amount));
+let rejected = fresh - accepted;
+let next = decided
+    + (accepted | map((k, amount) -> (k, (amount, 1))))
+    + (rejected | map((k, amount) -> (k, (amount, 0))));
+set decided = next;
+
+output decisions = next;
+output available = left;

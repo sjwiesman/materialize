@@ -35,6 +35,8 @@ members = [
     "src/compute-types",
     "src/controller",
     "src/controller-types",
+    "src/ddir-client",
+    "src/ddir-host",
     "src/durable-cache",
     "src/dyncfg",
     "src/dyncfg-launchdarkly",
@@ -169,6 +171,8 @@ default-members = [
     "src/compute-types",
     "src/controller",
     "src/controller-types",
+    "src/ddir-client",
+    "src/ddir-host",
     "src/durable-cache",
     "src/dyncfg",
     "src/dyncfg-launchdarkly",
@@ -342,6 +346,7 @@ compile-time-run = "0.2.12"
 console-subscriber = "0.5.0"
 const-hex = "1.20.0"
 core_affinity = "0.8.3"
+corgi = { git = "https://github.com/frankmcsherry/WIP", rev = "840141c00ae873e3adc4b4879e450bc202549013", features = ["serde"] }
 crc32c = "0.6.8"
 crc32fast = "1.5.0"
 criterion = { version = "0.8.2", features = ["async_tokio", "csv_output", "html_reports"] }
@@ -413,6 +418,7 @@ include_dir = "0.7.4"
 indexmap = { version = "2.10.0", default-features = false, features = ["std"] }
 indicatif = "0.18.4"
 insta = { version = "1.47.2", features = ["json", "serde"] }
+interactive = { git = "https://github.com/TimelyDataflow/differential-dataflow", rev = "59d36012da39e766784fe46dbcc34739ab9b8074", default-features = false }
 ipnet = "2.12.0"
 itertools = "0.16.0"
 jaq-core = "3.1.1"
@@ -636,6 +642,8 @@ object = { opt-level = 3 }
 rustc-demangle = { opt-level = 3 }
 timely = { opt-level = 3 }
 differential-dataflow = { opt-level = 3 }
+interactive = { opt-level = 3 }
+corgi = { opt-level = 3 }
 mz-compute = { opt-level = 3 }
 mz-transform = { opt-level = 3 }
 

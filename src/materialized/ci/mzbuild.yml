@@ -11,4 +11,4 @@ name: materialized
 description: Materialize is a fast, distributed SQL database built on streaming internals.
 pre-image:
   - type: cargo-build
-    bin: [ materialized ]
+    bin: [ materialized, ddir-host ]

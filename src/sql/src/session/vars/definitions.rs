@@ -2385,6 +2385,18 @@ feature_flags!(
         enable_for_item_parsing: true,
     },
     {
+        name: enable_containers,
+        desc: "CREATE CONTAINER",
+        default: false,
+        enable_for_item_parsing: true,
+    },
+    {
+        name: enable_ddir_runtime,
+        desc: "CREATE DDIR RUNTIME",
+        default: false,
+        enable_for_item_parsing: true,
+    },
+    {
         name: enable_exclude_constraints_option,
         desc: "Whether to allow the EXCLUDE CONSTRAINTS / EXCLUDE ALL CONSTRAINTS options \
                in CREATE TABLE .. FROM SOURCE.",

@@ -2547,6 +2547,8 @@ where
             | ExecuteResponse::CreatedDatabase { .. }
             | ExecuteResponse::CreatedIndex { .. }
             | ExecuteResponse::CreatedMetricSink { .. }
+            | ExecuteResponse::CreatedDdirRuntime { .. }
+            | ExecuteResponse::CreatedContainer { .. }
             | ExecuteResponse::CreatedIntrospectionSubscribe
             | ExecuteResponse::CreatedMaterializedView { .. }
             | ExecuteResponse::CreatedRole

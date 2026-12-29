@@ -1866,6 +1866,11 @@ pub fn item_type(create_sql: &str) -> CatalogItemType {
             assert_eq!(tokens.next(), Some("VIEW"));
             CatalogItemType::MaterializedView
         }
+        Some("DDIR") => {
+            assert_eq!(tokens.next(), Some("RUNTIME"));
+            CatalogItemType::DdirRuntime
+        }
+        Some("CONTAINER") => CatalogItemType::Container,
         Some("METRIC") => {
             assert_eq!(tokens.next(), Some("SINK"));
             CatalogItemType::MetricSink

@@ -94,6 +94,10 @@ impl RustType<proto::audit_log_event_v1::ObjectType> for mz_audit_log::ObjectTyp
             mz_audit_log::ObjectType::MetricSink => {
                 proto::audit_log_event_v1::ObjectType::MetricSink
             }
+            mz_audit_log::ObjectType::DdirRuntime => {
+                proto::audit_log_event_v1::ObjectType::DdirRuntime
+            }
+            mz_audit_log::ObjectType::Container => proto::audit_log_event_v1::ObjectType::Container,
             mz_audit_log::ObjectType::NetworkPolicy => {
                 proto::audit_log_event_v1::ObjectType::NetworkPolicy
             }
@@ -134,6 +138,12 @@ impl RustType<proto::audit_log_event_v1::ObjectType> for mz_audit_log::ObjectTyp
             }
             proto::audit_log_event_v1::ObjectType::MetricSink => {
                 Ok(mz_audit_log::ObjectType::MetricSink)
+            }
+            proto::audit_log_event_v1::ObjectType::DdirRuntime => {
+                Ok(mz_audit_log::ObjectType::DdirRuntime)
+            }
+            proto::audit_log_event_v1::ObjectType::Container => {
+                Ok(mz_audit_log::ObjectType::Container)
             }
             proto::audit_log_event_v1::ObjectType::NetworkPolicy => {
                 Ok(mz_audit_log::ObjectType::NetworkPolicy)

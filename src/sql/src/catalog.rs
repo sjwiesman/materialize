@@ -916,6 +916,9 @@ pub trait CatalogItem {
     /// If this catalog item is a source, it return the IDs of its progress collection.
     fn progress_id(&self) -> Option<CatalogItemId>;
 
+    /// The DDIR runtime that writes this item. The two can only be dropped together.
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId>;
+
     /// Returns the index details associated with the catalog item, if the
     /// catalog item is an index.
     fn index_details(&self) -> Option<(&[MirScalarExpr], GlobalId)>;
@@ -997,6 +1000,10 @@ pub enum CatalogItemType {
     Connection,
     /// A metric sink.
     MetricSink,
+    /// A DDIR runtime.
+    DdirRuntime,
+    /// A container.
+    Container,
 }
 
 impl CatalogItemType {
@@ -1031,6 +1038,8 @@ impl CatalogItemType {
             CatalogItemType::Secret => false,
             CatalogItemType::Connection => false,
             CatalogItemType::MetricSink => false,
+            CatalogItemType::DdirRuntime => false,
+            CatalogItemType::Container => false,
         }
     }
 }
@@ -1049,6 +1058,8 @@ impl fmt::Display for CatalogItemType {
             CatalogItemType::Secret => f.write_str("secret"),
             CatalogItemType::Connection => f.write_str("connection"),
             CatalogItemType::MetricSink => f.write_str("metric sink"),
+            CatalogItemType::DdirRuntime => f.write_str("DDIR runtime"),
+            CatalogItemType::Container => f.write_str("container"),
         }
     }
 }
@@ -1067,6 +1078,8 @@ impl From<CatalogItemType> for ObjectType {
             CatalogItemType::Secret => ObjectType::Secret,
             CatalogItemType::Connection => ObjectType::Connection,
             CatalogItemType::MetricSink => ObjectType::MetricSink,
+            CatalogItemType::DdirRuntime => ObjectType::DdirRuntime,
+            CatalogItemType::Container => ObjectType::Container,
         }
     }
 }
@@ -1085,6 +1098,8 @@ impl From<CatalogItemType> for mz_audit_log::ObjectType {
             CatalogItemType::Secret => mz_audit_log::ObjectType::Secret,
             CatalogItemType::Connection => mz_audit_log::ObjectType::Connection,
             CatalogItemType::MetricSink => mz_audit_log::ObjectType::MetricSink,
+            CatalogItemType::DdirRuntime => mz_audit_log::ObjectType::DdirRuntime,
+            CatalogItemType::Container => mz_audit_log::ObjectType::Container,
         }
     }
 }
@@ -1618,6 +1633,8 @@ pub enum ObjectType {
     Source,
     Sink,
     MetricSink,
+    DdirRuntime,
+    Container,
     Index,
     Type,
     Role,
@@ -1642,6 +1659,8 @@ impl ObjectType {
             | ObjectType::Source => true,
             ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Secret
@@ -1668,6 +1687,8 @@ impl From<mz_sql_parser::ast::ObjectType> for ObjectType {
             mz_sql_parser::ast::ObjectType::Subsource => ObjectType::Source,
             mz_sql_parser::ast::ObjectType::Sink => ObjectType::Sink,
             mz_sql_parser::ast::ObjectType::MetricSink => ObjectType::MetricSink,
+            mz_sql_parser::ast::ObjectType::DdirRuntime => ObjectType::DdirRuntime,
+            mz_sql_parser::ast::ObjectType::Container => ObjectType::Container,
             mz_sql_parser::ast::ObjectType::Index => ObjectType::Index,
             mz_sql_parser::ast::ObjectType::Type => ObjectType::Type,
             mz_sql_parser::ast::ObjectType::Role => ObjectType::Role,
@@ -1693,6 +1714,8 @@ impl From<CommentObjectId> for ObjectType {
             CommentObjectId::Source(_) => ObjectType::Source,
             CommentObjectId::Sink(_) => ObjectType::Sink,
             CommentObjectId::MetricSink(_) => ObjectType::MetricSink,
+            CommentObjectId::DdirRuntime(_) => ObjectType::DdirRuntime,
+            CommentObjectId::Container(_) => ObjectType::Container,
             CommentObjectId::Index(_) => ObjectType::Index,
             CommentObjectId::Func(_) => ObjectType::Func,
             CommentObjectId::Connection(_) => ObjectType::Connection,
@@ -1718,6 +1741,8 @@ impl Display for ObjectType {
             ObjectType::Source => "SOURCE",
             ObjectType::Sink => "SINK",
             ObjectType::MetricSink => "METRIC SINK",
+            ObjectType::DdirRuntime => "DDIR RUNTIME",
+            ObjectType::Container => "CONTAINER",
             ObjectType::Index => "INDEX",
             ObjectType::Type => "TYPE",
             ObjectType::Role => "ROLE",

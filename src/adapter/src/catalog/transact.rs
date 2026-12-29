@@ -40,6 +40,7 @@ use mz_catalog::memory::error::{AmbiguousRename, Error, ErrorKind};
 use mz_catalog::memory::objects::{
     CatalogEntry, CatalogItem, ClusterConfig, ClusterVariant, DataSourceDesc, DefaultPrivileges,
     ReconfigurationState, ReconfigurationStatus, ReconfigurationTarget, SourceReferences,
+    TableDataSource,
 };
 use mz_cluster_controller::ctx::RefreshWindowDecision;
 use mz_controller::clusters::{ManagedReplicaLocation, ReplicaConfig, ReplicaLocation};
@@ -1084,7 +1085,9 @@ impl Catalog {
                     | CatalogItem::Func(_)
                     | CatalogItem::Secret(_)
                     | CatalogItem::Connection(_)
-                    | CatalogItem::MetricSink(_) => {}
+                    | CatalogItem::MetricSink(_)
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_) => {}
                 }
             }
         }
@@ -1586,6 +1589,15 @@ impl Catalog {
                 let CatalogItem::Table(table) = &mut new_entry.item else {
                     return Err(AdapterError::Unsupported("adding columns to non-Table"));
                 };
+                if let TableDataSource::DataSource {
+                    desc: DataSourceDesc::DdirRuntime { .. },
+                    ..
+                } = &table.data_source
+                {
+                    return Err(AdapterError::Unsupported(
+                        "adding columns to tables of DDIR runtimes",
+                    ));
+                }
                 table.collections.insert(version, new_global_id);
 
                 if Self::should_audit_log_item(new_entry.item()) {
@@ -1998,6 +2010,9 @@ impl Catalog {
                     | CatalogItem::Func(_)
                     | CatalogItem::Secret(_)
                     | CatalogItem::Connection(_)
+                    // A runtime's tables have collections of their own.
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_)
                     // Metric sinks write to the replica's metrics registry, never to persist,
                     // so there is no storage collection to create.
                     | CatalogItem::MetricSink(_) => (),
@@ -2201,7 +2216,9 @@ impl Catalog {
                         | CatalogItem::Func(_)
                         | CatalogItem::Secret(_)
                         | CatalogItem::Connection(_)
-                        | CatalogItem::MetricSink(_) => EventDetails::IdFullNameV1(IdFullNameV1 {
+                        | CatalogItem::MetricSink(_)
+                        | CatalogItem::DdirRuntime(_)
+                        | CatalogItem::Container(_) => EventDetails::IdFullNameV1(IdFullNameV1 {
                             id: id.to_string(),
                             name,
                         }),
@@ -3053,6 +3070,11 @@ impl Catalog {
                     // Update everything that depends on this item.
                     for id in state.get_entry(item_id).referenced_by() {
                         update_item(id)?;
+                    }
+
+                    // A runtime names the schema that its tables are in.
+                    if let Some(id) = state.get_entry(item_id).ddir_runtime_id() {
+                        update_item(&id)?;
                     }
                 }
                 // Note: When updating the transaction it's very important that we update the

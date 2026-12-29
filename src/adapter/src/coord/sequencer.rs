@@ -252,6 +252,18 @@ impl Coordinator {
                 Plan::CreateIndex(plan) => {
                     self.sequence_create_index(ctx, plan, resolved_ids).await;
                 }
+                Plan::CreateContainer(plan) => {
+                    let result = self
+                        .sequence_create_container(ctx.session(), plan, resolved_ids)
+                        .await;
+                    ctx.retire(result);
+                }
+                Plan::CreateDdirRuntime(plan) => {
+                    let result = self
+                        .sequence_create_ddir_runtime(ctx.session(), plan, resolved_ids)
+                        .await;
+                    ctx.retire(result);
+                }
                 Plan::CreateMetricSink(plan) => {
                     self.sequence_create_metric_sink(ctx, plan, resolved_ids)
                         .await;

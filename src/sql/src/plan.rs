@@ -82,7 +82,7 @@ use crate::catalog::{
     RoleAttributesRaw,
 };
 use crate::names::{
-    Aug, CommentObjectId, DependencyIds, FullItemName, ObjectId, QualifiedItemName,
+    Aug, CommentObjectId, DependencyIds, FullItemName, ItemQualifiers, ObjectId, QualifiedItemName,
     ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier, SystemObjectId,
 };
 
@@ -124,7 +124,7 @@ pub use side_effecting_func::{SideEffectingFunc, is_side_effecting_func_name};
 pub use statement::ddl::{
     AlterSourceAddSubsourceOptionExtracted, METRIC_SINK_CURATED_PREFIX_MARKER,
     MySqlConfigOptionExtracted, PgConfigOptionExtracted, PlannedAlterRoleOption,
-    PlannedRoleAttributes, PlannedRoleVariable, SqlServerConfigOptionExtracted,
+    PlannedRoleAttributes, PlannedRoleVariable, SqlServerConfigOptionExtracted, ddir_runtime_table,
     validate_metric_sink_desc, validate_metric_sink_prefix, validate_user_metric_sink_prefix,
 };
 pub use statement::{
@@ -156,6 +156,8 @@ pub enum Plan {
     CreateQueryPolicy(CreateQueryPolicyPlan),
     CreateIndex(CreateIndexPlan),
     CreateMetricSink(CreateMetricSinkPlan),
+    CreateDdirRuntime(CreateDdirRuntimePlan),
+    CreateContainer(CreateContainerPlan),
     CreateType(CreateTypePlan),
     Comment(CommentPlan),
     DiscardTemp,
@@ -293,12 +295,15 @@ impl Plan {
             StatementKind::CreateSecret => &[PlanKind::CreateSecret],
             StatementKind::CreateSink => &[PlanKind::CreateSink],
             StatementKind::CreateMetricSink => &[PlanKind::CreateMetricSink],
+            StatementKind::CreateDdirRuntime => &[PlanKind::CreateDdirRuntime],
+            StatementKind::CreateContainer => &[PlanKind::CreateContainer],
             StatementKind::CreateSource | StatementKind::CreateSubsource => {
                 &[PlanKind::CreateSource]
             }
             StatementKind::CreateWebhookSource => &[PlanKind::CreateSource, PlanKind::CreateTable],
             StatementKind::CreateTable => &[PlanKind::CreateTable],
             StatementKind::CreateTableFromSource => &[PlanKind::CreateTable],
+            StatementKind::CreateTableFromDdirRuntime => &[PlanKind::CreateTable],
             StatementKind::CreateType => &[PlanKind::CreateType],
             StatementKind::CreateView => &[PlanKind::CreateView],
             StatementKind::Deallocate => &[PlanKind::Deallocate],
@@ -363,6 +368,8 @@ impl Plan {
             Plan::CreateMaterializedView(_) => "create materialized view",
             Plan::CreateIndex(_) => "create index",
             Plan::CreateMetricSink(_) => "create metric sink",
+            Plan::CreateDdirRuntime(_) => "create DDIR runtime",
+            Plan::CreateContainer(_) => "create container",
             Plan::CreateType(_) => "create type",
             Plan::CreateNetworkPolicy(_) => "create network policy",
             Plan::CreateQueryPolicy(_) => "create query policy",
@@ -376,6 +383,8 @@ impl Plan {
                 ObjectType::Source => "drop source",
                 ObjectType::Sink => "drop sink",
                 ObjectType::MetricSink => "drop metric sink",
+                ObjectType::DdirRuntime => "drop DDIR runtime",
+                ObjectType::Container => "drop container",
                 ObjectType::Index => "drop index",
                 ObjectType::Type => "drop type",
                 ObjectType::Role => "drop roles",
@@ -418,6 +427,8 @@ impl Plan {
                 ObjectType::Source => "alter source",
                 ObjectType::Sink => "alter sink",
                 ObjectType::MetricSink => "alter metric sink",
+                ObjectType::DdirRuntime => "alter DDIR runtime",
+                ObjectType::Container => "alter container",
                 ObjectType::Index => "alter index",
                 ObjectType::Type => "alter type",
                 ObjectType::Role => "alter role",
@@ -456,6 +467,8 @@ impl Plan {
                 ObjectType::Source => "alter source owner",
                 ObjectType::Sink => "alter sink owner",
                 ObjectType::MetricSink => "alter metric sink owner",
+                ObjectType::DdirRuntime => "alter DDIR runtime owner",
+                ObjectType::Container => "alter container owner",
                 ObjectType::Index => "alter index owner",
                 ObjectType::Type => "alter type owner",
                 ObjectType::Role => "alter role owner",
@@ -852,6 +865,20 @@ pub struct CreateIndexPlan {
 pub struct CreateMetricSinkPlan {
     pub name: QualifiedItemName,
     pub metric_sink: MetricSink,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug)]
+pub struct CreateContainerPlan {
+    pub name: QualifiedItemName,
+    pub container: Container,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug)]
+pub struct CreateDdirRuntimePlan {
+    pub name: QualifiedItemName,
+    pub runtime: DdirRuntime,
     pub if_not_exists: bool,
 }
 
@@ -1651,6 +1678,11 @@ pub enum DataSourceDesc {
         /// Only `Some` when created via `CREATE TABLE ... FROM WEBHOOK`.
         cluster_id: Option<StorageInstanceId>,
     },
+    /// The host of a DDIR runtime writes directly to the persist shard.
+    DdirRuntime {
+        runtime_id: CatalogItemId,
+        collection: DdirRuntimeCollection,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2098,6 +2130,42 @@ pub struct Index {
     pub keys: Vec<mz_expr::MirScalarExpr>,
     pub compaction_window: Option<CompactionWindow>,
     pub cluster_id: ClusterId,
+}
+
+/// Which of a DDIR runtime's collections a table holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum DdirRuntimeCollection {
+    /// The program's output of this name.
+    Output(String),
+    /// The events that the program received.
+    Log,
+    /// What the runtime needs to restart the program.
+    State,
+}
+
+#[derive(Clone, Debug)]
+pub struct Container {
+    /// Parse-able SQL that defines this container.
+    pub create_sql: String,
+    pub image: String,
+    /// The replica size whose resources the container gets. Only a new container can be without.
+    pub size: Option<String>,
+    /// The DDIR runtime that takes its program from the container.
+    pub runtime: Option<CatalogItemId>,
+    /// Where the container accepts connections.
+    pub ports: Vec<u16>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DdirRuntime {
+    /// Parse-able SQL that defines this runtime.
+    pub create_sql: String,
+    /// The collections that the program may read, by the names it knows them under.
+    pub inputs: BTreeMap<String, GlobalId>,
+    /// The replica size whose resources the host gets.
+    pub size: String,
+    /// Where the runtime's tables go.
+    pub output_schema: ItemQualifiers,
 }
 
 #[derive(Clone, Debug)]

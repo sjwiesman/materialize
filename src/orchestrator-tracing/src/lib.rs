@@ -411,11 +411,19 @@ impl NamespacedOrchestrator for NamespacedTracingOrchestrator {
         self.inner.fetch_service_metrics(id).await
     }
 
+    fn supports_untrusted(&self) -> bool {
+        self.inner.supports_untrusted()
+    }
+
     fn ensure_service(
         &self,
         id: &str,
         mut service_config: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error> {
+        if service_config.untrusted {
+            // The arguments have credentials for the telemetry backends.
+            return self.inner.ensure_service(id, service_config);
+        }
         let tracing_args = self.tracing_args.clone();
         let log_prefix_arg = format!("{}-{}", self.namespace, id);
         let args_fn = move |assigned: ServiceAssignments| {

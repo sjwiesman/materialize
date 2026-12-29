@@ -630,6 +630,8 @@ pub enum CommentObject {
     Source(CatalogItemId),
     Sink(CatalogItemId),
     MetricSink(CatalogItemId),
+    DdirRuntime(CatalogItemId),
+    Container(CatalogItemId),
     Index(CatalogItemId),
     Func(CatalogItemId),
     Connection(CatalogItemId),
@@ -2140,6 +2142,8 @@ pub mod audit_log_event_v1 {
         NetworkPolicy = 18,
         MetricSink = 19,
         QueryPolicy = 20,
+        DdirRuntime = 21,
+        Container = 22,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2486,6 +2490,8 @@ pub enum CatalogItemType {
     Secret = 9,
     Connection = 10,
     MetricSink = 11,
+    DdirRuntime = 12,
+    Container = 13,
 }
 
 #[derive(
@@ -2522,4 +2528,6 @@ pub enum ObjectType {
     NetworkPolicy = 17,
     MetricSink = 18,
     QueryPolicy = 19,
+    DdirRuntime = 20,
+    Container = 21,
 }

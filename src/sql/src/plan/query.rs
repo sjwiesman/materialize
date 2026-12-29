@@ -1200,6 +1200,8 @@ pub fn plan_webhook_validate_using(
                     | CatalogItemType::Index
                     | CatalogItemType::Sink
                     | CatalogItemType::MetricSink
+                    | CatalogItemType::DdirRuntime
+                    | CatalogItemType::Container
             )
         {
             return Err(PlanError::InvalidSecret(Box::new(secret)));

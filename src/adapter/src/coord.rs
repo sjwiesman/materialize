@@ -234,6 +234,8 @@ pub(crate) mod timestamp_selection;
 pub mod catalog_implications;
 mod caught_up;
 mod command_handler;
+mod container;
+mod ddir_runtime;
 mod ddl;
 pub(crate) mod group_sync;
 mod hydration_history;
@@ -361,6 +363,11 @@ pub struct ArrangementSizeRecord {
 
 #[derive(Debug)]
 pub enum Message {
+    /// The host of a DDIR runtime waits for tables of these descriptions.
+    DdirRuntimeNeedsOutputs {
+        runtime_id: CatalogItemId,
+        outputs: BTreeMap<String, RelationDesc>,
+    },
     Command(OpenTelemetryContext, Command),
     ControllerReady {
         controller: ControllerReadiness,
@@ -562,6 +569,7 @@ impl Message {
                 "execute_single_statement_transaction"
             }
             Message::CreateIndexStageReady { .. } => "create_index_stage_ready",
+            Message::DdirRuntimeNeedsOutputs { .. } => "ddir_runtime_needs_outputs",
             Message::CreateMetricSinkStageReady { .. } => "create_metric_sink_stage_ready",
             Message::CreateViewStageReady { .. } => "create_view_stage_ready",
             Message::CreateMaterializedViewStageReady { .. } => {
@@ -1868,6 +1876,10 @@ pub struct Coordinator {
     hydration_history_replica_cursor: Option<ReplicaId>,
     /// Hydration-history sweep owned by the coordinator while one is in flight.
     hydration_history_sweep: Option<AbortOnDropHandle<()>>,
+    /// For each container, the task that launches it.
+    container_launches: BTreeMap<CatalogItemId, AbortOnDropHandle<()>>,
+    /// For each DDIR runtime, the task that launches its host.
+    ddir_launches: BTreeMap<CatalogItemId, AbortOnDropHandle<()>>,
     /// The curated metric sinks installed on each replica.
     ///
     /// Keyed replica-first so a replica's installs form one contiguous range: teardown on replica
@@ -2673,6 +2685,8 @@ impl Coordinator {
                 }
                 // Nothing to do for these cases
                 CatalogItem::Log(_)
+                | CatalogItem::DdirRuntime(_)
+                | CatalogItem::Container(_)
                 | CatalogItem::Type(_)
                 | CatalogItem::Func(_)
                 | CatalogItem::Secret(_) => {}
@@ -2900,6 +2914,9 @@ impl Coordinator {
         // Install the curated metric sinks on every replica.
         self.bootstrap_metric_sinks().await;
 
+        self.bootstrap_ddir_runtimes();
+        self.bootstrap_containers();
+
         info!(
             "startup: coordinator init: bootstrap: migrate builtin tables in read-only mode complete in {:?}",
             final_steps_start.elapsed()
@@ -3118,6 +3135,10 @@ impl Coordinator {
                 DataSourceDesc::Introspection(introspection) => {
                     DataSource::Introspection(introspection)
                 }
+                DataSourceDesc::DdirRuntime {
+                    runtime_id,
+                    collection,
+                } => ddir_runtime::ddir_data_source(catalog, runtime_id, &collection),
                 DataSourceDesc::Catalog => DataSource::Other,
             };
             CollectionDescription {
@@ -3251,6 +3272,8 @@ impl Coordinator {
                 | CatalogItem::Connection(_)
                 // Nothing to bootstrap: a metric sink has no storage collection, it publishes
                 // into the replica's metrics registry.
+                | CatalogItem::DdirRuntime(_)
+                | CatalogItem::Container(_)
                 | CatalogItem::MetricSink(_) => (),
             }
         }
@@ -3761,6 +3784,8 @@ impl Coordinator {
                 | CatalogItem::Sink(_)
                 | CatalogItem::Type(_)
                 | CatalogItem::Func(_)
+                | CatalogItem::DdirRuntime(_)
+                | CatalogItem::Container(_)
                 | CatalogItem::Secret(_)
                 | CatalogItem::Connection(_) => (),
             }
@@ -3801,6 +3826,8 @@ impl Coordinator {
                 | CatalogItem::Type(_)
                 | CatalogItem::Func(_)
                 | CatalogItem::Secret(_)
+                | CatalogItem::DdirRuntime(_)
+                | CatalogItem::Container(_)
                 | CatalogItem::Connection(_) => continue,
             };
             if let Some(plan) = self.catalog.try_get_physical_plan(&gid) {
@@ -5090,6 +5117,8 @@ pub fn serve(
                     introspection_subscribes: BTreeMap::new(),
                     hydration_history_replica_cursor: None,
                     hydration_history_sweep: None,
+                    container_launches: BTreeMap::new(),
+                    ddir_launches: BTreeMap::new(),
                     metric_sinks: BTreeMap::new(),
                     metric_sink_plans: BTreeMap::new(),
                     pending_writes: Vec::new(),

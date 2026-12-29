@@ -292,6 +292,8 @@ impl RustType<proto::CatalogItemType> for CatalogItemType {
             CatalogItemType::Secret => proto::CatalogItemType::Secret,
             CatalogItemType::Connection => proto::CatalogItemType::Connection,
             CatalogItemType::MetricSink => proto::CatalogItemType::MetricSink,
+            CatalogItemType::DdirRuntime => proto::CatalogItemType::DdirRuntime,
+            CatalogItemType::Container => proto::CatalogItemType::Container,
         }
     }
 
@@ -308,6 +310,8 @@ impl RustType<proto::CatalogItemType> for CatalogItemType {
             proto::CatalogItemType::Secret => CatalogItemType::Secret,
             proto::CatalogItemType::Connection => CatalogItemType::Connection,
             proto::CatalogItemType::MetricSink => CatalogItemType::MetricSink,
+            proto::CatalogItemType::DdirRuntime => CatalogItemType::DdirRuntime,
+            proto::CatalogItemType::Container => CatalogItemType::Container,
             proto::CatalogItemType::Unknown => {
                 return Err(TryFromProtoError::unknown_enum_variant("CatalogItemType"));
             }
@@ -336,6 +340,8 @@ impl RustType<proto::ObjectType> for ObjectType {
             ObjectType::Func => proto::ObjectType::Func,
             ObjectType::NetworkPolicy => proto::ObjectType::NetworkPolicy,
             ObjectType::MetricSink => proto::ObjectType::MetricSink,
+            ObjectType::DdirRuntime => proto::ObjectType::DdirRuntime,
+            ObjectType::Container => proto::ObjectType::Container,
             ObjectType::QueryPolicy => proto::ObjectType::QueryPolicy,
         }
     }
@@ -359,6 +365,8 @@ impl RustType<proto::ObjectType> for ObjectType {
             proto::ObjectType::Func => Ok(ObjectType::Func),
             proto::ObjectType::NetworkPolicy => Ok(ObjectType::NetworkPolicy),
             proto::ObjectType::MetricSink => Ok(ObjectType::MetricSink),
+            proto::ObjectType::DdirRuntime => Ok(ObjectType::DdirRuntime),
+            proto::ObjectType::Container => Ok(ObjectType::Container),
             proto::ObjectType::QueryPolicy => Ok(ObjectType::QueryPolicy),
             proto::ObjectType::Unknown => Err(TryFromProtoError::unknown_enum_variant(
                 "ObjectType::Unknown",
@@ -485,6 +493,12 @@ impl RustType<proto::CommentObject> for CommentObjectId {
             CommentObjectId::MetricSink(global_id) => {
                 proto::CommentObject::MetricSink(global_id.into_proto())
             }
+            CommentObjectId::DdirRuntime(global_id) => {
+                proto::CommentObject::DdirRuntime(global_id.into_proto())
+            }
+            CommentObjectId::Container(global_id) => {
+                proto::CommentObject::Container(global_id.into_proto())
+            }
             CommentObjectId::Index(global_id) => {
                 proto::CommentObject::Index(global_id.into_proto())
             }
@@ -534,6 +548,12 @@ impl RustType<proto::CommentObject> for CommentObjectId {
             proto::CommentObject::Sink(item_id) => CommentObjectId::Sink(item_id.into_rust()?),
             proto::CommentObject::MetricSink(item_id) => {
                 CommentObjectId::MetricSink(item_id.into_rust()?)
+            }
+            proto::CommentObject::DdirRuntime(item_id) => {
+                CommentObjectId::DdirRuntime(item_id.into_rust()?)
+            }
+            proto::CommentObject::Container(item_id) => {
+                CommentObjectId::Container(item_id.into_rust()?)
             }
             proto::CommentObject::Index(item_id) => CommentObjectId::Index(item_id.into_rust()?),
             proto::CommentObject::Func(item_id) => CommentObjectId::Func(item_id.into_rust()?),

@@ -3987,3 +3987,101 @@ CREATE SINK foo FROM bar INTO KAFKA CONNECTION baz (TOPIC CONFIG = "map")
 CREATE SINK foo FROM bar INTO KAFKA CONNECTION baz (TOPIC CONFIG = map)
 =>
 CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("foo")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("bar")])), connection: Kafka { connection: Name(UnresolvedItemName([Ident("baz")])), options: [KafkaSinkConfigOption { name: TopicConfig, value: Some(UnresolvedItemName(UnresolvedItemName([Ident("map")]))) }], key: None, headers: None }, format: None, envelope: None, mode: None, with_options: [] })
+
+parse-statement
+CREATE CONTAINER app (SIZE '1') IMAGE 'registry/app@sha256:12' USING DDIR RUNTIME public.claims
+----
+CREATE CONTAINER app (SIZE = '1') IMAGE 'registry/app@sha256:12' USING DDIR RUNTIME public.claims
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: false, options: [ContainerOption { name: Size, value: Some(Value(String("1"))) }], image: "registry/app@sha256:12", runtime: Some(Name(UnresolvedItemName([Ident("public"), Ident("claims")]))), ports: [] })
+
+parse-statement
+CREATE CONTAINER IF NOT EXISTS app (SIZE = '1') IMAGE 'it''s'
+----
+CREATE CONTAINER IF NOT EXISTS app (SIZE = '1') IMAGE 'it''s'
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: true, options: [ContainerOption { name: Size, value: Some(Value(String("1"))) }], image: "it's", runtime: None, ports: [] })
+
+parse-statement
+CREATE CONTAINER app IMAGE 'app' USING DDIR RUNTIME claims PORTS (80, 8888)
+----
+CREATE CONTAINER app IMAGE 'app' USING DDIR RUNTIME claims PORTS (80, 8888)
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: false, options: [], image: "app", runtime: Some(Name(UnresolvedItemName([Ident("claims")]))), ports: [80, 8888] })
+
+parse-statement
+CREATE CONTAINER app IMAGE 'app' PORTS ()
+----
+error: Expected literal unsigned integer, found right parenthesis
+CREATE CONTAINER app IMAGE 'app' PORTS ()
+                                        ^
+
+parse-statement
+CREATE CONTAINER app IMAGE 'app'
+----
+CREATE CONTAINER app IMAGE 'app'
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: false, options: [], image: "app", runtime: None, ports: [] })
+
+parse-statement
+CREATE CONTAINER app (SIZE '1')
+----
+error: Expected IMAGE, found EOF
+CREATE CONTAINER app (SIZE '1')
+                               ^
+
+parse-statement
+DROP CONTAINER app
+----
+DROP CONTAINER app
+=>
+DropObjects(DropObjectsStatement { object_type: Container, if_exists: false, names: [Item(UnresolvedItemName([Ident("app")]))], cascade: false })
+
+parse-statement
+COMMENT ON CONTAINER app IS 'x'
+----
+error: Expected one of TABLE or VIEW or COLUMN or MATERIALIZED or SOURCE or SINK or INDEX or FUNCTION or CONNECTION or TYPE or SECRET or ROLE or DATABASE or SCHEMA or CLUSTER or NETWORK or QUERY, found CONTAINER
+COMMENT ON CONTAINER app IS 'x'
+           ^
+
+parse-statement
+CREATE DDIR RUNTIME claims (SIZE '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT SCHEMA claims_out
+----
+CREATE DDIR RUNTIME claims (SIZE = '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT SCHEMA claims_out
+=>
+CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: false, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [DdirRuntimeInput { label: Ident("limits"), from: Name(UnresolvedItemName([Ident("public"), Ident("limits_mv")])) }, DdirRuntimeInput { label: Ident("other"), from: Name(UnresolvedItemName([Ident("t")])) }], output_schema: UnresolvedSchemaName([Ident("claims_out")]) })
+
+parse-statement
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT SCHEMA db.claims_out
+----
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT SCHEMA db.claims_out
+=>
+CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: true, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [], output_schema: UnresolvedSchemaName([Ident("db"), Ident("claims_out")]) })
+
+parse-statement
+CREATE DDIR RUNTIME claims OUTPUT SCHEMA claims_out
+----
+error: Expected left parenthesis, found OUTPUT
+CREATE DDIR RUNTIME claims OUTPUT SCHEMA claims_out
+                           ^
+
+parse-statement
+CREATE TABLE s.decisions (account text NOT NULL, id int8) FROM DDIR RUNTIME claims (OUTPUT decisions)
+----
+CREATE TABLE s.decisions (account text NOT NULL, id int8) FROM DDIR RUNTIME claims (OUTPUT decisions)
+=>
+CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement { name: UnresolvedItemName([Ident("s"), Ident("decisions")]), columns: [ColumnDef { name: Ident("account"), data_type: Other { name: Name(UnresolvedItemName([Ident("text")])), typ_mod: [] }, collation: None, options: [ColumnOptionDef { name: None, option: NotNull }] }, ColumnDef { name: Ident("id"), data_type: Other { name: Name(UnresolvedItemName([Ident("int8")])), typ_mod: [] }, collation: None, options: [] }], runtime: Name(UnresolvedItemName([Ident("claims")])), collection: Output(Ident("decisions")) })
+
+parse-statement
+CREATE TABLE s.claims_log (input text NOT NULL) FROM DDIR RUNTIME claims (LOG)
+----
+CREATE TABLE s.claims_log (input text NOT NULL) FROM DDIR RUNTIME claims (LOG)
+=>
+CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement { name: UnresolvedItemName([Ident("s"), Ident("claims_log")]), columns: [ColumnDef { name: Ident("input"), data_type: Other { name: Name(UnresolvedItemName([Ident("text")])), typ_mod: [] }, collation: None, options: [ColumnOptionDef { name: None, option: NotNull }] }], runtime: Name(UnresolvedItemName([Ident("claims")])), collection: Log })
+
+parse-statement
+DROP DDIR RUNTIME claims CASCADE
+----
+DROP DDIR RUNTIME claims CASCADE
+=>
+DropObjects(DropObjectsStatement { object_type: DdirRuntime, if_exists: false, names: [Item(UnresolvedItemName([Ident("claims")]))], cascade: true })

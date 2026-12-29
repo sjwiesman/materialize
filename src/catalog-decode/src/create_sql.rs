@@ -601,6 +601,25 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
 
             "sink"
         }
+        CreateDdirRuntime(stmt) => {
+            let input_ids: Vec<_> = stmt
+                .inputs
+                .into_iter()
+                .map(|input| item_id(input.from))
+                .collect::<Result<_, _>>()?;
+            info.insert("input_ids", json!(input_ids));
+            "ddir-runtime"
+        }
+        CreateContainer(stmt) => {
+            if let Some(runtime) = stmt.runtime {
+                info.insert("ddir_runtime_id", json!(item_id(runtime)?));
+            }
+            "container"
+        }
+        CreateTableFromDdirRuntime(stmt) => {
+            info.insert("ddir_runtime_id", json!(item_id(stmt.runtime)?));
+            "table"
+        }
         CreateMetricSink(stmt) => {
             let Some(in_cluster) = stmt.in_cluster else {
                 return Err("missing IN CLUSTER".into());

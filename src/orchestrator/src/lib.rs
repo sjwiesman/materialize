@@ -64,6 +64,9 @@ pub trait NamespacedOrchestrator: fmt::Debug + Send + Sync {
         config: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error>;
 
+    /// Whether services with [`ServiceConfig::untrusted`] can run.
+    fn supports_untrusted(&self) -> bool;
+
     /// Drops the identified service, if it exists.
     fn drop_service(&self, id: &str) -> Result<(), anyhow::Error>;
 
@@ -266,6 +269,13 @@ pub struct ServiceConfig {
     pub swap_enabled: bool,
     /// Node selector for this service.
     pub node_selector: BTreeMap<String, String>,
+    /// Environment variables for each process of the service.
+    pub env: BTreeMap<String, String>,
+    /// Whether the image comes from a user.
+    ///
+    /// Such an image does not know the arguments that orchestrators add for Materialize's own
+    /// services, and must not see the credentials in them. It gets `args` and `env` and nothing else.
+    pub untrusted: bool,
 }
 
 /// Get the recommended Kubernetes labels (app.kubernetes.io/*)

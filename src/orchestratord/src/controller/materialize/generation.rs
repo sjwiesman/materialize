@@ -674,6 +674,17 @@ fn create_environmentd_statefulset_object(
         ..Default::default()
     });
 
+    // Versions without DDIR runtimes would reject an argument for this.
+    env.push(EnvVar {
+        name: "MZ_DDIR_HOST_IMAGE".to_string(),
+        value: Some(matching_image_from_environmentd_image_ref(
+            &mz.spec.environmentd_image_ref,
+            "ddir-host",
+            None,
+        )),
+        ..Default::default()
+    });
+
     env.extend(mz.spec.environmentd_extra_env.iter().flatten().cloned());
 
     let mut args = vec![];

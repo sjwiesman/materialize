@@ -369,6 +369,8 @@ impl<'a> DataflowBuilder<'a> {
                     }
                     CatalogItem::Sink(_)
                     | CatalogItem::MetricSink(_)
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_)
                     | CatalogItem::Index(_)
                     | CatalogItem::Type(_)
                     | CatalogItem::Func(_)
@@ -465,7 +467,8 @@ impl<'a> DataflowBuilder<'a> {
             }
             DataSourceDesc::Introspection(_)
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => false,
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => false,
         }
     }
 
@@ -554,6 +557,8 @@ impl<'a> DataflowBuilder<'a> {
                 | CatalogItem::MaterializedView(_)
                 | CatalogItem::Sink(_)
                 | CatalogItem::MetricSink(_)
+                | CatalogItem::DdirRuntime(_)
+                | CatalogItem::Container(_)
                 | CatalogItem::Func(_) => Ok(false),
             }
         })?;

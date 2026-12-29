@@ -898,6 +898,7 @@ impl StorageCollectionsImpl {
                     _ => dependencies.push(*remap_collection_id),
                 }
             }
+            DataSource::DdirRuntime { dependencies: ids } => dependencies.extend(ids),
             // Ingestions depend on their remap collection.
             DataSource::Ingestion(ingestion) => {
                 if ingestion.remap_collection_id != source_id {
@@ -1884,6 +1885,7 @@ impl StorageCollections for StorageCollectionsImpl {
                         | DataSource::Webhook
                         | DataSource::Ingestion(_)
                         | DataSource::Progress
+                        | DataSource::DdirRuntime { .. }
                         | DataSource::Other => {}
                         DataSource::Sink { .. } => {}
                         DataSource::Table => {
@@ -1959,75 +1961,67 @@ impl StorageCollections for StorageCollectionsImpl {
                     Self::determine_collection_dependencies(&*self_collections, id, &description)?;
 
                 // Determine the initial since of the collection.
-                let initial_since = match storage_dependencies
-                    .iter()
-                    .at_most_one()
-                    .expect("should have at most one dependency")
-                {
-                    Some(dep) => {
-                        let dependency_collection = self_collections
-                            .get(dep)
-                            .ok_or(StorageError::IdentifierMissing(*dep))?;
-                        let dependency_since = dependency_collection.implied_capability.clone();
+                let mut initial_since = data_shard_since.clone();
+                for dep in &storage_dependencies {
+                    let dependency_collection = self_collections
+                        .get(dep)
+                        .ok_or(StorageError::IdentifierMissing(*dep))?;
+                    let dependency_since = dependency_collection.implied_capability.clone();
 
-                        // If an item has a dependency, its initial since must be
-                        // advanced as far as its dependency, i.e. a dependency's
-                        // since may never be in advance of its dependents.
+                    // If an item has a dependency, its initial since must be
+                    // advanced as far as its dependency, i.e. a dependency's
+                    // since may never be in advance of its dependents.
+                    //
+                    // We have to do this every time we initialize the
+                    // collection, though––the invariant might have been upheld
+                    // correctly in the previous epoch, but the
+                    // `data_shard_since` might not have compacted and, on
+                    // establishing a new persist connection, still have data we
+                    // said _could_ be compacted.
+                    if PartialOrder::less_than(&data_shard_since, &dependency_since) {
+                        // The dependency since cannot be beyond the dependent
+                        // (our) upper unless the collection is new. In
+                        // practice, the depdenency is the remap shard of a
+                        // source (export), and if the since is allowed to
+                        // "catch up" to the upper, that is `upper <= since`, a
+                        // restarting ingestion cannot differentiate between
+                        // updates that have already been written out to the
+                        // backing persist shard and updates that have yet to be
+                        // written. We would write duplicate updates.
                         //
-                        // We have to do this every time we initialize the
-                        // collection, though––the invariant might have been upheld
-                        // correctly in the previous epoch, but the
-                        // `data_shard_since` might not have compacted and, on
-                        // establishing a new persist connection, still have data we
-                        // said _could_ be compacted.
-                        if PartialOrder::less_than(&data_shard_since, &dependency_since) {
-                            // The dependency since cannot be beyond the dependent
-                            // (our) upper unless the collection is new. In
-                            // practice, the depdenency is the remap shard of a
-                            // source (export), and if the since is allowed to
-                            // "catch up" to the upper, that is `upper <= since`, a
-                            // restarting ingestion cannot differentiate between
-                            // updates that have already been written out to the
-                            // backing persist shard and updates that have yet to be
-                            // written. We would write duplicate updates.
-                            //
-                            // If this check fails, it means that the read hold
-                            // installed on the dependency was probably not upheld
-                            // –– if it were, the dependency's since could not have
-                            // advanced as far the dependent's upper.
-                            //
-                            // We don't care about the dependency since when the
-                            // write frontier is empty. In that case, no-one can
-                            // write down any more updates.
-                            // This invariant applies to remap dependencies. A `primary`
-                            // dependency is another version of the same shard, whose since can
-                            // validly equal the dependent's upper.
-                            if description.primary.is_none()
-                                && write_frontier.elements() != &[Timestamp::MIN]
-                                && !write_frontier.is_empty()
-                                && !PartialOrder::less_than(&dependency_since, write_frontier)
-                            {
-                                dependency_violations.push(DependencyViolation {
-                                    id,
-                                    dependency: *dep,
-                                    data_shard_since: data_shard_since.clone(),
-                                    write_frontier: write_frontier.clone(),
-                                    dependency_since: dependency_since.clone(),
-                                    ingestion_export: matches!(
-                                        description.data_source,
-                                        DataSource::IngestionExport { .. }
-                                    )
-                                    .then(|| metadata.clone()),
-                                });
-                            }
-
-                            dependency_since
-                        } else {
-                            data_shard_since
+                        // If this check fails, it means that the read hold
+                        // installed on the dependency was probably not upheld
+                        // –– if it were, the dependency's since could not have
+                        // advanced as far the dependent's upper.
+                        //
+                        // We don't care about the dependency since when the
+                        // write frontier is empty. In that case, no-one can
+                        // write down any more updates.
+                        // This invariant applies to remap dependencies. A `primary`
+                        // dependency is another version of the same shard, whose since can
+                        // validly equal the dependent's upper.
+                        if description.primary.is_none()
+                            && write_frontier.elements() != &[Timestamp::MIN]
+                            && !write_frontier.is_empty()
+                            && !PartialOrder::less_than(&dependency_since, write_frontier)
+                        {
+                            dependency_violations.push(DependencyViolation {
+                                id,
+                                dependency: *dep,
+                                data_shard_since: data_shard_since.clone(),
+                                write_frontier: write_frontier.clone(),
+                                dependency_since: dependency_since.clone(),
+                                ingestion_export: matches!(
+                                    description.data_source,
+                                    DataSource::IngestionExport { .. }
+                                )
+                                .then(|| metadata.clone()),
+                            });
                         }
+
+                        initial_since.join_assign(&dependency_since);
                     }
-                    None => data_shard_since,
-                };
+                }
 
                 // Determine the time dependence of the collection.
                 let time_dependence = {
@@ -2056,9 +2050,11 @@ impl StorageCollections for StorageCollectionsImpl {
                                 c.time_dependence.clone()
                             }
                             // Introspection, other, progress, table, and webhook sources follow wall clock.
-                            Introspection(_) | Progress | Table { .. } | Webhook { .. } => {
-                                Some(TimeDependence::default())
-                            }
+                            Introspection(_)
+                            | Progress
+                            | Table { .. }
+                            | Webhook { .. }
+                            | DdirRuntime { .. } => Some(TimeDependence::default()),
                             // Materialized views, etc, aren't managed by storage.
                             Other => None,
                             Sink { .. } => None,
@@ -2112,7 +2108,7 @@ impl StorageCollections for StorageCollectionsImpl {
                         }
                         self_collections.insert(id, collection_state);
                     }
-                    DataSource::Progress | DataSource::Other => {
+                    DataSource::Progress | DataSource::DdirRuntime { .. } | DataSource::Other => {
                         self_collections.insert(id, collection_state);
                     }
                     DataSource::Ingestion(_) => {

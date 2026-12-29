@@ -285,6 +285,10 @@ pub struct Args {
     orchestrator_process_secrets_directory: Option<PathBuf>,
     /// Whether the process orchestrator should handle crashes in child
     /// processes by crashing the parent process.
+    /// The program that the process orchestrator runs users' container images with. Without one,
+    /// containers are not available.
+    #[clap(long, env = "ORCHESTRATOR_PROCESS_CONTAINER_RUNNER")]
+    orchestrator_process_container_runner: Option<PathBuf>,
     #[clap(long, env = "ORCHESTRATOR_PROCESS_PROPAGATE_CRASHES")]
     orchestrator_process_propagate_crashes: bool,
     /// An IP address on which the process orchestrator should bind TCP proxies
@@ -358,6 +362,13 @@ pub struct Args {
         default_value_if("orchestrator", "process", Some("clusterd"))
     )]
     clusterd_image: Option<String>,
+    /// The ddir-host image reference to use. Without one, DDIR runtimes are not available.
+    #[structopt(
+        long,
+        env = "DDIR_HOST_IMAGE",
+        default_value_if("orchestrator", "process", Some("ddir-host"))
+    )]
+    ddir_host_image: Option<String>,
     /// A number representing the environment's generation.
     ///
     /// This is incremented to request that the new process perform a graceful
@@ -974,6 +985,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                             .orchestrator_process_wrapper
                             .map_or(Ok(vec![]), |s| shell_words::split(&s))?,
                         propagate_crashes: args.orchestrator_process_propagate_crashes,
+                        container_runner: args.orchestrator_process_container_runner,
                         tcp_proxy: args.orchestrator_process_tcp_proxy_listen_addr.map(
                             |listen_addr| ProcessOrchestratorTcpProxyConfig {
                                 listen_addr,
@@ -1115,6 +1127,8 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         },
         persist_clients: Arc::clone(&persist_clients),
         clusterd_image: args.clusterd_image.expect("clap enforced"),
+        ddir_host_image: args.ddir_host_image,
+        timestamp_oracle_url: timestamp_oracle_url.clone(),
         init_container_image: args.orchestrator_kubernetes_init_container_image,
         deploy_generation: args.deploy_generation,
         now: SYSTEM_TIME.clone(),

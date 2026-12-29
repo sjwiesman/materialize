@@ -131,7 +131,9 @@ impl CatalogState {
                         | CatalogItem::Index(_)
                         | CatalogItem::Type(_)
                         | CatalogItem::Func(_)
-                        | CatalogItem::MetricSink(_) => {}
+                        | CatalogItem::MetricSink(_)
+                        | CatalogItem::DdirRuntime(_)
+                        | CatalogItem::Container(_) => {}
                     }
                 }
                 Op::DropObjects {
@@ -208,7 +210,9 @@ impl CatalogState {
                                     | CatalogItem::Index(_)
                                     | CatalogItem::Type(_)
                                     | CatalogItem::Func(_)
-                                    | CatalogItem::MetricSink(_) => {}
+                                    | CatalogItem::MetricSink(_)
+                                    | CatalogItem::DdirRuntime(_)
+                                    | CatalogItem::Container(_) => {}
                                 }
                             }
                         }
@@ -238,7 +242,9 @@ impl CatalogState {
                     | CatalogItem::Index(_)
                     | CatalogItem::Type(_)
                     | CatalogItem::Func(_)
-                    | CatalogItem::MetricSink(_) => {}
+                    | CatalogItem::MetricSink(_)
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_) => {}
                 },
                 Op::AlterRole { .. }
                 | Op::AlterRetainHistory { .. }

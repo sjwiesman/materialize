@@ -34,8 +34,9 @@ use fail::fail_point;
 use itertools::Itertools;
 use mz_adapter_types::compaction::CompactionWindow;
 use mz_catalog::memory::objects::{
-    CatalogItem, Cluster, ClusterReplica, Connection, DataSourceDesc, Index, MaterializedView,
-    MetricSink, Secret, Sink, Source, StateDiff, Table, TableDataSource, View,
+    CatalogItem, Cluster, ClusterReplica, Connection, Container, DataSourceDesc, DdirRuntime,
+    Index, MaterializedView, MetricSink, Secret, Sink, Source, StateDiff, Table, TableDataSource,
+    View,
 };
 use mz_cloud_resources::VpcEndpointConfig;
 use mz_compute_client::logging::LogVariant;
@@ -63,6 +64,7 @@ use crate::coord::Coordinator;
 use crate::coord::catalog_implications::parsed_state_updates::{
     ParsedStateUpdate, ParsedStateUpdateKind,
 };
+use crate::coord::ddir_runtime::ddir_data_source;
 use crate::coord::peek::DroppedDependency;
 use crate::coord::timeline::TimelineState;
 use crate::statement_logging::StatementLoggingId;
@@ -254,6 +256,7 @@ impl Coordinator {
         let mut compute_sinks_to_drop = vec![];
         let mut view_gids_to_drop = vec![];
         let mut secrets_to_drop = vec![];
+        let mut ddir_runtimes_to_launch = BTreeSet::new();
         let mut vpc_endpoints_to_drop = vec![];
         let mut clusters_to_drop = vec![];
         let mut cluster_replicas_to_drop = vec![];
@@ -299,6 +302,13 @@ impl Coordinator {
 
             match implication {
                 CatalogImplication::Table(CatalogImplicationKind::Added(table)) => {
+                    if let TableDataSource::DataSource {
+                        desc: DataSourceDesc::DdirRuntime { runtime_id, .. },
+                        ..
+                    } = &table.data_source
+                    {
+                        ddir_runtimes_to_launch.insert(*runtime_id);
+                    }
                     self.handle_create_table(
                         &ctx,
                         &mut table_collections_to_create,
@@ -450,6 +460,24 @@ impl Coordinator {
                     indexes_to_drop.push((index.cluster_id, index.global_id()));
                     self.drop_pinned_plan(index.global_id());
                     dropped_item_names.insert(index.global_id(), full_name);
+                }
+                CatalogImplication::Container(CatalogImplicationKind::Added(_)) => {
+                    self.launch_container(catalog_id);
+                }
+                CatalogImplication::Container(CatalogImplicationKind::Altered { .. }) => {
+                    // Nothing to do: owner, privilege, and rename changes are catalog-only.
+                }
+                CatalogImplication::Container(CatalogImplicationKind::Dropped(..)) => {
+                    self.drop_container(catalog_id);
+                }
+                CatalogImplication::DdirRuntime(CatalogImplicationKind::Added(_)) => {
+                    // Its tables come with it, and they launch the host.
+                }
+                CatalogImplication::DdirRuntime(CatalogImplicationKind::Altered { .. }) => {
+                    // Nothing to do: owner, privilege, and rename changes are catalog-only.
+                }
+                CatalogImplication::DdirRuntime(CatalogImplicationKind::Dropped(..)) => {
+                    self.drop_ddir_runtime(catalog_id);
                 }
                 CatalogImplication::MetricSink(CatalogImplicationKind::Added(_metric_sink)) => {
                     // Nothing to do, mirroring `Index`: shipping the dataflow at create time is
@@ -621,6 +649,8 @@ impl Coordinator {
                 | CatalogImplication::Sink(CatalogImplicationKind::None)
                 | CatalogImplication::Index(CatalogImplicationKind::None)
                 | CatalogImplication::MetricSink(CatalogImplicationKind::None)
+                | CatalogImplication::DdirRuntime(CatalogImplicationKind::None)
+                | CatalogImplication::Container(CatalogImplicationKind::None)
                 | CatalogImplication::MaterializedView(CatalogImplicationKind::None)
                 | CatalogImplication::View(CatalogImplicationKind::None)
                 | CatalogImplication::Secret(CatalogImplicationKind::None)
@@ -835,6 +865,10 @@ impl Coordinator {
         // policy that might make the since advance.
         self.initialize_storage_collections(storage_policies_to_initialize)
             .await?;
+
+        for runtime_id in ddir_runtimes_to_launch {
+            self.launch_ddir_runtime(runtime_id);
+        }
 
         // Create VPC endpoints for AWS PrivateLink connections
         if !vpc_endpoints_to_create.is_empty() {
@@ -1398,6 +1432,31 @@ impl Coordinator {
                             compaction_ids.extend(gids);
                         }
                     }
+                    DataSourceDesc::DdirRuntime {
+                        runtime_id,
+                        collection,
+                    } => {
+                        let since = self.ddir_table_since(*runtime_id, collection).await;
+                        let global_id = table.global_ids().expect_element(
+                            || "tables of DDIR runtimes cannot have multiple versions",
+                        );
+                        let collection_desc = CollectionDescription {
+                            desc: table.desc.latest(),
+                            data_source: ddir_data_source(self.catalog(), *runtime_id, collection),
+                            since: Some(since),
+                            timeline: Some(timeline.clone()),
+                            primary: None,
+                        };
+                        storage_collections_to_create.insert(global_id, collection_desc);
+
+                        let compaction_window = table
+                            .custom_logical_compaction_window
+                            .unwrap_or(CompactionWindow::Default);
+                        storage_policies_to_initialize
+                            .entry(compaction_window)
+                            .or_default()
+                            .insert(global_id);
+                    }
                     _ => unreachable!("CREATE TABLE data source got {:?}", data_source_desc),
                 }
             }
@@ -1560,7 +1619,9 @@ impl Coordinator {
             }
             DataSourceDesc::Progress => DataSource::Progress,
             DataSourceDesc::Webhook { .. } => DataSource::Webhook,
-            DataSourceDesc::Introspection(_) | DataSourceDesc::Catalog => {
+            DataSourceDesc::Introspection(_)
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => {
                 unreachable!("cannot create sources with internal data sources")
             }
         };
@@ -1652,7 +1713,8 @@ impl Coordinator {
                             | DataSourceDesc::Introspection(_)
                             | DataSourceDesc::Progress
                             | DataSourceDesc::Webhook { .. }
-                            | DataSourceDesc::Catalog => {
+                            | DataSourceDesc::Catalog
+                            | DataSourceDesc::DdirRuntime { .. } => {
                                 // Only ingestions reference connections directly.
                                 continue;
                             }
@@ -1691,6 +1753,8 @@ impl Coordinator {
                     | CatalogItem::Type(_)
                     | CatalogItem::Func(_)
                     | CatalogItem::Secret(_)
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_)
                     | CatalogItem::MetricSink(_) => {
                         // Other item types don't have connection dependencies
                         // that need updating.
@@ -1749,6 +1813,8 @@ enum CatalogImplication {
     Sink(CatalogImplicationKind<Sink>),
     Index(CatalogImplicationKind<Index>),
     MetricSink(CatalogImplicationKind<MetricSink>),
+    DdirRuntime(CatalogImplicationKind<DdirRuntime>),
+    Container(CatalogImplicationKind<Container>),
     MaterializedView(CatalogImplicationKind<MaterializedView>),
     View(CatalogImplicationKind<View>),
     Secret(CatalogImplicationKind<Secret>),
@@ -1920,6 +1986,20 @@ impl CatalogImplication {
                 CatalogItem::Connection(connection) => {
                     self.absorb_connection(connection, None, catalog_update.diff);
                 }
+                CatalogItem::DdirRuntime(runtime) => {
+                    self.absorb_ddir_runtime(
+                        runtime,
+                        Some(parsed_full_name.to_string()),
+                        catalog_update.diff,
+                    );
+                }
+                CatalogItem::Container(container) => {
+                    self.absorb_container(
+                        container,
+                        Some(parsed_full_name.to_string()),
+                        catalog_update.diff,
+                    );
+                }
                 CatalogItem::MetricSink(metric_sink) => {
                     self.absorb_metric_sink(
                         metric_sink,
@@ -1977,6 +2057,8 @@ impl CatalogImplication {
     impl_absorb_method!(absorb_sink, Sink, Sink);
     impl_absorb_method!(absorb_index, Index, Index);
     impl_absorb_method!(absorb_metric_sink, MetricSink, MetricSink);
+    impl_absorb_method!(absorb_container, Container, Container);
+    impl_absorb_method!(absorb_ddir_runtime, DdirRuntime, DdirRuntime);
     impl_absorb_method!(absorb_materialized_view, MaterializedView, MaterializedView);
     impl_absorb_method!(absorb_view, View, View);
 

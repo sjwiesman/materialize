@@ -680,6 +680,8 @@ pub enum ExecuteResponse {
     CreatedIndex,
     /// The requested metric sink was created.
     CreatedMetricSink,
+    CreatedDdirRuntime,
+    CreatedContainer,
     /// The requested introspection subscribe was created.
     CreatedIntrospectionSubscribe,
     /// The requested secret was created.
@@ -703,7 +705,9 @@ pub enum ExecuteResponse {
     /// The requested query policy was created.
     CreatedQueryPolicy,
     /// The requested prepared statement was removed.
-    Deallocate { all: bool },
+    Deallocate {
+        all: bool,
+    },
     /// The requested cursor was declared.
     DeclaredCursor,
     /// The specified number of rows were deleted from the requested table.
@@ -863,6 +867,8 @@ impl TryInto<ExecuteResponse> for ExecuteResponseKind {
             }
             ExecuteResponseKind::CreatedIndex => Ok(ExecuteResponse::CreatedIndex),
             ExecuteResponseKind::CreatedMetricSink => Ok(ExecuteResponse::CreatedMetricSink),
+            ExecuteResponseKind::CreatedDdirRuntime => Ok(ExecuteResponse::CreatedDdirRuntime),
+            ExecuteResponseKind::CreatedContainer => Ok(ExecuteResponse::CreatedContainer),
             ExecuteResponseKind::CreatedSecret => Ok(ExecuteResponse::CreatedSecret),
             ExecuteResponseKind::CreatedSink => Ok(ExecuteResponse::CreatedSink),
             ExecuteResponseKind::CreatedSource => Ok(ExecuteResponse::CreatedSource),
@@ -929,6 +935,8 @@ impl ExecuteResponse {
             CreatedClusterReplica { .. } => Some("CREATE CLUSTER REPLICA".into()),
             CreatedIndex { .. } => Some("CREATE INDEX".into()),
             CreatedMetricSink { .. } => Some("CREATE METRIC SINK".into()),
+            CreatedDdirRuntime { .. } => Some("CREATE DDIR RUNTIME".into()),
+            CreatedContainer { .. } => Some("CREATE CONTAINER".into()),
             CreatedSecret { .. } => Some("CREATE SECRET".into()),
             CreatedSink { .. } => Some("CREATE SINK".into()),
             CreatedSource { .. } => Some("CREATE SOURCE".into()),
@@ -1031,6 +1039,8 @@ impl ExecuteResponse {
             CreateMaterializedView => &[CreatedMaterializedView],
             CreateIndex => &[CreatedIndex],
             CreateMetricSink => &[CreatedMetricSink],
+            CreateDdirRuntime => &[CreatedDdirRuntime],
+            CreateContainer => &[CreatedContainer],
             CreateType => &[CreatedType],
             PlanKind::Deallocate => &[ExecuteResponseKind::Deallocate],
             CreateNetworkPolicy => &[CreatedNetworkPolicy],

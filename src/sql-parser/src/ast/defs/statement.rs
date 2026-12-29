@@ -54,10 +54,13 @@ pub enum Statement<T: AstInfo> {
     CreateSubsource(CreateSubsourceStatement<T>),
     CreateSink(CreateSinkStatement<T>),
     CreateMetricSink(CreateMetricSinkStatement<T>),
+    CreateDdirRuntime(CreateDdirRuntimeStatement<T>),
+    CreateContainer(CreateContainerStatement<T>),
     CreateView(CreateViewStatement<T>),
     CreateMaterializedView(CreateMaterializedViewStatement<T>),
     CreateTable(CreateTableStatement<T>),
     CreateTableFromSource(CreateTableFromSourceStatement<T>),
+    CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement<T>),
     CreateIndex(CreateIndexStatement<T>),
     CreateType(CreateTypeStatement<T>),
     CreateRole(CreateRoleStatement),
@@ -136,10 +139,13 @@ impl<T: AstInfo> AstDisplay for Statement<T> {
             Statement::CreateSubsource(stmt) => f.write_node(stmt),
             Statement::CreateSink(stmt) => f.write_node(stmt),
             Statement::CreateMetricSink(stmt) => f.write_node(stmt),
+            Statement::CreateDdirRuntime(stmt) => f.write_node(stmt),
+            Statement::CreateContainer(stmt) => f.write_node(stmt),
             Statement::CreateView(stmt) => f.write_node(stmt),
             Statement::CreateMaterializedView(stmt) => f.write_node(stmt),
             Statement::CreateTable(stmt) => f.write_node(stmt),
             Statement::CreateTableFromSource(stmt) => f.write_node(stmt),
+            Statement::CreateTableFromDdirRuntime(stmt) => f.write_node(stmt),
             Statement::CreateIndex(stmt) => f.write_node(stmt),
             Statement::CreateRole(stmt) => f.write_node(stmt),
             Statement::CreateSecret(stmt) => f.write_node(stmt),
@@ -228,10 +234,13 @@ impl StatementKind {
             | Self::CreateSubsource
             | Self::CreateSink
             | Self::CreateMetricSink
+            | Self::CreateDdirRuntime
+            | Self::CreateContainer
             | Self::CreateView
             | Self::CreateMaterializedView
             | Self::CreateTable
             | Self::CreateTableFromSource
+            | Self::CreateTableFromDdirRuntime
             | Self::CreateIndex
             | Self::CreateType
             | Self::CreateRole
@@ -333,10 +342,13 @@ pub fn statement_kind_label_value(kind: StatementKind) -> &'static str {
         StatementKind::CreateSubsource => "create_subsource",
         StatementKind::CreateSink => "create_sink",
         StatementKind::CreateMetricSink => "create_metric_sink",
+        StatementKind::CreateDdirRuntime => "create_ddir_runtime",
+        StatementKind::CreateContainer => "create_container",
         StatementKind::CreateView => "create_view",
         StatementKind::CreateMaterializedView => "create_materialized_view",
         StatementKind::CreateTable => "create_table",
         StatementKind::CreateTableFromSource => "create_table_from_source",
+        StatementKind::CreateTableFromDdirRuntime => "create_table_from_ddir_runtime",
         StatementKind::CreateIndex => "create_index",
         StatementKind::CreateType => "create_type",
         StatementKind::CreateRole => "create_role",
@@ -1600,6 +1612,216 @@ impl<T: AstInfo> AstDisplay for CreateMetricSinkStatement<T> {
     }
 }
 impl_display_t!(CreateMetricSinkStatement);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DdirRuntimeOptionName {
+    /// The `SIZE` option
+    Size,
+}
+
+impl AstDisplay for DdirRuntimeOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            DdirRuntimeOptionName::Size => f.write_str("SIZE"),
+        }
+    }
+}
+
+impl WithOptionName for DdirRuntimeOptionName {
+    /// # WARNING
+    ///
+    /// Whenever implementing this trait consider very carefully whether or not
+    /// this value could contain sensitive user data. If you're uncertain, err
+    /// on the conservative side and return `true`.
+    fn redact_value(&self) -> bool {
+        match self {
+            DdirRuntimeOptionName::Size => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DdirRuntimeOption<T: AstInfo> {
+    pub name: DdirRuntimeOptionName,
+    pub value: Option<WithOptionValue<T>>,
+}
+impl_display_for_with_option!(DdirRuntimeOption);
+
+/// Lets a DDIR program read `from` under the name `label`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DdirRuntimeInput<T: AstInfo> {
+    pub label: Ident,
+    pub from: T::ItemName,
+}
+
+impl<T: AstInfo> AstDisplay for DdirRuntimeInput<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_node(&self.label);
+        f.write_str(" FROM ");
+        f.write_node(&self.from);
+    }
+}
+impl_display_t!(DdirRuntimeInput);
+
+/// `CREATE DDIR RUNTIME`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateDdirRuntimeStatement<T: AstInfo> {
+    pub name: UnresolvedItemName,
+    pub if_not_exists: bool,
+    pub options: Vec<DdirRuntimeOption<T>>,
+    pub inputs: Vec<DdirRuntimeInput<T>>,
+    pub output_schema: UnresolvedSchemaName,
+}
+
+impl<T: AstInfo> AstDisplay for CreateDdirRuntimeStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE DDIR RUNTIME ");
+        if self.if_not_exists {
+            f.write_str("IF NOT EXISTS ");
+        }
+        f.write_node(&self.name);
+        f.write_str(" (");
+        f.write_node(&display::comma_separated(&self.options));
+        f.write_str(")");
+        if !self.inputs.is_empty() {
+            f.write_str(" INPUTS (");
+            f.write_node(&display::comma_separated(&self.inputs));
+            f.write_str(")");
+        }
+        f.write_str(" OUTPUT SCHEMA ");
+        f.write_node(&self.output_schema);
+    }
+}
+impl_display_t!(CreateDdirRuntimeStatement);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContainerOptionName {
+    /// The `SIZE` option
+    Size,
+}
+
+impl AstDisplay for ContainerOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            ContainerOptionName::Size => f.write_str("SIZE"),
+        }
+    }
+}
+
+impl WithOptionName for ContainerOptionName {
+    /// # WARNING
+    ///
+    /// Whenever implementing this trait consider very carefully whether or not
+    /// this value could contain sensitive user data. If you're uncertain, err
+    /// on the conservative side and return `true`.
+    fn redact_value(&self) -> bool {
+        match self {
+            ContainerOptionName::Size => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContainerOption<T: AstInfo> {
+    pub name: ContainerOptionName,
+    pub value: Option<WithOptionValue<T>>,
+}
+impl_display_for_with_option!(ContainerOption);
+
+/// `CREATE CONTAINER`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateContainerStatement<T: AstInfo> {
+    pub name: UnresolvedItemName,
+    pub if_not_exists: bool,
+    pub options: Vec<ContainerOption<T>>,
+    pub image: String,
+    pub runtime: Option<T::ItemName>,
+    pub ports: Vec<u64>,
+}
+
+impl<T: AstInfo> AstDisplay for CreateContainerStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE CONTAINER ");
+        if self.if_not_exists {
+            f.write_str("IF NOT EXISTS ");
+        }
+        f.write_node(&self.name);
+        if !self.options.is_empty() {
+            f.write_str(" (");
+            f.write_node(&display::comma_separated(&self.options));
+            f.write_str(")");
+        }
+        f.write_str(" IMAGE '");
+        f.write_node(&display::escape_single_quote_string(&self.image));
+        f.write_str("'");
+        if let Some(runtime) = &self.runtime {
+            f.write_str(" USING DDIR RUNTIME ");
+            f.write_node(runtime);
+        }
+        if !self.ports.is_empty() {
+            f.write_str(" PORTS (");
+            f.write_str(
+                self.ports
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            f.write_str(")");
+        }
+    }
+}
+impl_display_t!(CreateContainerStatement);
+
+/// Which of a DDIR runtime's collections a table holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DdirRuntimeCollection {
+    /// The program's output of this name.
+    Output(Ident),
+    /// The events that the program received.
+    Log,
+    /// What the runtime needs to restart the program.
+    State,
+}
+
+impl AstDisplay for DdirRuntimeCollection {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            DdirRuntimeCollection::Output(name) => {
+                f.write_str("OUTPUT ");
+                f.write_node(name);
+            }
+            DdirRuntimeCollection::Log => f.write_str("LOG"),
+            DdirRuntimeCollection::State => f.write_str("STATE"),
+        }
+    }
+}
+impl_display!(DdirRuntimeCollection);
+
+/// `CREATE TABLE .. FROM DDIR RUNTIME`. Materialize generates these for a runtime. Users cannot
+/// issue them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateTableFromDdirRuntimeStatement<T: AstInfo> {
+    pub name: UnresolvedItemName,
+    pub columns: Vec<ColumnDef<T>>,
+    pub runtime: T::ItemName,
+    pub collection: DdirRuntimeCollection,
+}
+
+impl<T: AstInfo> AstDisplay for CreateTableFromDdirRuntimeStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE TABLE ");
+        f.write_node(&self.name);
+        f.write_str(" (");
+        f.write_node(&display::comma_separated(&self.columns));
+        f.write_str(") FROM DDIR RUNTIME ");
+        f.write_node(&self.runtime);
+        f.write_str(" (");
+        f.write_node(&self.collection);
+        f.write_str(")");
+    }
+}
+impl_display_t!(CreateTableFromDdirRuntimeStatement);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ViewDefinition<T: AstInfo> {
@@ -4674,6 +4896,8 @@ pub enum ObjectType {
     Source,
     Sink,
     MetricSink,
+    DdirRuntime,
+    Container,
     Index,
     Type,
     Role,
@@ -4698,6 +4922,8 @@ impl ObjectType {
             | ObjectType::Source
             | ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Secret
@@ -4724,6 +4950,8 @@ impl AstDisplay for ObjectType {
             ObjectType::Source => "SOURCE",
             ObjectType::Sink => "SINK",
             ObjectType::MetricSink => "METRIC SINK",
+            ObjectType::DdirRuntime => "DDIR RUNTIME",
+            ObjectType::Container => "CONTAINER",
             ObjectType::Index => "INDEX",
             ObjectType::Type => "TYPE",
             ObjectType::Role => "ROLE",

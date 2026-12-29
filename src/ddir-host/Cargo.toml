@@ -1,0 +1,45 @@
+[package]
+name = "mz-ddir-host"
+description = "Runs DDIR programs over persist shards, with durable events and state."
+version = "26.57.0-dev.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+corgi.workspace = true
+differential-dataflow.workspace = true
+futures.workspace = true
+interactive.workspace = true
+itertools.workspace = true
+mz-build-info = { path = "../build-info" }
+mz-ddir-client = { path = "../ddir-client" }
+mz-ore = { path = "../ore", default-features = false, features = ["async", "cli", "panic"] }
+mz-orchestrator-tracing = { path = "../orchestrator-tracing" }
+mz-persist-client = { path = "../persist-client" }
+mz-persist-types = { path = "../persist-types" }
+mz-repr = { path = "../repr" }
+mz-secrets = { path = "../secrets" }
+mz-secrets-cli = { path = "../secrets-cli" }
+mz-secrets-loader = { path = "../secrets-loader" }
+mz-storage-types = { path = "../storage-types" }
+mz-timestamp-oracle = { path = "../timestamp-oracle" }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+timely.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+mz-ore = { path = "../ore", features = ["test"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }

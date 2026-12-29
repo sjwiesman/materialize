@@ -1049,6 +1049,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_containers",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether CREATE CONTAINER is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "enable_create_table_from_source",
       "typeName": "boolean",
       "default": "on",
@@ -1062,6 +1071,15 @@
       "typeName": "boolean",
       "default": "off",
       "description": "Whether the date_bin_hopping function is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
+      "name": "enable_ddir_runtime",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether CREATE DDIR RUNTIME is allowed (Materialize).",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": false

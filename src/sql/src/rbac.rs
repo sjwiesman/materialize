@@ -799,6 +799,49 @@ fn generate_rbac_requirements(
                 ..Default::default()
             }
         }
+        Plan::CreateContainer(plan::CreateContainerPlan {
+            name,
+            container,
+            if_not_exists: _,
+        }) => RbacRequirements {
+            // The container decides what the runtime does.
+            ownership: container.runtime.into_iter().map(ObjectId::Item).collect(),
+            privileges: vec![
+                (SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id),
+                (
+                    SystemObjectId::Object(name.qualifiers.clone().into()),
+                    AclMode::CREATE,
+                    role_id,
+                ),
+            ],
+            item_usage: &CREATE_ITEM_USAGE,
+            ..Default::default()
+        },
+        Plan::CreateDdirRuntime(plan::CreateDdirRuntimePlan {
+            name,
+            runtime,
+            if_not_exists: _,
+        }) => {
+            // The program can copy its inputs into tables that others may read.
+            let items = runtime
+                .inputs
+                .values()
+                .map(|id| catalog.resolve_item_id(id));
+            let mut privileges = generate_read_privileges(catalog, items, role_id);
+            privileges.push((SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id));
+            for qualifiers in [&name.qualifiers, &runtime.output_schema] {
+                privileges.push((
+                    SystemObjectId::Object(qualifiers.clone().into()),
+                    AclMode::CREATE,
+                    role_id,
+                ));
+            }
+            RbacRequirements {
+                privileges,
+                item_usage: &CREATE_ITEM_USAGE,
+                ..Default::default()
+            }
+        }
         Plan::CreateMetricSink(plan::CreateMetricSinkPlan {
             name,
             metric_sink,
@@ -1938,6 +1981,8 @@ fn generate_read_privileges_inner(
                 }
                 CatalogItemType::Sink
                 | CatalogItemType::MetricSink
+                | CatalogItemType::DdirRuntime
+                | CatalogItemType::Container
                 | CatalogItemType::Index
                 | CatalogItemType::Func => {}
             }
@@ -2055,6 +2100,8 @@ pub const fn all_object_privileges(object_type: SystemObjectType) -> AclMode {
         SystemObjectType::Object(ObjectType::Source) => AclMode::SELECT,
         SystemObjectType::Object(ObjectType::Sink) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::MetricSink) => EMPTY_ACL_MODE,
+        SystemObjectType::Object(ObjectType::DdirRuntime) => EMPTY_ACL_MODE,
+        SystemObjectType::Object(ObjectType::Container) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::Index) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::Type) => AclMode::USAGE,
         SystemObjectType::Object(ObjectType::Role) => EMPTY_ACL_MODE,
@@ -2088,6 +2135,8 @@ const fn default_builtin_object_acl_mode(object_type: ObjectType) -> AclMode {
         ObjectType::Type | ObjectType::Schema => AclMode::USAGE,
         ObjectType::Sink
         | ObjectType::MetricSink
+        | ObjectType::DdirRuntime
+        | ObjectType::Container
         | ObjectType::Index
         | ObjectType::Role
         | ObjectType::Cluster

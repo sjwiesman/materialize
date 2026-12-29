@@ -2090,6 +2090,12 @@ impl<'a> Parser<'a> {
         } else if self.peek_keyword(SCHEMA) {
             self.parse_create_schema()
                 .map_parser_err(StatementKind::CreateSchema)
+        } else if self.peek_keyword(CONTAINER) {
+            self.parse_create_container()
+                .map_parser_err(StatementKind::CreateContainer)
+        } else if self.peek_keywords(&[DDIR, RUNTIME]) {
+            self.parse_create_ddir_runtime()
+                .map_parser_err(StatementKind::CreateDdirRuntime)
         } else if self.peek_keywords(&[METRIC, SINK]) {
             self.parse_create_metric_sink()
                 .map_parser_err(StatementKind::CreateMetricSink)
@@ -2126,6 +2132,7 @@ impl<'a> Parser<'a> {
         {
             if self.peek_keywords_lookahead(&[FROM, SOURCE])
                 || self.peek_keywords_lookahead(&[FROM, WEBHOOK])
+                || self.peek_keywords_lookahead(&[FROM, DDIR])
             {
                 self.parse_create_table_from_source()
                     .map_parser_err(StatementKind::CreateTableFromSource)
@@ -3769,6 +3776,86 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_create_container(&mut self) -> Result<Statement<Raw>, ParserError> {
+        self.expect_keyword(CONTAINER)?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_item_name()?;
+        let options = if self.consume_token(&Token::LParen) {
+            let options = self.parse_comma_separated(|parser| {
+                parser.expect_keyword(SIZE)?;
+                Ok(ContainerOption {
+                    name: ContainerOptionName::Size,
+                    value: parser.parse_optional_option_value()?,
+                })
+            })?;
+            self.expect_token(&Token::RParen)?;
+            options
+        } else {
+            vec![]
+        };
+        self.expect_keyword(IMAGE)?;
+        let image = self.parse_literal_string()?;
+        let runtime = if self.parse_keyword(USING) {
+            self.expect_keywords(&[DDIR, RUNTIME])?;
+            Some(self.parse_raw_name()?)
+        } else {
+            None
+        };
+        let ports = if self.parse_keyword(PORTS) {
+            self.expect_token(&Token::LParen)?;
+            let ports = self.parse_comma_separated(Parser::parse_literal_uint)?;
+            self.expect_token(&Token::RParen)?;
+            ports
+        } else {
+            vec![]
+        };
+        Ok(Statement::CreateContainer(CreateContainerStatement {
+            name,
+            if_not_exists,
+            options,
+            image,
+            runtime,
+            ports,
+        }))
+    }
+
+    fn parse_create_ddir_runtime(&mut self) -> Result<Statement<Raw>, ParserError> {
+        self.expect_keywords(&[DDIR, RUNTIME])?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_item_name()?;
+        self.expect_token(&Token::LParen)?;
+        let options = self.parse_comma_separated(|parser| {
+            parser.expect_keyword(SIZE)?;
+            Ok(DdirRuntimeOption {
+                name: DdirRuntimeOptionName::Size,
+                value: parser.parse_optional_option_value()?,
+            })
+        })?;
+        self.expect_token(&Token::RParen)?;
+        let inputs = if self.parse_keyword(INPUTS) {
+            self.expect_token(&Token::LParen)?;
+            let inputs = self.parse_comma_separated(|parser| {
+                let label = parser.parse_identifier()?;
+                parser.expect_keyword(FROM)?;
+                let from = parser.parse_raw_name()?;
+                Ok(DdirRuntimeInput { label, from })
+            })?;
+            self.expect_token(&Token::RParen)?;
+            inputs
+        } else {
+            vec![]
+        };
+        self.expect_keywords(&[OUTPUT, SCHEMA])?;
+        let output_schema = self.parse_schema_name()?;
+        Ok(Statement::CreateDdirRuntime(CreateDdirRuntimeStatement {
+            name,
+            if_not_exists,
+            options,
+            inputs,
+            output_schema,
+        }))
+    }
+
     /// Parse the PREFIX option for CREATE METRIC SINK
     fn parse_create_metric_sink_option(
         &mut self,
@@ -5233,6 +5320,8 @@ impl<'a> Parser<'a> {
             | ObjectType::Source
             | ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Secret
@@ -5514,6 +5603,28 @@ impl<'a> Parser<'a> {
         }
 
         let (columns, constraints) = self.parse_table_from_source_columns()?;
+
+        if let TableFromSourceColumns::Defined(columns) = &columns
+            && self.parse_keywords(&[FROM, DDIR, RUNTIME])
+        {
+            let runtime = self.parse_raw_name()?;
+            self.expect_token(&Token::LParen)?;
+            let collection = match self.expect_one_of_keywords(&[OUTPUT, LOG, STATE])? {
+                OUTPUT => DdirRuntimeCollection::Output(self.parse_identifier()?),
+                LOG => DdirRuntimeCollection::Log,
+                STATE => DdirRuntimeCollection::State,
+                _ => unreachable!(),
+            };
+            self.expect_token(&Token::RParen)?;
+            return Ok(Statement::CreateTableFromDdirRuntime(
+                CreateTableFromDdirRuntimeStatement {
+                    name: table_name,
+                    columns: columns.clone(),
+                    runtime,
+                    collection,
+                },
+            ));
+        }
 
         self.expect_keywords(&[FROM, SOURCE])?;
 
@@ -6216,7 +6327,11 @@ impl<'a> Parser<'a> {
             // Metric sinks are adapter-created and not a user surface, so they deliberately
             // support no ALTER at all, `RENAME TO` and `OWNER TO` included. REASSIGN OWNED
             // works off object ids and is unaffected.
-            ObjectType::Func | ObjectType::Subsource | ObjectType::MetricSink => parser_err!(
+            ObjectType::Func
+            | ObjectType::Subsource
+            | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container => parser_err!(
                 self,
                 self.peek_prev_pos(),
                 format!("Unsupported ALTER on {object_type}")
@@ -6966,6 +7081,8 @@ impl<'a> Parser<'a> {
             ObjectType::Source
             | ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Role
@@ -7811,6 +7928,8 @@ impl<'a> Parser<'a> {
             | ObjectType::Subsource
             | ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Secret
@@ -8607,6 +8726,13 @@ impl<'a> Parser<'a> {
                 ObjectType::MetricSink => {
                     let in_cluster = self.parse_optional_in_cluster()?;
                     ShowObjectType::MetricSink { in_cluster }
+                }
+                ObjectType::DdirRuntime | ObjectType::Container => {
+                    return parser_err!(
+                        self,
+                        self.peek_prev_pos(),
+                        format!("SHOW {object_type}S is not supported")
+                    );
                 }
                 ObjectType::Type => ShowObjectType::Type,
                 ObjectType::Role => ShowObjectType::Role,
@@ -10227,6 +10353,8 @@ impl<'a> Parser<'a> {
             }
             ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::ClusterReplica
             | ObjectType::Role
@@ -10260,6 +10388,8 @@ impl<'a> Parser<'a> {
                 SOURCE,
                 SINK,
                 METRIC,
+                DDIR,
+                CONTAINER,
                 INDEX,
                 TYPE,
                 ROLE,
@@ -10284,6 +10414,14 @@ impl<'a> Parser<'a> {
                 }
                 SOURCE => ObjectType::Source,
                 SINK => ObjectType::Sink,
+                DDIR => {
+                    if let Err(e) = self.expect_keyword(RUNTIME) {
+                        self.prev_token();
+                        return Err(e);
+                    }
+                    ObjectType::DdirRuntime
+                }
+                CONTAINER => ObjectType::Container,
                 METRIC => {
                     if let Err(e) = self.expect_keyword(SINK) {
                         self.prev_token();
@@ -10335,6 +10473,8 @@ impl<'a> Parser<'a> {
                 SOURCE,
                 SINK,
                 METRIC,
+                DDIR,
+                CONTAINER,
                 INDEX,
                 TYPE,
                 ROLE,
@@ -10359,6 +10499,15 @@ impl<'a> Parser<'a> {
                 }
                 SOURCE => ObjectType::Source,
                 SINK => ObjectType::Sink,
+                DDIR => {
+                    if self.parse_keyword(RUNTIME) {
+                        ObjectType::DdirRuntime
+                    } else {
+                        self.prev_token();
+                        return None;
+                    }
+                }
+                CONTAINER => ObjectType::Container,
                 METRIC => {
                     if self.parse_keyword(SINK) {
                         ObjectType::MetricSink
@@ -10464,6 +10613,8 @@ impl<'a> Parser<'a> {
                 SOURCES,
                 SINKS,
                 METRIC,
+                DDIR,
+                CONTAINERS,
                 INDEXES,
                 TYPES,
                 ROLES,
@@ -10489,6 +10640,15 @@ impl<'a> Parser<'a> {
                 }
                 SOURCES => ObjectType::Source,
                 SINKS => ObjectType::Sink,
+                DDIR => {
+                    if self.parse_keyword(RUNTIMES) {
+                        ObjectType::DdirRuntime
+                    } else {
+                        self.prev_token();
+                        return None;
+                    }
+                }
+                CONTAINERS => ObjectType::Container,
                 METRIC => {
                     if self.parse_keyword(SINKS) {
                         ObjectType::MetricSink

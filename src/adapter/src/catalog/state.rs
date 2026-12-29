@@ -31,9 +31,9 @@ use mz_catalog::expr_cache::{LocalExpressions, latest_item_version};
 use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
     CatalogCollectionEntry, CatalogEntry, CatalogItem, Cluster, ClusterReplica, CommentsMap,
-    Connection, DataSourceDesc, Database, DefaultPrivileges, Index, MaterializedView, MetricSink,
-    NetworkPolicy, QueryPolicy, Role, RoleAuth, Schema, Secret, Sink, Source, SourceReferences,
-    Table, TableDataSource, Type, View,
+    Connection, Container, DataSourceDesc, Database, DdirRuntime, DefaultPrivileges, Index,
+    MaterializedView, MetricSink, NetworkPolicy, QueryPolicy, Role, RoleAuth, Schema, Secret, Sink,
+    Source, SourceReferences, Table, TableDataSource, Type, View,
 };
 use mz_controller::clusters::{
     ManagedReplicaLocation, ReplicaAllocation, ReplicaLocation, UnmanagedReplicaLocation,
@@ -76,9 +76,9 @@ use mz_sql::names::{
     ResolvedDatabaseSpecifier, ResolvedIds, SchemaId, SchemaSpecifier, SystemObjectId,
 };
 use mz_sql::plan::{
-    CreateConnectionPlan, CreateIndexPlan, CreateMaterializedViewPlan, CreateMetricSinkPlan,
-    CreateSecretPlan, CreateSinkPlan, CreateSourcePlan, CreateTablePlan, CreateTypePlan,
-    CreateViewPlan, Params, Plan, PlanContext,
+    CreateConnectionPlan, CreateContainerPlan, CreateDdirRuntimePlan, CreateIndexPlan,
+    CreateMaterializedViewPlan, CreateMetricSinkPlan, CreateSecretPlan, CreateSinkPlan,
+    CreateSourcePlan, CreateTablePlan, CreateTypePlan, CreateViewPlan, Params, Plan, PlanContext,
 };
 use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
@@ -694,6 +694,21 @@ impl CatalogState {
                         queue.push_back(from_item_id);
                     }
                 }
+                CatalogItem::Container(container) => {
+                    if let Some(runtime) = container.runtime
+                        && seen.insert(runtime)
+                    {
+                        queue.push_back(runtime);
+                    }
+                }
+                CatalogItem::DdirRuntime(runtime) => {
+                    for input in runtime.inputs.values() {
+                        let input_item_id = self.get_entry_by_global_id(input).id();
+                        if seen.insert(input_item_id) {
+                            queue.push_back(input_item_id);
+                        }
+                    }
+                }
                 CatalogItem::Index(idx) => {
                     let on_item_id = self.get_entry_by_global_id(&idx.on).id();
                     if seen.insert(on_item_id) {
@@ -919,6 +934,10 @@ impl CatalogState {
                     stack.push(Work::Emit(object_id));
                     for dependent_id in entry.used_by().iter().rev() {
                         stack.push(Work::Enter(*dependent_id));
+                    }
+                    // A runtime cannot work without its tables, so they only go together.
+                    if let Some(runtime_id) = entry.ddir_runtime_id() {
+                        stack.push(Work::Enter(runtime_id));
                     }
                 }
                 Work::Emit(object_id) => dependents.push(object_id),
@@ -1643,6 +1662,16 @@ impl CatalogState {
                                 },
                                 timeline,
                             },
+                            mz_sql::plan::DataSourceDesc::DdirRuntime {
+                                runtime_id,
+                                collection,
+                            } => TableDataSource::DataSource {
+                                desc: DataSourceDesc::DdirRuntime {
+                                    runtime_id,
+                                    collection,
+                                },
+                                timeline,
+                            },
                             _ => {
                                 return Err((
                                     AdapterError::Unstructured(anyhow::anyhow!(
@@ -1711,6 +1740,9 @@ impl CatalogState {
                         data_config,
                     },
                     mz_sql::plan::DataSourceDesc::Progress => DataSourceDesc::Progress,
+                    mz_sql::plan::DataSourceDesc::DdirRuntime { .. } => {
+                        unreachable!("DDIR runtimes write to tables")
+                    }
                     mz_sql::plan::DataSourceDesc::Webhook {
                         validate_using,
                         body_format,
@@ -1908,6 +1940,31 @@ impl CatalogState {
                 physical_plan: None,
                 dataflow_metainfo: None,
             }),
+            Plan::CreateContainer(CreateContainerPlan { container, .. }) => {
+                let Some(size) = container.size else {
+                    let error = AdapterError::Internal("a stored container has no SIZE".into());
+                    return Err((error, cached_expr));
+                };
+                CatalogItem::Container(Container {
+                    create_sql: container.create_sql,
+                    global_id,
+                    image: container.image,
+                    size,
+                    runtime: container.runtime,
+                    ports: container.ports,
+                    resolved_ids,
+                })
+            }
+            Plan::CreateDdirRuntime(CreateDdirRuntimePlan { runtime, .. }) => {
+                CatalogItem::DdirRuntime(DdirRuntime {
+                    create_sql: runtime.create_sql,
+                    global_id,
+                    inputs: runtime.inputs,
+                    size: runtime.size,
+                    output_schema: runtime.output_schema,
+                    resolved_ids,
+                })
+            }
             Plan::CreateMetricSink(CreateMetricSinkPlan { metric_sink, .. }) => {
                 CatalogItem::MetricSink(MetricSink {
                     create_sql: metric_sink.create_sql,
@@ -2302,6 +2359,8 @@ impl CatalogState {
             | CatalogItemType::Source
             | CatalogItemType::Sink
             | CatalogItemType::MetricSink
+            | CatalogItemType::DdirRuntime
+            | CatalogItemType::Container
             | CatalogItemType::View
             | CatalogItemType::MaterializedView
             | CatalogItemType::Index
@@ -3092,7 +3151,8 @@ impl CatalogState {
                             desc:
                                 DataSourceDesc::IngestionExport { .. }
                                 // Also match webhook tables (source-to-table migration).
-                                | DataSourceDesc::Webhook { .. },
+                                | DataSourceDesc::Webhook { .. }
+                                | DataSourceDesc::DdirRuntime { .. },
                             timeline: _,
                         } => {
                             cws.entry(table_cw).or_default().insert(item_id);
@@ -3133,6 +3193,8 @@ impl CatalogState {
             | CommentObjectId::Source(id)
             | CommentObjectId::Sink(id)
             | CommentObjectId::MetricSink(id)
+            | CommentObjectId::DdirRuntime(id)
+            | CommentObjectId::Container(id)
             | CommentObjectId::Index(id)
             | CommentObjectId::Func(id)
             | CommentObjectId::Connection(id)
@@ -3171,6 +3233,8 @@ impl CatalogState {
             | CommentObjectId::Source(id)
             | CommentObjectId::Sink(id)
             | CommentObjectId::MetricSink(id)
+            | CommentObjectId::DdirRuntime(id)
+            | CommentObjectId::Container(id)
             | CommentObjectId::Index(id)
             | CommentObjectId::Func(id)
             | CommentObjectId::Connection(id)

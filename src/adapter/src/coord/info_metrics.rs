@@ -217,7 +217,8 @@ impl CatalogInfoMetrics {
                     DataSourceDesc::IngestionExport { .. }
                     | DataSourceDesc::Progress
                     | DataSourceDesc::Introspection(_)
-                    | DataSourceDesc::Catalog => return,
+                    | DataSourceDesc::Catalog
+                    | DataSourceDesc::DdirRuntime { .. } => return,
                 }
                 (
                     &self.source_info,

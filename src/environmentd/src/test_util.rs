@@ -48,6 +48,7 @@ use mz_ore::task;
 use mz_ore::tracing::{
     OpenTelemetryConfig, StderrLogConfig, StderrLogFormat, TracingConfig, TracingHandle,
 };
+use mz_ore::url::SensitiveUrl;
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
 use mz_persist_client::cfg::{CONSENSUS_CONNECTION_POOL_MAX_SIZE, PersistConfig};
@@ -768,7 +769,7 @@ impl Listeners {
             Some(data_directory) => (data_directory, None),
         };
         let scratch_dir = tempfile::tempdir()?;
-        let (consensus_uri, timestamp_oracle_url) = {
+        let (consensus_uri, timestamp_oracle_url): (_, SensitiveUrl) = {
             let seed = config.seed;
             let cockroach_url = env::var("METADATA_BACKEND_URL")
                 .map_err(|_| anyhow!("METADATA_BACKEND_URL environment variable is not set"))?;
@@ -812,6 +813,7 @@ impl Listeners {
             secrets_dir: data_directory.join("secrets"),
             command_wrapper: vec![],
             propagate_crashes: config.propagate_crashes,
+            container_runner: None,
             tcp_proxy: None,
             scratch_directory: scratch_dir.path().to_path_buf(),
         })
@@ -911,11 +913,13 @@ impl Listeners {
             .inner
             .serve(crate::Config {
                 catalog_config,
-                timestamp_oracle_url: Some(timestamp_oracle_url),
+                timestamp_oracle_url: Some(timestamp_oracle_url.clone()),
                 controller: ControllerConfig {
                     build_info: &crate::BUILD_INFO,
                     orchestrator,
                     clusterd_image: "clusterd".into(),
+                    ddir_host_image: Some("ddir-host".into()),
+                    timestamp_oracle_url: Some(timestamp_oracle_url.clone()),
                     init_container_image: None,
                     deploy_generation: config.deploy_generation,
                     persist_location: PersistLocation {

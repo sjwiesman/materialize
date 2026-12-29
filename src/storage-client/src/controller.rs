@@ -137,6 +137,11 @@ pub enum DataSource {
     Webhook,
     /// The adapter layer appends timestamped data, i.e. it is a `TABLE`.
     Table,
+    /// The host of a DDIR runtime writes directly to the persist shard.
+    ///
+    /// To restart, the host reads each of the `dependencies` just before this collection's upper.
+    /// They must have smaller ids than this collection.
+    DdirRuntime { dependencies: Vec<GlobalId> },
     /// This source's data does not need to be managed by the storage
     /// controller, e.g. it's a materialized view or the catalog collection.
     Other,
@@ -807,6 +812,7 @@ impl DataSource {
             | DataSource::IngestionExport { .. }
             | DataSource::Introspection(_)
             | DataSource::Progress
+            | DataSource::DdirRuntime { .. }
             | DataSource::Webhook => false,
             DataSource::Sink { .. } => false,
         }

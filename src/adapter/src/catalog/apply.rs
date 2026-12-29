@@ -2385,11 +2385,18 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
                 CatalogItemType::Secret => secrets.push(update),
                 CatalogItemType::Connection => connections.push(update),
                 CatalogItemType::Source => sources.push(update),
+                // Unlike other tables, these depend on derived items, through the runtime's inputs.
+                // It is harmless if this also matches a table with an odd column name.
+                CatalogItemType::Table if update.0.create_sql.contains(" FROM DDIR RUNTIME ") => {
+                    derived_items.push(update)
+                }
                 CatalogItemType::Table => tables.push(update),
                 CatalogItemType::View
                 | CatalogItemType::MaterializedView
                 | CatalogItemType::Index
-                | CatalogItemType::MetricSink => derived_items.push(update),
+                | CatalogItemType::MetricSink
+                | CatalogItemType::DdirRuntime
+                | CatalogItemType::Container => derived_items.push(update),
                 CatalogItemType::Sink => sinks.push(update),
             }
         }

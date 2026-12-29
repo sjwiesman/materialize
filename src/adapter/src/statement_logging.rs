@@ -234,6 +234,8 @@ impl From<&ExecuteResponse> for StatementEndedExecutionReason {
             | ExecuteResponse::CreatedIndex
             | ExecuteResponse::CreatedIntrospectionSubscribe
             | ExecuteResponse::CreatedMetricSink
+            | ExecuteResponse::CreatedDdirRuntime
+            | ExecuteResponse::CreatedContainer
             | ExecuteResponse::CreatedSecret
             | ExecuteResponse::CreatedSink
             | ExecuteResponse::CreatedSource

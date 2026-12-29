@@ -1,0 +1,145 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# What SQL knows about DDIR runtimes. These runtimes never get a program, so they have no outputs.
+
+mode cockroach
+
+reset-server
+
+statement ok
+CREATE SCHEMA claims_out
+
+statement ok
+CREATE TABLE limits (account text NOT NULL, amount bigint NOT NULL, at timestamp)
+
+statement ok
+CREATE MATERIALIZED VIEW limits_mv AS SELECT account, amount FROM limits
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_ddir_runtime = false
+----
+COMPLETE 0
+
+statement error CREATE DDIR RUNTIME is not available
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') OUTPUT SCHEMA claims_out
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_ddir_runtime = true
+----
+COMPLETE 0
+
+statement error unknown schema 'nowhere'
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') OUTPUT SCHEMA nowhere
+
+statement error unknown cluster replica size
+CREATE DDIR RUNTIME claims (SIZE 'huge') OUTPUT SCHEMA claims_out
+
+statement error DDIR runtimes cannot read table .*limits directly, use a materialized view of it
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits) OUTPUT SCHEMA claims_out
+
+statement ok
+CREATE MATERIALIZED VIEW timed AS SELECT at FROM limits
+
+statement error column "at" has type timestamp without time zone, which DDIR programs do not support
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') INPUTS (timed FROM timed) OUTPUT SCHEMA claims_out
+
+statement error input "a" specified more than once
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') INPUTS (a FROM limits_mv, a FROM limits_mv) OUTPUT SCHEMA claims_out
+
+statement ok
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_mv) OUTPUT SCHEMA claims_out
+
+statement error DDIR runtime "materialize.public.claims" already exists
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') OUTPUT SCHEMA claims_out
+
+statement ok
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE 'scale=1,workers=1') OUTPUT SCHEMA claims_out
+
+query TTTT
+SHOW COLUMNS FROM claims_out.claims_log
+----
+input  false  text  (empty)
+key  false  text  (empty)
+val  false  text  (empty)
+
+# Only the host writes the runtime's tables, and only Materialize creates them.
+
+statement error cannot insert into non-writeable table
+INSERT INTO claims_out.claims_log VALUES ('', '', '')
+
+statement error only issued by Materialize
+CREATE TABLE mine (a text) FROM DDIR RUNTIME claims (OUTPUT a)
+
+statement error cannot drop materialized view "limits_mv": still depended upon by
+DROP MATERIALIZED VIEW limits_mv
+
+# The runtime and its tables only go together.
+
+statement error still depended upon by DDIR runtime "claims"
+DROP TABLE claims_out.claims_log
+
+statement error cannot be dropped without CASCADE while it contains objects
+DROP SCHEMA claims_out
+
+# A runtime follows the names of the things that it refers to.
+
+statement ok
+ALTER SCHEMA claims_out RENAME TO renamed
+
+statement ok
+ALTER MATERIALIZED VIEW limits_mv RENAME TO limits_view
+
+query T
+SELECT regexp_replace(create_sql, '\[[us]\d+ AS', '[id AS', 'g') FROM mz_tables WHERE name = 'claims_log'
+----
+CREATE TABLE "materialize"."renamed"."claims_log" ("input" [id AS "pg_catalog"."text"] NOT NULL, "key" [id AS "pg_catalog"."text"] NOT NULL, "val" [id AS "pg_catalog"."text"] NOT NULL) FROM DDIR RUNTIME [id AS "materialize"."public"."claims"] (LOG)
+
+statement ok
+CREATE VIEW log_inputs AS SELECT input FROM renamed.claims_log
+
+statement error still depended upon by view "log_inputs"
+DROP DDIR RUNTIME claims
+
+statement ok
+DROP VIEW log_inputs
+
+statement ok
+DROP DDIR RUNTIME claims
+
+query T
+SELECT name FROM mz_tables WHERE name LIKE 'claims%'
+----
+
+query TT
+SELECT event_type, details->>'item' FROM mz_audit_events WHERE object_type = 'ddir-runtime' ORDER BY id
+----
+create  claims
+drop  claims
+
+# Dropping a table with everything that depends on it includes the runtime.
+
+statement ok
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_view) OUTPUT SCHEMA renamed
+
+statement ok
+DROP TABLE renamed.claims_state CASCADE
+
+query T
+SELECT name FROM mz_tables WHERE name LIKE 'claims%'
+----
+
+statement ok
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_view) OUTPUT SCHEMA renamed
+
+statement ok
+DROP SCHEMA renamed CASCADE
+
+statement ok
+DROP MATERIALIZED VIEW limits_view

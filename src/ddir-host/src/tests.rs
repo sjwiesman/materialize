@@ -1,0 +1,926 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+use differential_dataflow::consolidation::consolidate_updates;
+use mz_persist_client::Diagnostics;
+use mz_persist_client::PersistLocation;
+use mz_persist_client::cache::PersistClientCache;
+use mz_persist_client::cfg::PersistConfig;
+use mz_persist_client::critical::{CriticalReaderId, Opaque, SinceHandle};
+use mz_repr::{SqlScalarType, Timestamp};
+use mz_storage_types::StorageDiff;
+use mz_storage_types::sources::SourceData;
+
+use super::*;
+
+const CLAIMS: &str = include_str!("../tests/testdata/claims.ddp");
+
+/// The upsert recipe, whose writes are retained and count only at their own time.
+const UPSERT: &str = r#"
+    input limits : (List(int), int);
+    input puts : (int, int);
+    let put_now = puts
+        - (puts | lift | delay((_, (_, (t))) -> ((t, 1) add)) | map((k, (v, _)) -> (k, v)));
+    let written = put_now | min;
+    let touched = written | map((k, _) -> (k, ()));
+    var before : (int, int);
+    let kept = before - (before | join(touched, (k, (v, ())) -> (k, v)));
+    output table = kept + written;
+    set before = table;
+"#;
+
+fn desc(columns: &[(&str, SqlScalarType, bool)]) -> RelationDesc {
+    let mut desc = RelationDesc::builder();
+    for (name, typ, nullable) in columns {
+        desc = desc.with_column(*name, typ.clone().nullable(*nullable));
+    }
+    desc.finish()
+}
+
+fn collection(columns: &[(&str, SqlScalarType, bool)]) -> Collection {
+    Collection {
+        shard: ShardId::new(),
+        desc: desc(columns),
+    }
+}
+
+async fn client() -> PersistClient {
+    let config = PersistConfig::new_for_tests();
+    let registry = mz_ore::metrics::MetricsRegistry::new();
+    let cache = PersistClientCache::new(config, &registry, |_, _| {
+        mz_persist_client::rpc::PubSubClientConnection::noop()
+    });
+    cache.open(PersistLocation::new_in_mem()).await.unwrap()
+}
+
+fn config(program: &str, collections: &[(&str, &Collection)]) -> Config {
+    Config {
+        program: program.into(),
+        collections: collections
+            .iter()
+            .map(|(label, collection)| (label.to_string(), (*collection).clone()))
+            .collect(),
+        events: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        lookups: BTreeSet::new(),
+        log: ShardId::new(),
+        state: ShardId::new(),
+        slack: 0,
+        clock: Clock::Host,
+        start: 0,
+    }
+}
+
+async fn hold(
+    client: &PersistClient,
+    shard: ShardId,
+    reader: &CriticalReaderId,
+) -> SinceHandle<SourceData, (), Timestamp, StorageDiff> {
+    let diagnostics = Diagnostics::for_tests();
+    client
+        .open_critical_since(shard, reader.clone(), Opaque::encode(&0u64), diagnostics)
+        .await
+        .unwrap()
+}
+
+/// Compacts everything that a restart may read as far as [`Config::start`] permits.
+async fn compact(client: &PersistClient, config: &Config, reader: &CriticalReaderId) {
+    let state = shard::state(config.state);
+    let mut uppers = vec![];
+    for target in config.outputs.values().chain([&state]) {
+        uppers.push(shard::appender(client, target).await.unwrap().upper());
+    }
+    let since = meet(uppers).map_or(u64::MAX, |upper| upper.saturating_sub(1));
+    let sources = config.collections.values().map(|source| source.shard);
+    for shard in sources.chain([config.log, config.state]) {
+        let mut hold = hold(client, shard, reader).await;
+        let opaque = hold.opaque().clone();
+        let since = shard::to_antichain(Some(since));
+        hold.compare_and_downgrade_since(&opaque, (&opaque, &since))
+            .await
+            .unwrap();
+    }
+}
+
+/// Every change to a shard, given a hold that has kept it readable from time zero.
+async fn history(client: &PersistClient, collection: &Collection) -> Vec<(String, u64, i64)> {
+    let upper = shard::appender(client, collection).await.unwrap().upper();
+    let mut subscribe = shard::reader(client, collection)
+        .await
+        .unwrap()
+        .subscribe(shard::to_antichain(Some(0)))
+        .await
+        .unwrap();
+    let mut updates = vec![];
+    let mut reached = Some(0);
+    while reached.is_some() && reached < upper {
+        for event in subscribe.fetch_next().await {
+            match event {
+                ListenEvent::Progress(progress) => reached = from_antichain(&progress),
+                ListenEvent::Updates(batch) => {
+                    for ((data, ()), time, diff) in batch {
+                        updates.push((row(data).unwrap().to_string(), u64::from(time), diff));
+                    }
+                }
+            }
+        }
+    }
+    consolidate_updates(&mut updates);
+    updates.sort_by_key(|(row, time, diff)| (*time, *diff, row.clone()));
+    updates
+}
+
+/// What a test program and its shards look like, for [`run`].
+struct Scenario {
+    program: &'static str,
+    events: (&'static str, Retention),
+    outputs: Vec<(&'static str, Collection)>,
+}
+
+fn claims() -> Scenario {
+    use SqlScalarType::*;
+    Scenario {
+        program: CLAIMS,
+        events: ("claims", Retention::Pulse),
+        outputs: vec![
+            (
+                "decisions",
+                collection(&[
+                    ("account", String, false),
+                    ("id", Int64, false),
+                    ("amount", Int32, false),
+                    ("accepted", Bool, false),
+                ]),
+            ),
+            (
+                "available",
+                collection(&[("account", String, false), ("amount", Int64, false)]),
+            ),
+        ],
+    }
+}
+
+fn upsert() -> Scenario {
+    use SqlScalarType::*;
+    Scenario {
+        program: UPSERT,
+        events: ("puts", Retention::Keep),
+        outputs: vec![(
+            "table",
+            collection(&[("key", Int64, false), ("value", Int64, false)]),
+        )],
+    }
+}
+
+/// Feeds a fixed schedule of events and collection changes, crashing once in every round if asked
+/// to, and returns the outputs' histories.
+async fn run(scenario: &Scenario, crash: Option<Crash>) -> Vec<Vec<(String, u64, i64)>> {
+    let client = client().await;
+    let limits = collection(&[
+        ("account", SqlScalarType::String, false),
+        ("limit", SqlScalarType::Int64, false),
+    ]);
+    let mut config = config(scenario.program, &[("limits", &limits)]);
+    let (label, retention) = scenario.events;
+    config.events.insert(label.into(), retention);
+    for (name, output) in &scenario.outputs {
+        config.outputs.insert(name.to_string(), output.clone());
+    }
+    let observer = CriticalReaderId::new();
+    for (_, output) in &scenario.outputs {
+        // Dropping the handle leaves the hold in place.
+        hold(&client, output.shard, &observer).await;
+    }
+
+    let limit =
+        |account: &str, limit: i64| Row::pack_slice(&[Datum::String(account), Datum::Int64(limit)]);
+    let mut writer = shard::appender(&client, &limits).await.unwrap();
+    let initial = vec![(limit("ann", 10), 0, 1), (limit("bo", 5), 0, 1)];
+    writer.append(initial, Some(10)).await.unwrap();
+
+    let reader = CriticalReaderId::new();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    for round in 1..12u64 {
+        let at = round * 10;
+        let row = match label {
+            "claims" => {
+                // Rounds 8 and up repeat earlier claims, which must have no effect.
+                let id = round % 7;
+                let account = ["ann", "bo", "nobody"][usize::try_from(id % 3).unwrap()];
+                let bytes: Vec<_> = account.bytes().map(|b| b.to_string()).collect();
+                let key = format!("tuple(list({}),{id})", bytes.join(","));
+                (key, id.to_string())
+            }
+            _ => ((round % 3).to_string(), round.to_string()),
+        };
+        let event = Event {
+            input: label.into(),
+            key: row.0,
+            val: row.1,
+            diff: 1,
+        };
+
+        host.crash = crash;
+        let mut committed = host.commit(vec![event.clone()], at).await;
+        let mut changes = vec![];
+        if round == 6 {
+            changes.push((limit("ann", 10), at + 5, -1));
+            changes.push((limit("ann", 20), at + 5, 1));
+        }
+        writer.append(changes, Some(at + 10)).await.unwrap();
+        if crash.is_some() {
+            if let Ok(time) = committed {
+                host.settle(time).await.expect_err("crash");
+            }
+            drop(host);
+            compact(&client, &config, &reader).await;
+            host = Host::start(&client, config.clone()).await.unwrap();
+            // Only a client whose event has an id may retry when it cannot tell whether the event
+            // is in the log.
+            if label == "claims" || matches!(crash, Some(Crash::BeforeLog)) {
+                if committed.is_err() {
+                    committed = host.commit(vec![event], at).await;
+                }
+            }
+        }
+        host.settle(committed.unwrap_or(at)).await.unwrap();
+        compact(&client, &config, &reader).await;
+    }
+    // Pass the last change to the collection, which is later than the last event.
+    host.settle(119).await.unwrap();
+
+    let mut histories = vec![];
+    for (_, output) in &scenario.outputs {
+        histories.push(history(&client, output).await);
+    }
+    histories
+}
+
+async fn check_crashes(scenario: fn() -> Scenario) {
+    let expected = run(&scenario(), None).await;
+    assert!(expected.iter().all(|history| !history.is_empty()));
+    let scenario = scenario();
+    let sinks = scenario.outputs.len() + 1;
+    let mut crashes = vec![Crash::BeforeLog, Crash::AfterLog];
+    crashes.extend((0..1 << sinks).map(Crash::Sinks));
+    for crash in crashes {
+        assert_eq!(run(&scenario, Some(crash)).await, expected, "{crash:?}");
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn feedback_survives_crashes() {
+    check_crashes(claims).await;
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn lift_and_delay_survive_crashes() {
+    check_crashes(upsert).await;
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn claims_are_decided_once() {
+    let scenario = claims();
+    let histories = run(&scenario, None).await;
+    let decisions: Vec<_> = histories[0]
+        .iter()
+        .map(|(row, time, diff)| (row.as_str(), *time, *diff))
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            ("(\"bo\", 1, 1, true)", 10, 1),
+            ("(\"nobody\", 2, 2, false)", 20, 1),
+            ("(\"ann\", 3, 3, true)", 30, 1),
+            ("(\"bo\", 4, 4, true)", 40, 1),
+            ("(\"nobody\", 5, 5, false)", 50, 1),
+            ("(\"ann\", 6, 6, true)", 60, 1),
+            ("(\"ann\", 0, 0, true)", 70, 1),
+        ]
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn joins_collections_with_nulls() {
+    use SqlScalarType::*;
+    let client = client().await;
+    let people = collection(&[("id", Int32, false), ("name", String, true)]);
+    let scores = collection(&[("id", Int16, false), ("score", Float64, false)]);
+    let joined = collection(&[
+        ("id", Int64, false),
+        ("name", String, true),
+        ("score", Float64, true),
+    ]);
+    let program = r#"
+        enum Score = Missing | Found float;
+        input people : (int, Option(List(int)));
+        input scores : (int, float);
+        let found = people | join(scores, (id, (name, score)) -> (id, (name, score inject Found)));
+        let missing = people - (people | join(scores, (id, (name, _)) -> (id, name)));
+        output joined = found + (missing | map((id, name) -> (id, (name, () inject Missing))));
+    "#;
+    let mut config = config(program, &[("people", &people), ("scores", &scores)]);
+    config.outputs.insert("joined".into(), joined.clone());
+    let person = |id, name| Row::pack_slice(&[Datum::Int32(id), name]);
+    let score = |id, score: f64| Row::pack_slice(&[Datum::Int16(id), Datum::from(score)]);
+    let mut people_writer = shard::appender(&client, &people).await.unwrap();
+    let mut scores_writer = shard::appender(&client, &scores).await.unwrap();
+
+    let rows = vec![
+        (person(1, Datum::String("żaba")), 0, 1),
+        (person(2, Datum::Null), 0, 1),
+    ];
+    people_writer.append(rows, Some(5)).await.unwrap();
+    scores_writer
+        .append(vec![(score(1, 0.5), 3, 1)], Some(5))
+        .await
+        .unwrap();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    host.settle(4).await.unwrap();
+    drop(host);
+
+    // Both inputs change while nothing runs, and one of them finishes.
+    people_writer
+        .append(vec![(person(2, Datum::Null), 7, -1)], None)
+        .await
+        .unwrap();
+    scores_writer
+        .append(
+            vec![(score(1, 0.5), 8, -1), (score(1, -2.0), 8, 1)],
+            Some(9),
+        )
+        .await
+        .unwrap();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    host.settle(8).await.unwrap();
+    let rows = shard::snapshot(&client, &joined, 8).await.unwrap();
+    let mut rows: Vec<_> = rows.iter().map(|(row, d)| (row.to_string(), *d)).collect();
+    differential_dataflow::consolidation::consolidate(&mut rows);
+    assert_eq!(rows, [("(1, \"żaba\", -2)".to_string(), 1)]);
+
+    scores_writer.append(vec![], None).await.unwrap();
+    host.settle(u64::MAX).await.unwrap();
+    assert_eq!(host.upper(), None);
+    let restarted = Host::start(&client, config).await;
+    assert!(matches!(restarted, Err(HostError::Finished)));
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn second_host_fences_first() {
+    let client = client().await;
+    let program = "input x : (int, int); output y = x;";
+    let mut config = config(program, &[]);
+    config.events.insert("x".into(), Retention::Keep);
+    let y = collection(&[
+        ("a", SqlScalarType::Int64, false),
+        ("b", SqlScalarType::Int64, false),
+    ]);
+    config.outputs.insert("y".into(), y);
+    let event = |key: &str| Event {
+        input: "x".into(),
+        key: key.into(),
+        val: "0".into(),
+        diff: 1,
+    };
+    let mut first = Host::start(&client, config.clone()).await.unwrap();
+    let mut second = Host::start(&client, config).await.unwrap();
+    let invalid = second.commit(vec![event("oops")], 1).await;
+    assert!(matches!(invalid, Err(HostError::InvalidEvent(_))));
+    let time = second.commit(vec![event("1")], 1).await.unwrap();
+    let fenced = first.commit(vec![event("2")], 1).await;
+    assert!(matches!(fenced, Err(HostError::Fenced { .. })));
+    second.settle(time).await.unwrap();
+}
+
+/// Programs that remember times in different ways. Each reads `x` and `y` and writes `out`.
+const TIMED: &[(&str, &str)] = &[
+    (
+        "when rows arrived",
+        "output out = x | lift | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add));",
+    ),
+    (
+        "timers",
+        "output out = x | lift
+            | delay((_, (v, (t))) -> ((t, (v, 7) mul) add)) | map((k, (v, _)) -> (k, v));",
+    ),
+    (
+        "timers that outlive their row",
+        "let edge = x - (x | lift | delay((_, (_, (t))) -> ((t, 1) add)) | map((k, (v, _)) -> (k, v)));
+         output out = edge | lift
+            | delay((_, (v, (t))) -> ((t, (v, 25) mul) add)) | lift
+            | map((k, ((v, (a)), (b))) -> (k, (a, (b, 1000) mul) add));",
+    ),
+    (
+        "one row to many times",
+        "output out = x | join_function((k, v) ->
+            (((k, v), (0), 1) enlist, ((k, (v, 100) add), ((v, 30) mul), -2) enlist) append);",
+    ),
+    (
+        "timed input to a join and a reduction",
+        "let at = x | lift | map((k, (_, (t))) -> (k, t));
+         let latest = at | map((k, t) -> (k, t neg)) | min;
+         output out = y | join(latest, (_, (v, t)) -> (v, t neg));",
+    ),
+    (
+        "delta join",
+        "let fwd = x | lift | half_join(y, 0);
+         let rev = y | lift | half_join(x, 1, (k, ((b, a), t)) -> (k, ((a, b), t)));
+         output out = fwd + rev | delay((_, (_, t)) -> t)
+            | map((k, ((a, b), _)) -> (k, ((a, 100) mul, b) add));",
+    ),
+    (
+        "join against the past",
+        "output out = x | lift | half_join(y, 1, (k, ((a, b), (t))) -> (k, (((a, b) add, 1000) mul, t) add));",
+    ),
+    (
+        "feedback in a region",
+        "let r = region {
+            var seen : (int, int);
+            let known = seen | map((k, _) -> (k, ()));
+            let fresh = x - (x | join(known, (k, (v, ())) -> (k, v))) | min;
+            let next = seen + fresh;
+            set seen = next;
+         };
+         output out = r::next;",
+    ),
+    (
+        "feedback through lift",
+        "var log : (int, int);
+         let now = x | lift | map((_, (v, (t))) -> (t, v));
+         let next = log + now | distinct;
+         set log = next;
+         output out = next;",
+    ),
+    (
+        "feedback of rows that are not pairs",
+        "var seen : (int, int, int);
+         let next = seen + (x | lift | map((k, (v, (t))) -> (k, v, t))) | distinct;
+         set seen = next;
+         output out = next | map((k, v, t) -> (k, ((v, 1000) mul, t) add));",
+    ),
+    (
+        "feedback with product diffs",
+        "var sums : int;
+         let next = sums + (x | map((k, v) -> (k, (v, 1))) | scale);
+         set sums = next;
+         output out = next | count | map((k, (a, b)) -> (k, ((a, 1000) mul, b) add));",
+    ),
+    (
+        "lift of product diffs",
+        "let sums = x | map((k, v) -> ((k, ()), (v, 1))) | scale | lift | map((k, (_, (t))) -> (k, t));
+         output out = sums | count
+            | map(((k, t), (a, b)) -> (k, (((a, 100) mul, b) add, (t, 10000) mul) add));",
+    ),
+    (
+        "lift in a loop",
+        "let r = loop {
+            var reach : (int, int);
+            let step = reach | join(x, (_, (from, to)) -> (to, from));
+            let next = (x | map((k, _) -> (k, k))) + step | distinct;
+            set reach = next;
+            let timed = next | lift | map((to, (from, (t, n))) -> ((to, from), ((t, 100) mul, n) add));
+            let first = timed | min;
+         };
+         output out = r::first | map(((to, from), at) -> (((to, 100) mul, from) add, at));",
+    ),
+    (
+        "rounds of a reduction in a loop",
+        "let r = loop {
+            var reach : (int, int);
+            let step = reach | join(x, (_, (from, to)) -> (to, from));
+            let next = (x | map((k, _) -> (k, k))) + step | distinct;
+            set reach = next;
+            let timed = next | lift | map((to, (from, (t, n))) -> (to, (n neg, t, from)));
+            let last = timed | min | lift | map((to, ((a, t, from), (u, n))) -> (to, (((a, 100) mul, n) add, u)));
+         };
+         output out = r::last | map((to, (a, u)) -> (to, (a, (u, 10000) mul) add));",
+    ),
+    (
+        "delay in a loop",
+        "let r = loop {
+            var reach : (int, int);
+            let held = x | delay((k, _) -> (0, k));
+            let later = y | delay((k, v) -> ((v, 20) mul, k));
+            let step = reach | join(x, (_, (from, to)) -> (to, from));
+            let next = held + later + step | distinct;
+            set reach = next;
+         };
+         output out = r::next;",
+    ),
+    (
+        "timed rows into and out of a loop",
+        "let at = x | lift | map((k, (v, (t))) -> (k, (v, (t, 3) rem) add));
+         let r = loop {
+            var reach : (int, int);
+            let next = at + (reach | join(y, (_, (a, to)) -> (to, a))) | min;
+            set reach = next;
+            let raw = next | lift | map((k, (a, (t, n))) -> (k, (((a, 100) mul, n) add, (t, 10000) mul) add));
+         };
+         output out = r::raw;",
+    ),
+];
+
+/// Runs a [`TIMED`] program on a pseudorandom schedule and returns the history of `out` and the
+/// number of rows it needed to restart. The program restarts after every round if asked to.
+async fn run_timed(program: &str, restart: bool) -> (Vec<(String, u64, i64)>, usize) {
+    let client = client().await;
+    let program = format!("input x : (int, int); input y : (int, int); {program}");
+    let mut config = config(&program, &[]);
+    for input in ["x", "y"] {
+        config.events.insert(input.into(), Retention::Keep);
+    }
+    let out = collection(&[
+        ("a", SqlScalarType::Int64, false),
+        ("b", SqlScalarType::Int64, false),
+    ]);
+    config.outputs.insert("out".into(), out.clone());
+    // Dropping the handle leaves the hold in place.
+    hold(&client, out.shard, &CriticalReaderId::new()).await;
+    let reader = CriticalReaderId::new();
+
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    let mut random = 7u64;
+    let mut next = |n: u64| {
+        random = random
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (random >> 33) % n
+    };
+    let mut present: Vec<Event> = vec![];
+    for round in 1..=30u64 {
+        let mut events = vec![];
+        for _ in 0..=next(2) {
+            if present.len() > 6 || (!present.is_empty() && next(3) == 0) {
+                let index = usize::try_from(next(u64::try_from(present.len()).unwrap())).unwrap();
+                let mut event = present.remove(index);
+                event.diff = -1;
+                events.push(event);
+            } else {
+                let event = Event {
+                    input: ["x", "y"][usize::try_from(next(2)).unwrap()].into(),
+                    key: next(4).to_string(),
+                    val: (1 + next(4)).to_string(),
+                    diff: 1,
+                };
+                present.push(event.clone());
+                events.push(event);
+            }
+        }
+        let time = host.commit(events, round * 5).await.unwrap();
+        host.settle(time).await.unwrap();
+        if restart {
+            drop(host);
+            compact(&client, &config, &reader).await;
+            host = Host::start(&client, config.clone()).await.unwrap();
+        }
+    }
+    host.advance(400).await.unwrap();
+    host.settle(399).await.unwrap();
+    let state = shard::state(config.state);
+    let mut rows = shard::snapshot(&client, &state, 399).await.unwrap();
+    differential_dataflow::consolidation::consolidate(&mut rows);
+    (history(&client, &out).await, rows.len())
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn timed_programs_survive_restarts() {
+    let checks = TIMED.iter().map(|(name, program)| {
+        mz_ore::task::spawn(|| *name, async move {
+            let (expected, _) = run_timed(program, false).await;
+            assert!(expected.len() >= 4, "{name}: {expected:?}");
+            let (found, _) = run_timed(program, true).await;
+            (expected != found).then(|| format!("{name}: {expected:?}, but restarted: {found:?}"))
+        })
+    });
+    let failed: Vec<_> = join_all(checks).await.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The state holds what is still to come, and not what has been.
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn state_does_not_grow_with_history() {
+    let edges = "output out = x
+        - (x | lift | delay((_, (_, (t))) -> ((t, 1) add)) | map((k, (v, _)) -> (k, v)));";
+    let (_, rows) = run_timed(edges, true).await;
+    // At most the rows of `x` that are present.
+    assert!(rows <= 8, "{rows}");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn program_is_installed_once() {
+    let client = client().await;
+    let log = ShardId::new();
+    assert_eq!(installed(&client, log).await.unwrap(), None);
+    install(&client, log, 7, "first".into()).await.unwrap();
+    install(&client, log, 7, "second".into()).await.unwrap_err();
+    assert_eq!(installed(&client, log).await.unwrap().unwrap(), "first");
+
+    // Events follow the manifest and leave it in place.
+    let mut config = config("input x : (int, int); output y = x;", &[]);
+    config.log = log;
+    config.start = 7;
+    config.events.insert("x".into(), Retention::Keep);
+    let y = collection(&[
+        ("a", SqlScalarType::Int64, false),
+        ("b", SqlScalarType::Int64, false),
+    ]);
+    config.outputs.insert("y".into(), y.clone());
+    let event = Event {
+        input: "x".into(),
+        key: "1".into(),
+        val: "2".into(),
+        diff: 1,
+    };
+    for _ in 0..2 {
+        let mut host = Host::start(&client, config.clone()).await.unwrap();
+        let time = host.commit(vec![event.clone()], 0).await.unwrap();
+        assert!(time > 7);
+        host.settle(time).await.unwrap();
+        compact(&client, &config, &CriticalReaderId::new()).await;
+        let rows = shard::snapshot(&client, &y, time).await.unwrap();
+        assert!(rows.iter().map(|(_, diff)| diff).sum::<i64>() > 0);
+    }
+    assert_eq!(installed(&client, log).await.unwrap().unwrap(), "first");
+}
+
+#[mz_ore::test]
+fn syntax_errors_are_errors() {
+    program::prepare("input x (int", None).unwrap_err();
+}
+
+/// A claims host with its changes stream, after claims at some times.
+async fn followed() -> (Host, changes::Reader, impl Sized) {
+    let client = client().await;
+    let mut config = config(CLAIMS, &[]);
+    config.events = BTreeMap::from([
+        ("claims".into(), Retention::Pulse),
+        ("limits".into(), Retention::Keep),
+    ]);
+    config.outputs = BTreeMap::from([
+        (
+            "decisions".into(),
+            collection(&[
+                ("account", SqlScalarType::String, false),
+                ("id", SqlScalarType::Int64, false),
+                ("amount", SqlScalarType::Int64, false),
+                ("accepted", SqlScalarType::Bool, false),
+            ]),
+        ),
+        (
+            "available".into(),
+            collection(&[
+                ("account", SqlScalarType::String, false),
+                ("amount", SqlScalarType::Int64, false),
+            ]),
+        ),
+    ]);
+    config.lookups = BTreeSet::from(["available".into()]);
+    let manifest = Manifest {
+        program: config.program.clone(),
+        events: config.events.clone(),
+        ..Default::default()
+    };
+    // Materialize decides how much history stays, and here this does.
+    let mut history = vec![];
+    for output in config.outputs.values() {
+        history.push(shard::reader(&client, output).await.unwrap());
+    }
+    let outputs = config.outputs.clone();
+    let outputs = changes::Reader::new(
+        client.clone(),
+        &manifest,
+        BTreeMap::new(),
+        outputs,
+        config.log,
+    )
+    .unwrap();
+    let mut host = Host::start(&client, config).await.unwrap();
+    for (input, key, val, at) in [
+        ("limits", "list(97)", "10", 1),
+        ("claims", "tuple(list(97),1)", "4", 5),
+        ("claims", "tuple(list(97),2)", "3", 9),
+    ] {
+        let event = Event {
+            input: input.into(),
+            key: key.into(),
+            val: val.into(),
+            diff: 1,
+        };
+        assert_eq!(host.commit(vec![event], at).await.unwrap(), at);
+        host.settle(at).await.unwrap();
+    }
+    // Completes the time at which the last claim's amount is taken off.
+    host.commit(vec![], 10).await.unwrap();
+    host.settle(10).await.unwrap();
+    (host, outputs, history)
+}
+
+/// The changes to `available` that `cuts` completes before `until`.
+async fn available(outputs: &changes::Reader, from: Option<u64>) -> Vec<(u64, String, i64)> {
+    use futures::StreamExt;
+    let names = ["decisions".to_string(), "available".to_string()];
+    let mut cuts = outputs
+        .follow(changes::Side::Outputs, &names, from)
+        .await
+        .unwrap();
+    let mut changes = vec![];
+    let mut seen = Some(0);
+    while seen < Some(11) {
+        let cut = cuts.next().await.unwrap().unwrap();
+        for change in cut.changes.values().flatten() {
+            assert!(Some(change.time) >= seen, "a cut before {seen:?} was final");
+            assert!(Some(change.time) < cut.upper);
+        }
+        seen = cut.upper;
+        let available = cut.changes.get("available").into_iter().flatten();
+        changes.extend(available.map(|c| (c.time, c.val.clone(), c.diff)));
+    }
+    changes
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn changes_start_from_contents_or_a_time() {
+    let (_host, outputs, _history) = followed().await;
+    let owned = |changes: &[(u64, &str, i64)]| -> Vec<_> {
+        let changes = changes.iter();
+        changes.map(|(t, v, d)| (*t, v.to_string(), *d)).collect()
+    };
+    // A claim's amount is taken off at the time after it.
+    let last = [(10, "3", 1), (10, "6", -1)];
+    assert_eq!(available(&outputs, None).await, owned(&[(10, "3", 1)]));
+    assert_eq!(available(&outputs, Some(10)).await, owned(&last));
+    let middle = [(6, "10", -1), (6, "6", 1)];
+    assert_eq!(
+        available(&outputs, Some(2)).await,
+        owned(&[&middle[..], &last[..]].concat())
+    );
+    let first = [(1, "10", 1)];
+    assert_eq!(
+        available(&outputs, Some(0)).await,
+        owned(&[&first[..], &middle[..], &last[..]].concat())
+    );
+    let unknown = outputs
+        .follow(changes::Side::Outputs, &["nothing".into()], None)
+        .await;
+    assert!(matches!(unknown, Err(HostError::InvalidRead(_))));
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn lookups_read_held_times() {
+    let (mut host, _outputs, _history) = followed().await;
+    let find = async |host: &Host, output: &str, key: &str, at| {
+        let found = host.lookup(output.into(), key.into(), at).await?;
+        Ok::<_, HostError>(
+            found
+                .into_iter()
+                .map(|f| (f.val, f.diff))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let one = |val: &str| vec![(val.to_string(), 1)];
+    for (at, val) in [(1, "10"), (5, "10"), (6, "6"), (9, "6"), (10, "3")] {
+        let found = find(&host, "available", "list(97)", at).await.unwrap();
+        assert_eq!(found, one(val), "at {at}");
+    }
+    assert_eq!(find(&host, "available", "list(98)", 9).await.unwrap(), []);
+    let early = find(&host, "available", "list(97)", 11).await;
+    assert!(matches!(early, Err(HostError::TooNew)), "{early:?}");
+    for (output, key) in [("decisions", "tuple(list(97),1)"), ("available", "list(")] {
+        let invalid = find(&host, output, key, 9).await;
+        assert!(
+            matches!(invalid, Err(HostError::InvalidRead(_))),
+            "{invalid:?}"
+        );
+    }
+
+    host.trim(6).await.unwrap();
+    // Going back is not an error, and changes nothing.
+    host.trim(3).await.unwrap();
+    let late = find(&host, "available", "list(97)", 5).await;
+    assert!(matches!(late, Err(HostError::TooOld(6))), "{late:?}");
+    let found = find(&host, "available", "list(97)", 6).await.unwrap();
+    assert_eq!(found, one("6"));
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn events_can_have_consecutive_times() {
+    let (mut host, outputs, _history) = followed().await;
+    let claim = |id: u64| Event {
+        input: "claims".into(),
+        key: format!("tuple(list(97),{id})"),
+        val: "1".into(),
+        diff: 1,
+    };
+    for (id, at) in [(3, 20), (4, 21)] {
+        assert_eq!(host.commit(vec![claim(id)], at).await.unwrap(), at);
+    }
+    host.settle(22).await.unwrap_err();
+    assert_eq!(host.committed().unwrap(), 21);
+    host.commit(vec![], 22).await.unwrap();
+    assert_eq!(host.committed().unwrap(), 22);
+    host.settle(22).await.unwrap();
+    let found = host.lookup("available".into(), "list(97)".into(), 22).await;
+    // Every claim counted once, so every pulse ended.
+    assert_eq!(found.unwrap()[0].val, "1");
+    let kept = outputs.kept().await.unwrap();
+    assert_eq!(kept.at, 22);
+    let inputs: Vec<_> = kept.events.iter().map(|e| (&*e.input, e.diff)).collect();
+    assert_eq!(inputs, [("limits", 1)]);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn client_responds_at_the_time_of_a_change() {
+    use futures::StreamExt;
+    let client = client().await;
+    let limits = collection(&[
+        ("account", SqlScalarType::String, false),
+        ("limit", SqlScalarType::Int64, false),
+    ]);
+    let Scenario {
+        program, outputs, ..
+    } = claims();
+    let mut config = config(program, &[("limits", &limits)]);
+    config.clock = Clock::Events;
+    config.events = BTreeMap::from([("claims".into(), Retention::Pulse)]);
+    config.outputs = outputs
+        .into_iter()
+        .map(|(name, output)| (name.to_string(), output))
+        .collect();
+    let manifest = Manifest {
+        program: program.into(),
+        events: config.events.clone(),
+        clock: Clock::Events,
+        ..Default::default()
+    };
+    let reader = changes::Reader::new(
+        client.clone(),
+        &manifest,
+        config.collections.clone(),
+        config.outputs.clone(),
+        config.log,
+    )
+    .unwrap();
+    let decisions = config.outputs["decisions"].clone();
+    let _history = shard::reader(&client, &decisions).await.unwrap();
+
+    let mut writer = shard::appender(&client, &limits).await.unwrap();
+    let limit = |n| Row::pack_slice(&[Datum::String("a"), Datum::Int64(n)]);
+    writer.append(vec![], Some(5)).await.unwrap();
+    let mut host = Host::start(&client, config).await.unwrap();
+    let mut cuts = reader
+        .follow(changes::Side::Inputs, &["limits".into()], None)
+        .await
+        .unwrap();
+    // The change that lets the claim through is at 7, and nothing says so but the stream.
+    let updates = vec![(limit(10), 7, 1)];
+    writer.append(updates, Some(20)).await.unwrap();
+    let time = loop {
+        let cut = cuts.next().await.unwrap().unwrap();
+        if let Some(changes) = cut.changes.get("limits") {
+            assert_eq!(cut.upper, Some(20));
+            assert_eq!(changes[0].key, "list(97)");
+            break changes[0].time;
+        }
+    };
+    while host.collections["limits"] != Some(20) {
+        host.changed().await.unwrap();
+        host.step().await.unwrap();
+    }
+    assert!(host.upper() <= Some(1), "time passed without the client");
+
+    let claim = Event {
+        input: "claims".into(),
+        key: "tuple(list(97),1)".into(),
+        val: "4".into(),
+        diff: 1,
+    };
+    assert_eq!(host.commit(vec![claim], time).await.unwrap(), time);
+    host.settle(time).await.unwrap();
+    assert_eq!(host.upper(), Some(time + 1));
+    let decided = history(&client, &decisions).await;
+    let accepted = Row::pack_slice(&[
+        Datum::String("a"),
+        Datum::Int64(1),
+        Datum::Int32(4),
+        Datum::True,
+    ]);
+    assert_eq!(decided, [(accepted.to_string(), 7, 1)]);
+}

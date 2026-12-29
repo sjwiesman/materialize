@@ -401,6 +401,8 @@ pub(crate) async fn initialize(
             ObjectType::Source => mz_audit_log::ObjectType::Source,
             ObjectType::Sink => mz_audit_log::ObjectType::Sink,
             ObjectType::MetricSink => mz_audit_log::ObjectType::MetricSink,
+            ObjectType::DdirRuntime => mz_audit_log::ObjectType::DdirRuntime,
+            ObjectType::Container => mz_audit_log::ObjectType::Container,
             ObjectType::Index => mz_audit_log::ObjectType::Index,
             ObjectType::Type => mz_audit_log::ObjectType::Type,
             ObjectType::Role => mz_audit_log::ObjectType::Role,

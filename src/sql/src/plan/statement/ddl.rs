@@ -60,33 +60,35 @@ use mz_sql_parser::ast::{
     ClusterAlterOptionValue, ClusterAlterUntilReadyOption, ClusterAlterUntilReadyOptionName,
     ClusterAutoScalingStrategyOptionValue, ClusterFeature, ClusterFeatureName, ClusterOption,
     ClusterOptionName, ClusterScheduleOptionValue, ColumnDef, ColumnOption, CommentObjectType,
-    CommentStatement, ConnectionOption, ConnectionOptionName, CreateClusterReplicaStatement,
-    CreateClusterStatement, CreateConnectionOption, CreateConnectionOptionName,
-    CreateConnectionStatement, CreateConnectionType, CreateDatabaseStatement, CreateIndexStatement,
-    CreateMaterializedViewStatement, CreateMetricSinkOption, CreateMetricSinkOptionName,
-    CreateMetricSinkStatement, CreateNetworkPolicyStatement, CreateRoleStatement,
-    CreateSchemaStatement, CreateSecretStatement, CreateSinkConnection, CreateSinkOption,
-    CreateSinkOptionName, CreateSinkStatement, CreateSourceConnection, CreateSourceOption,
-    CreateSourceOptionName, CreateSourceStatement, CreateSubsourceOption,
-    CreateSubsourceOptionName, CreateSubsourceStatement, CreateTableFromSourceStatement,
-    CreateTableStatement, CreateTypeAs, CreateTypeListOption, CreateTypeListOptionName,
-    CreateTypeMapOption, CreateTypeMapOptionName, CreateTypeStatement, CreateViewStatement,
-    CreateWebhookSourceStatement, CsrConfigOption, CsrConfigOptionName, CsrConnection,
-    CsrConnectionAvro, CsrConnectionProtobuf, CsrSeedProtobuf, CsvColumns, DeferredItemName,
-    DocOnIdentifier, DocOnSchema, DropObjectsStatement, DropOwnedStatement, Expr, Format,
-    FormatSpecifier, GlueAvroOption, GlueAvroOptionName, IcebergSinkConfigOption, Ident,
-    IfExistsBehavior, IndexOption, IndexOptionName, KafkaSinkConfigOption, KeyConstraint,
-    LoadGeneratorOption, LoadGeneratorOptionName, MaterializedViewOption,
-    MaterializedViewOptionName, MySqlConfigOption, MySqlConfigOptionName, NetworkPolicyOption,
-    NetworkPolicyOptionName, NetworkPolicyRuleDefinition, NetworkPolicyRuleOption,
-    NetworkPolicyRuleOptionName, OnHydrationOptionValue, PgConfigOption, PgConfigOptionName,
-    PostgresSinkConfigOption, ProtobufSchema, QualifiedReplica, RefreshAtOptionValue,
-    RefreshEveryOptionValue, RefreshOptionValue, ReplicaDefinition, ReplicaOption,
-    ReplicaOptionName, RoleAttribute, SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata,
-    SqlServerConfigOption, SqlServerConfigOptionName, Statement, TableConstraint,
-    TableFromSourceColumns, TableFromSourceOption, TableFromSourceOptionName, TableOption,
-    TableOptionName, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
-    UnresolvedSchemaName, Value, ViewDefinition, WithOptionValue,
+    CommentStatement, ConnectionOption, ConnectionOptionName, ContainerOption, ContainerOptionName,
+    CreateClusterReplicaStatement, CreateClusterStatement, CreateConnectionOption,
+    CreateConnectionOptionName, CreateConnectionStatement, CreateConnectionType,
+    CreateContainerStatement, CreateDatabaseStatement, CreateDdirRuntimeStatement,
+    CreateIndexStatement, CreateMaterializedViewStatement, CreateMetricSinkOption,
+    CreateMetricSinkOptionName, CreateMetricSinkStatement, CreateNetworkPolicyStatement,
+    CreateRoleStatement, CreateSchemaStatement, CreateSecretStatement, CreateSinkConnection,
+    CreateSinkOption, CreateSinkOptionName, CreateSinkStatement, CreateSourceConnection,
+    CreateSourceOption, CreateSourceOptionName, CreateSourceStatement, CreateSubsourceOption,
+    CreateSubsourceOptionName, CreateSubsourceStatement, CreateTableFromDdirRuntimeStatement,
+    CreateTableFromSourceStatement, CreateTableStatement, CreateTypeAs, CreateTypeListOption,
+    CreateTypeListOptionName, CreateTypeMapOption, CreateTypeMapOptionName, CreateTypeStatement,
+    CreateViewStatement, CreateWebhookSourceStatement, CsrConfigOption, CsrConfigOptionName,
+    CsrConnection, CsrConnectionAvro, CsrConnectionProtobuf, CsrSeedProtobuf, CsvColumns,
+    DdirRuntimeOption, DdirRuntimeOptionName, DeferredItemName, DocOnIdentifier, DocOnSchema,
+    DropObjectsStatement, DropOwnedStatement, Expr, Format, FormatSpecifier, GlueAvroOption,
+    GlueAvroOptionName, IcebergSinkConfigOption, Ident, IfExistsBehavior, IndexOption,
+    IndexOptionName, KafkaSinkConfigOption, KeyConstraint, LoadGeneratorOption,
+    LoadGeneratorOptionName, MaterializedViewOption, MaterializedViewOptionName, MySqlConfigOption,
+    MySqlConfigOptionName, NetworkPolicyOption, NetworkPolicyOptionName,
+    NetworkPolicyRuleDefinition, NetworkPolicyRuleOption, NetworkPolicyRuleOptionName,
+    OnHydrationOptionValue, PgConfigOption, PgConfigOptionName, PostgresSinkConfigOption,
+    ProtobufSchema, QualifiedReplica, RefreshAtOptionValue, RefreshEveryOptionValue,
+    RefreshOptionValue, ReplicaDefinition, ReplicaOption, ReplicaOptionName, RoleAttribute,
+    SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata, SqlServerConfigOption,
+    SqlServerConfigOptionName, Statement, TableConstraint, TableFromSourceColumns,
+    TableFromSourceOption, TableFromSourceOptionName, TableOption, TableOptionName,
+    UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName, UnresolvedSchemaName, Value,
+    ViewDefinition, WithOptionValue,
 };
 use mz_sql_parser::ast::{
     AlterQueryPolicyStatement, CreateQueryPolicyStatement, QueryPolicyOption,
@@ -141,9 +143,10 @@ use crate::catalog::{
 use crate::iceberg::IcebergSinkConfigOptionExtracted;
 use crate::kafka_util::{KafkaSinkConfigOptionExtracted, KafkaSourceConfigOptionExtracted};
 use crate::names::{
-    Aug, CommentObjectId, DatabaseId, DependencyIds, ObjectId, PartialItemName, QualifiedItemName,
-    ResolvedClusterName, ResolvedColumnReference, ResolvedDataType, ResolvedDatabaseSpecifier,
-    ResolvedItemName, ResolvedNetworkPolicyName, SchemaSpecifier, SystemObjectId,
+    Aug, CommentObjectId, DatabaseId, DependencyIds, ItemQualifiers, ObjectId, PartialItemName,
+    QualifiedItemName, ResolvedClusterName, ResolvedColumnReference, ResolvedDataType,
+    ResolvedDatabaseSpecifier, ResolvedIds, ResolvedItemName, ResolvedNetworkPolicyName,
+    SchemaSpecifier, SystemObjectId,
 };
 use crate::normalize::{self, ident};
 use crate::plan::error::PlanError;
@@ -163,12 +166,13 @@ use crate::plan::{
     AlterSchemaSwapPlan, AlterSecretPlan, AlterSetClusterPlan, AlterSinkPlan,
     AlterSourceTimestampIntervalPlan, AlterSystemResetAllPlan, AlterSystemResetPlan,
     AlterSystemSetPlan, AlterTablePlan, AutoScalingStrategy, ClusterSchedule, CommentPlan,
-    ComputeReplicaConfig, ComputeReplicaIntrospectionConfig, ConnectionDetails,
+    ComputeReplicaConfig, ComputeReplicaIntrospectionConfig, ConnectionDetails, Container,
     CreateClusterManagedPlan, CreateClusterPlan, CreateClusterReplicaPlan,
-    CreateClusterUnmanagedPlan, CreateClusterVariant, CreateConnectionPlan, CreateDatabasePlan,
-    CreateIndexPlan, CreateMaterializedViewPlan, CreateMetricSinkPlan, CreateNetworkPolicyPlan,
-    CreateRolePlan, CreateSchemaPlan, CreateSecretPlan, CreateSinkPlan, CreateSourcePlan,
-    CreateTablePlan, CreateTypePlan, CreateViewPlan, DataSourceDesc, DropObjectsPlan,
+    CreateClusterUnmanagedPlan, CreateClusterVariant, CreateConnectionPlan, CreateContainerPlan,
+    CreateDatabasePlan, CreateDdirRuntimePlan, CreateIndexPlan, CreateMaterializedViewPlan,
+    CreateMetricSinkPlan, CreateNetworkPolicyPlan, CreateRolePlan, CreateSchemaPlan,
+    CreateSecretPlan, CreateSinkPlan, CreateSourcePlan, CreateTablePlan, CreateTypePlan,
+    CreateViewPlan, DataSourceDesc, DdirRuntime, DdirRuntimeCollection, DropObjectsPlan,
     DropOwnedPlan, HirRelationExpr, Index, MaterializedView, MetricSink, NetworkPolicyRule,
     NetworkPolicyRuleAction, NetworkPolicyRuleDirection, OnHydration, Plan, PlanClusterOption,
     PlanNotice, PolicyAddress, QueryContext, ReplicaConfig, Secret, Sink, Source, Table,
@@ -3382,7 +3386,8 @@ fn plan_sink(
                     });
                 }
             }
-            Sink | MetricSink | View | Index | Type | Func | Secret | Connection => {
+            Sink | MetricSink | DdirRuntime | Container | View | Index | Type | Func | Secret
+            | Connection => {
                 let name = scx.catalog.minimal_qualification(from.name());
                 return Err(PlanError::InvalidSinkFrom {
                     name: name.to_string(),
@@ -4546,6 +4551,319 @@ pub fn plan_create_metric_sink(
     }))
 }
 
+pub fn describe_create_ddir_runtime(
+    _: &StatementContext,
+    _: CreateDdirRuntimeStatement<Aug>,
+) -> Result<StatementDesc, PlanError> {
+    Ok(StatementDesc::new(None))
+}
+
+generate_extracted_config!(DdirRuntimeOption, (Size, String));
+
+/// Checks that DDIR has a counterpart for each column's type.
+fn validate_ddir_columns(desc: &RelationDesc) -> Result<(), PlanError> {
+    for (name, typ) in desc.iter() {
+        match typ.scalar_type {
+            SqlScalarType::Bool
+            | SqlScalarType::Int16
+            | SqlScalarType::Int32
+            | SqlScalarType::Int64
+            | SqlScalarType::Float64
+            | SqlScalarType::String
+            | SqlScalarType::Bytes => (),
+            _ => sql_bail!(
+                "column {} has type {}, which DDIR programs do not support",
+                name.quoted(),
+                mz_pgrepr::Type::from(&typ.scalar_type).name(),
+            ),
+        }
+    }
+    Ok(())
+}
+
+pub fn plan_create_ddir_runtime(
+    scx: &StatementContext,
+    mut stmt: CreateDdirRuntimeStatement<Aug>,
+) -> Result<Plan, PlanError> {
+    scx.require_feature_flag(&vars::ENABLE_DDIR_RUNTIME)?;
+
+    let if_not_exists = stmt.if_not_exists;
+    let DdirRuntimeOptionExtracted { size, seen: _ } = stmt.options.clone().try_into()?;
+    let Some(size) = size else {
+        sql_bail!("CREATE DDIR RUNTIME requires a SIZE option");
+    };
+    let name = scx.allocate_qualified_name(normalize::unresolved_item_name(stmt.name.clone())?)?;
+    let full_name = scx.catalog.resolve_full_name(&name);
+    let partial_name = PartialItemName::from(full_name.clone());
+    if let (false, Ok(item)) = (if_not_exists, scx.catalog.resolve_item(&partial_name)) {
+        return Err(PlanError::ItemAlreadyExists {
+            name: full_name.to_string(),
+            item_type: item.item_type(),
+        });
+    }
+
+    let mut inputs = BTreeMap::new();
+    for input in &stmt.inputs {
+        let item = scx.get_item_by_resolved_name(&input.from)?;
+        let item_name = scx.catalog.minimal_qualification(item.name());
+        match item.item_type() {
+            CatalogItemType::MaterializedView | CatalogItemType::Source => (),
+            // A writable table's shard alone does not tell which of its times are complete.
+            CatalogItemType::Table if item.writable_table_details().is_none() => (),
+            CatalogItemType::Table => sql_bail!(
+                "DDIR runtimes cannot read table {item_name} directly, use a materialized view of it"
+            ),
+            typ => sql_bail!("DDIR runtimes cannot read {item_name} because it is a {typ}"),
+        }
+        let desc = item
+            .relation_desc()
+            .ok_or_else(|| sql_err!("{item_name} has no columns"))?;
+        validate_ddir_columns(&desc)?;
+        let label = normalize::ident(input.label.clone());
+        if inputs.insert(label.clone(), item.global_id()).is_some() {
+            sql_bail!("input {} specified more than once", label.quoted());
+        }
+    }
+
+    let schema = scx.resolve_schema(stmt.output_schema.clone())?;
+    let output_schema = ItemQualifiers {
+        database_spec: schema.database().clone(),
+        schema_spec: schema.id().clone(),
+    };
+    if schema.id().is_temporary() || schema.id().is_system() {
+        sql_bail!(
+            "DDIR runtimes cannot write to schema {}",
+            stmt.output_schema
+        );
+    }
+    let schema_name = scx.catalog.resolve_full_schema_name(schema.name());
+    stmt.output_schema = UnresolvedSchemaName(
+        [schema_name.database.to_string(), schema_name.schema]
+            .into_iter()
+            .map(Ident::new)
+            .collect::<Result<_, _>>()?,
+    );
+
+    let create_sql = normalize::create_statement(scx, Statement::CreateDdirRuntime(stmt))?;
+    Ok(Plan::CreateDdirRuntime(CreateDdirRuntimePlan {
+        name,
+        runtime: DdirRuntime {
+            create_sql,
+            inputs,
+            size,
+            output_schema,
+        },
+        if_not_exists,
+    }))
+}
+
+pub fn describe_create_container(
+    _: &StatementContext,
+    _: CreateContainerStatement<Aug>,
+) -> Result<StatementDesc, PlanError> {
+    Ok(StatementDesc::new(None))
+}
+
+generate_extracted_config!(ContainerOption, (Size, String));
+
+pub fn plan_create_container(
+    scx: &StatementContext,
+    stmt: CreateContainerStatement<Aug>,
+) -> Result<Plan, PlanError> {
+    scx.require_feature_flag(&vars::ENABLE_CONTAINERS)?;
+
+    let if_not_exists = stmt.if_not_exists;
+    let ContainerOptionExtracted { size, seen: _ } = stmt.options.clone().try_into()?;
+    let image = stmt.image.clone();
+    // The image becomes an argument of whatever runs it.
+    if image.is_empty() || image.starts_with('-') || image.contains(char::is_whitespace) {
+        sql_bail!("invalid image {}", image.quoted());
+    }
+    let name = scx.allocate_qualified_name(normalize::unresolved_item_name(stmt.name.clone())?)?;
+    let full_name = scx.catalog.resolve_full_name(&name);
+    let partial_name = PartialItemName::from(full_name.clone());
+    if let (false, Ok(item)) = (if_not_exists, scx.catalog.resolve_item(&partial_name)) {
+        return Err(PlanError::ItemAlreadyExists {
+            name: full_name.to_string(),
+            item_type: item.item_type(),
+        });
+    }
+
+    let mut runtime = None;
+    if let Some(name) = &stmt.runtime {
+        let item = scx.get_item_by_resolved_name(name)?;
+        let item_name = scx.catalog.minimal_qualification(item.name());
+        if item.item_type() != CatalogItemType::DdirRuntime {
+            sql_bail!("{item_name} is a {}, not a DDIR runtime", item.item_type());
+        }
+        // This also runs for containers that exist already, and those are not in their own way.
+        let mut users = item.used_by().iter().map(|id| scx.catalog.get_item(id));
+        if scx.pcx().is_ok()
+            && let Some(user) = users.find(|user| user.item_type() == CatalogItemType::Container)
+        {
+            sql_bail!(
+                "DDIR runtime {item_name} is already used by container {}",
+                scx.catalog.minimal_qualification(user.name())
+            );
+        }
+        runtime = Some(item.id());
+    }
+
+    let mut ports = vec![];
+    for port in &stmt.ports {
+        match u16::try_from(*port) {
+            Ok(port) if port > 0 && !ports.contains(&port) => ports.push(port),
+            Ok(0) | Err(_) => sql_bail!("invalid port {port}"),
+            Ok(_) => sql_bail!("port {port} appears more than once"),
+        }
+    }
+
+    let create_sql = normalize::create_statement(scx, Statement::CreateContainer(stmt))?;
+    Ok(Plan::CreateContainer(CreateContainerPlan {
+        name,
+        container: Container {
+            create_sql,
+            image,
+            size,
+            runtime,
+            ports,
+        },
+        if_not_exists,
+    }))
+}
+
+pub fn describe_create_table_from_ddir_runtime(
+    _: &StatementContext,
+    _: CreateTableFromDdirRuntimeStatement<Aug>,
+) -> Result<StatementDesc, PlanError> {
+    Ok(StatementDesc::new(None))
+}
+
+/// Plans a table that [`ddir_runtime_table`] generated.
+pub fn plan_create_table_from_ddir_runtime(
+    scx: &StatementContext,
+    stmt: CreateTableFromDdirRuntimeStatement<Aug>,
+) -> Result<Plan, PlanError> {
+    if scx.pcx().is_ok() {
+        sql_bail!("CREATE TABLE .. FROM DDIR RUNTIME statements are only issued by Materialize");
+    }
+    let name = scx.allocate_qualified_name(normalize::unresolved_item_name(stmt.name.clone())?)?;
+    let mut desc = RelationDesc::builder();
+    for column in &stmt.columns {
+        let mut nullable = true;
+        for option in &column.options {
+            match &option.option {
+                ColumnOption::NotNull => nullable = false,
+                other => sql_bail!("unexpected column option {other}"),
+            }
+        }
+        let typ = query::scalar_type_from_sql(scx, &column.data_type)?;
+        desc = desc.with_column(
+            normalize::column_name(column.name.clone()),
+            typ.nullable(nullable),
+        );
+    }
+    let runtime_id = scx.get_item_by_resolved_name(&stmt.runtime)?.id();
+    let collection = match &stmt.collection {
+        ast::DdirRuntimeCollection::Output(name) => {
+            DdirRuntimeCollection::Output(normalize::ident(name.clone()))
+        }
+        ast::DdirRuntimeCollection::Log => DdirRuntimeCollection::Log,
+        ast::DdirRuntimeCollection::State => DdirRuntimeCollection::State,
+    };
+    let create_sql = normalize::create_statement(scx, Statement::CreateTableFromDdirRuntime(stmt))?;
+    Ok(Plan::CreateTable(CreateTablePlan {
+        name,
+        table: Table {
+            create_sql,
+            desc: VersionedRelationDesc::new(desc.finish()),
+            temporary: false,
+            compaction_window: ddir_compaction_window(&collection),
+            data_source: TableDataSource::DataSource {
+                desc: DataSourceDesc::DdirRuntime {
+                    runtime_id,
+                    collection,
+                },
+                timeline: Timeline::EpochMilliseconds,
+            },
+        },
+        if_not_exists: false,
+    }))
+}
+
+/// How much history a runtime's table keeps.
+fn ddir_compaction_window(collection: &DdirRuntimeCollection) -> Option<CompactionWindow> {
+    match collection {
+        // A client that reconnects within this time gets every change that it missed, including rows
+        // that exist for a single time.
+        DdirRuntimeCollection::Output(_) => Some(CompactionWindow::Duration(60_000.into())),
+        // The runtime's outputs hold back what it needs of these.
+        DdirRuntimeCollection::Log | DdirRuntimeCollection::State => None,
+    }
+}
+
+/// Defines the table for one of a runtime's collections, and lists what the table references. The
+/// runtime need not be in the catalog yet.
+pub fn ddir_runtime_table(
+    scx: &StatementContext,
+    (runtime_id, runtime_name): (CatalogItemId, &QualifiedItemName),
+    name: &QualifiedItemName,
+    collection: DdirRuntimeCollection,
+    desc: RelationDesc,
+) -> Result<(Table, ResolvedIds), PlanError> {
+    let mut resolved_ids = ResolvedIds::empty();
+    resolved_ids.add_item(runtime_id);
+    let mut columns = vec![];
+    for (name, typ) in desc.iter() {
+        let data_type = scx.resolve_type(mz_pgrepr::Type::from(&typ.scalar_type))?;
+        if let ResolvedDataType::Named { id, .. } = &data_type {
+            resolved_ids.add_item(*id);
+        }
+        let not_null = ast::ColumnOptionDef {
+            name: None,
+            option: ColumnOption::NotNull,
+        };
+        columns.push(ColumnDef {
+            name: Ident::new(name.as_str())?,
+            data_type,
+            collation: None,
+            options: if typ.nullable { vec![] } else { vec![not_null] },
+        });
+    }
+    let stmt = CreateTableFromDdirRuntimeStatement::<Aug> {
+        name: UnresolvedItemName::from(scx.catalog.resolve_full_name(name)),
+        columns,
+        runtime: ResolvedItemName::Item {
+            id: runtime_id,
+            qualifiers: runtime_name.qualifiers.clone(),
+            full_name: scx.catalog.resolve_full_name(runtime_name),
+            print_id: true,
+            version: RelationVersionSelector::Latest,
+        },
+        collection: match &collection {
+            DdirRuntimeCollection::Output(name) => {
+                ast::DdirRuntimeCollection::Output(Ident::new(name)?)
+            }
+            DdirRuntimeCollection::Log => ast::DdirRuntimeCollection::Log,
+            DdirRuntimeCollection::State => ast::DdirRuntimeCollection::State,
+        },
+    };
+    let table = Table {
+        create_sql: stmt.to_ast_string_stable(),
+        desc: VersionedRelationDesc::new(desc),
+        temporary: false,
+        compaction_window: ddir_compaction_window(&collection),
+        data_source: TableDataSource::DataSource {
+            desc: DataSourceDesc::DdirRuntime {
+                runtime_id,
+                collection,
+            },
+            timeline: Timeline::EpochMilliseconds,
+        },
+    };
+    Ok((table, resolved_ids))
+}
+
 pub fn describe_create_index(
     _: &StatementContext,
     _: CreateIndexStatement<Aug>,
@@ -4579,7 +4897,8 @@ pub fn plan_create_index(
                     );
                 }
             }
-            Sink | MetricSink | Index | Type | Func | Secret | Connection => {
+            Sink | MetricSink | DdirRuntime | Container | Index | Type | Func | Secret
+            | Connection => {
                 sql_bail!(
                     "index cannot be created on {} because it is a {}",
                     on_name.full_name_str(),
@@ -6464,11 +6783,19 @@ fn ensure_no_blocking_dependents(
     catalog_item: &dyn CatalogItem,
     also_dropped: &BTreeSet<CatalogItemId>,
 ) -> Result<(), PlanError> {
-    for id in catalog_item.used_by() {
-        if also_dropped.contains(id) {
+    let dependents = catalog_item.used_by().iter().copied();
+    for id in dependents.chain(catalog_item.ddir_runtime_id()) {
+        if also_dropped.contains(&id) {
             continue;
         }
-        let dep = scx.catalog.get_item(id);
+        let dep = scx.catalog.get_item(&id);
+        if dep.ddir_runtime_id() == Some(catalog_item.id()) {
+            // This goes away with its runtime, so what matters is who uses it.
+            let mut also_dropped = also_dropped.clone();
+            also_dropped.insert(catalog_item.id());
+            ensure_no_blocking_dependents(scx, ObjectType::Table, dep, &also_dropped)?;
+            continue;
+        }
         if dependency_prevents_drop(object_type, dep) {
             return Err(PlanError::DependentObjectsStillExist {
                 object_type: catalog_item.item_type().to_string(),
@@ -6498,6 +6825,8 @@ fn dependency_prevents_drop(object_type: ObjectType, dep: &dyn CatalogItem) -> b
         | ObjectType::Source
         | ObjectType::Sink
         | ObjectType::MetricSink
+        | ObjectType::DdirRuntime
+        | ObjectType::Container
         | ObjectType::Index
         | ObjectType::Role
         | ObjectType::Cluster
@@ -6516,6 +6845,8 @@ fn dependency_prevents_drop(object_type: ObjectType, dep: &dyn CatalogItem) -> b
             | CatalogItemType::MaterializedView
             | CatalogItemType::Sink
             | CatalogItemType::MetricSink
+            | CatalogItemType::DdirRuntime
+            | CatalogItemType::Container
             | CatalogItemType::Type
             | CatalogItemType::Secret
             | CatalogItemType::Connection => true,
@@ -7324,7 +7655,12 @@ pub fn plan_alter_item_set_cluster(
     // Prevent access to `SET CLUSTER` for unsupported objects.
     match object_type {
         ObjectType::MaterializedView => {}
-        ObjectType::Index | ObjectType::Sink | ObjectType::MetricSink | ObjectType::Source => {
+        ObjectType::Index
+        | ObjectType::Sink
+        | ObjectType::MetricSink
+        | ObjectType::DdirRuntime
+        | ObjectType::Container
+        | ObjectType::Source => {
             bail_unsupported!(29606, format!("ALTER {object_type} SET CLUSTER"))
         }
         ObjectType::Table
@@ -7774,6 +8110,8 @@ pub fn plan_alter_object_swap(
             | ObjectType::Source
             | ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Role
@@ -8874,6 +9212,8 @@ pub(crate) fn resolve_item_or_type<'a>(
         | ObjectType::Source
         | ObjectType::Sink
         | ObjectType::MetricSink
+        | ObjectType::DdirRuntime
+        | ObjectType::Container
         | ObjectType::Index
         | ObjectType::Role
         | ObjectType::Cluster

@@ -1178,6 +1178,7 @@ impl<'a> RunnerInner<'a> {
                     .orchestrator_process_wrapper
                     .as_ref()
                     .map_or(Ok(vec![]), |s| shell_words::split(s))?,
+                container_runner: Some("/usr/bin/true".into()),
                 propagate_crashes: true,
                 tcp_proxy: None,
                 scratch_directory: scratch_dir.path().to_path_buf(),
@@ -1296,11 +1297,13 @@ impl<'a> RunnerInner<'a> {
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
         let server_config = mz_environmentd::Config {
             catalog_config,
-            timestamp_oracle_url: Some(timestamp_oracle_url),
+            timestamp_oracle_url: Some(timestamp_oracle_url.clone()),
             controller: ControllerConfig {
                 build_info: &mz_environmentd::BUILD_INFO,
                 orchestrator,
                 clusterd_image: "clusterd".into(),
+                ddir_host_image: Some("ddir-host".into()),
+                timestamp_oracle_url: Some(timestamp_oracle_url.clone()),
                 init_container_image: None,
                 deploy_generation: 0,
                 persist_location: PersistLocation {

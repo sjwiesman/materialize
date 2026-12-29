@@ -716,6 +716,8 @@ pub fn plan_alter_default_privileges(
         ),
         ObjectType::Sink
         | ObjectType::MetricSink
+        | ObjectType::DdirRuntime
+        | ObjectType::Container
         | ObjectType::ClusterReplica
         | ObjectType::Role
         | ObjectType::Func => {

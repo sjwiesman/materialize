@@ -286,6 +286,8 @@ impl CatalogState {
                 | CommentObjectId::Source(item_id)
                 | CommentObjectId::Sink(item_id)
                 | CommentObjectId::MetricSink(item_id)
+                | CommentObjectId::DdirRuntime(item_id)
+                | CommentObjectId::Container(item_id)
                 | CommentObjectId::Index(item_id)
                 | CommentObjectId::Func(item_id)
                 | CommentObjectId::Connection(item_id)

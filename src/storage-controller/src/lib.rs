@@ -1213,7 +1213,7 @@ impl StorageController for Controller {
                          through the group committer",
                     );
                 }
-                DataSource::Progress | DataSource::Other => {
+                DataSource::Progress | DataSource::DdirRuntime { .. } | DataSource::Other => {
                     debug!(
                         ?data_source, meta = ?metadata,
                         "not registering {id} with a controller persist worker",
@@ -1305,6 +1305,7 @@ impl StorageController for Controller {
                 | DataSource::Webhook
                 | DataSource::Table
                 | DataSource::Progress
+                | DataSource::DdirRuntime { .. }
                 | DataSource::Other => {}
                 DataSource::Sink { .. } => {
                     if !self.read_only {
@@ -1910,7 +1911,9 @@ impl StorageController for Controller {
             .into_iter()
             .partition(|id| match self.collections[id].data_source {
                 DataSource::Table => true,
-                DataSource::IngestionExport { .. } | DataSource::Webhook => false,
+                DataSource::IngestionExport { .. }
+                | DataSource::Webhook
+                | DataSource::DdirRuntime { .. } => false,
                 _ => panic!("identifier is not a table: {}", id),
             });
 
@@ -2012,7 +2015,10 @@ impl StorageController for Controller {
                         ingestions_to_drop.insert(*id);
                         source_statistics_to_drop.push(*id);
                     }
-                    DataSource::Progress | DataSource::Table | DataSource::Other => {
+                    DataSource::Progress
+                    | DataSource::Table
+                    | DataSource::DdirRuntime { .. }
+                    | DataSource::Other => {
                         collections_to_drop.push(*id);
                     }
                     DataSource::Introspection(_) | DataSource::Sink { .. } => {
@@ -3438,6 +3444,7 @@ where
             | DataSource::Table
             | DataSource::Progress
             | DataSource::Other => (),
+            DataSource::DdirRuntime { dependencies: ids } => dependencies.extend(ids),
             DataSource::IngestionExport { ingestion_id, .. } => {
                 // Ingestion exports depend on their primary source's remap
                 // collection.

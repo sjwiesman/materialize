@@ -48,14 +48,16 @@ use mz_sql::catalog::{
     RoleAttributes, RoleMembership, RoleVars, SystemObjectType,
 };
 use mz_sql::names::{
-    Aug, CommentObjectId, DatabaseId, DependencyIds, FullItemName, QualifiedItemName,
-    QualifiedSchemaName, ResolvedDatabaseSpecifier, ResolvedIds, SchemaId, SchemaSpecifier,
+    Aug, CommentObjectId, DatabaseId, DependencyIds, FullItemName, ItemQualifiers,
+    QualifiedItemName, QualifiedSchemaName, ResolvedDatabaseSpecifier, ResolvedIds, SchemaId,
+    SchemaSpecifier,
 };
 use mz_sql::plan::{
     AutoScalingStrategy, ClusterSchedule, ComputeReplicaConfig, ComputeReplicaIntrospectionConfig,
     ConnectionDetails, CreateClusterManagedPlan, CreateClusterPlan, CreateClusterVariant,
-    CreateSourcePlan, HirRelationExpr, NetworkPolicyRule, OnTimeoutAction, PlanError,
-    QueryPolicyMode, QueryPolicyRule, WebhookBodyFormat, WebhookHeaders, WebhookValidation,
+    CreateSourcePlan, DdirRuntimeCollection, HirRelationExpr, NetworkPolicyRule, OnTimeoutAction,
+    PlanError, QueryPolicyMode, QueryPolicyRule, WebhookBodyFormat, WebhookHeaders,
+    WebhookValidation,
 };
 use mz_sql::rbac;
 use mz_sql::session::vars::OwnedVarInput;
@@ -826,6 +828,10 @@ impl mz_sql::catalog::CatalogItem for CatalogCollectionEntry {
         self.entry.progress_id()
     }
 
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        self.entry.ddir_runtime_id()
+    }
+
     fn owner_id(&self) -> RoleId {
         *self.entry.owner_id()
     }
@@ -867,6 +873,8 @@ pub enum CatalogItem {
     Secret(Secret),
     Connection(Connection),
     MetricSink(MetricSink),
+    DdirRuntime(DdirRuntime),
+    Container(Container),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -940,6 +948,16 @@ impl Table {
                         body_format,
                         headers,
                         cluster_id: cluster_id.expect("Webhook Tables must have cluster_id set"),
+                    },
+                    timeline,
+                },
+                mz_sql::plan::DataSourceDesc::DdirRuntime {
+                    runtime_id,
+                    collection,
+                } => TableDataSource::DataSource {
+                    desc: DataSourceDesc::DdirRuntime {
+                        runtime_id,
+                        collection,
                     },
                     timeline,
                 },
@@ -1071,6 +1089,11 @@ pub enum DataSourceDesc {
     },
     /// Exposes the contents of the catalog shard.
     Catalog,
+    /// The host of a DDIR runtime writes directly to the persist shard.
+    DdirRuntime {
+        runtime_id: CatalogItemId,
+        collection: DdirRuntimeCollection,
+    },
 }
 
 impl From<IntrospectionType> for DataSourceDesc {
@@ -1103,7 +1126,8 @@ impl DataSourceDesc {
             DataSourceDesc::Introspection(_)
             | DataSourceDesc::Webhook { .. }
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => (None, None),
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => (None, None),
         }
     }
 
@@ -1151,7 +1175,8 @@ impl DataSourceDesc {
             DataSourceDesc::Introspection(_)
             | DataSourceDesc::Webhook { .. }
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => None,
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => None,
         }
     }
 }
@@ -1224,6 +1249,9 @@ impl Source {
                     );
                     DataSourceDesc::Progress
                 }
+                mz_sql::plan::DataSourceDesc::DdirRuntime { .. } => {
+                    unreachable!("DDIR runtimes write to tables")
+                }
                 mz_sql::plan::DataSourceDesc::IngestionExport {
                     ingestion_id,
                     external_reference,
@@ -1282,6 +1310,7 @@ impl Source {
             DataSourceDesc::IngestionExport { .. } => "subsource",
             DataSourceDesc::Introspection(_) | DataSourceDesc::Catalog => "source",
             DataSourceDesc::Webhook { .. } => "webhook",
+            DataSourceDesc::DdirRuntime { .. } => "ddir-runtime",
         }
     }
 
@@ -1294,7 +1323,8 @@ impl Source {
             | DataSourceDesc::Introspection(_)
             | DataSourceDesc::Webhook { .. }
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => None,
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => None,
         }
     }
 
@@ -1337,7 +1367,7 @@ impl Source {
             //  DataSourceDesc::IngestionExport represents a subsource, which
             //  use a data shard.
             DataSourceDesc::IngestionExport { .. } => 1,
-            DataSourceDesc::Webhook { .. } => 1,
+            DataSourceDesc::Webhook { .. } | DataSourceDesc::DdirRuntime { .. } => 1,
             // Introspection, catalog, and progress subsources are not under the user's control, so
             // shouldn't count toward their quota.
             DataSourceDesc::Introspection(_)
@@ -1731,6 +1761,41 @@ impl MetricSink {
     }
 }
 
+/// A process that runs an image of the user's.
+#[derive(Debug, Clone, Serialize)]
+pub struct Container {
+    /// Parse-able SQL that defines this container.
+    pub create_sql: String,
+    /// [`GlobalId`] used to reference this container from outside the catalog.
+    pub global_id: GlobalId,
+    pub image: String,
+    /// The replica size whose resources the container gets.
+    pub size: String,
+    /// The DDIR runtime that takes its program from the container.
+    pub runtime: Option<CatalogItemId>,
+    /// Where the container accepts connections.
+    pub ports: Vec<u16>,
+    /// Other catalog objects referenced by this container.
+    pub resolved_ids: ResolvedIds,
+}
+
+/// A process that runs a DDIR program and writes its outputs directly to persist.
+#[derive(Debug, Clone, Serialize)]
+pub struct DdirRuntime {
+    /// Parse-able SQL that defines this runtime.
+    pub create_sql: String,
+    /// [`GlobalId`] used to reference this runtime from outside the catalog.
+    pub global_id: GlobalId,
+    /// The collections that the program may read, by the names it knows them under.
+    pub inputs: BTreeMap<String, GlobalId>,
+    /// The replica size whose resources the host gets.
+    pub size: String,
+    /// Where the runtime's tables go.
+    pub output_schema: ItemQualifiers,
+    /// Other catalog objects referenced by this runtime.
+    pub resolved_ids: ResolvedIds,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Type {
     /// Parse-able SQL that defines this type.
@@ -1906,6 +1971,8 @@ impl CatalogItem {
             CatalogItem::Secret(_) => CatalogItemType::Secret,
             CatalogItem::Connection(_) => CatalogItemType::Connection,
             CatalogItem::MetricSink(_) => CatalogItemType::MetricSink,
+            CatalogItem::DdirRuntime(_) => CatalogItemType::DdirRuntime,
+            CatalogItem::Container(_) => CatalogItemType::Container,
         }
     }
 
@@ -1925,6 +1992,8 @@ impl CatalogItem {
             CatalogItem::Secret(secret) => secret.global_id,
             CatalogItem::Connection(conn) => conn.global_id,
             CatalogItem::MetricSink(metric_sink) => metric_sink.global_id,
+            CatalogItem::DdirRuntime(ddir_runtime) => ddir_runtime.global_id,
+            CatalogItem::Container(container) => container.global_id,
             CatalogItem::Table(table) => {
                 return itertools::Either::Left(table.collections.values().copied());
             }
@@ -1948,6 +2017,8 @@ impl CatalogItem {
             CatalogItem::Secret(secret) => secret.global_id,
             CatalogItem::Connection(conn) => conn.global_id,
             CatalogItem::MetricSink(metric_sink) => metric_sink.global_id,
+            CatalogItem::DdirRuntime(ddir_runtime) => ddir_runtime.global_id,
+            CatalogItem::Container(container) => container.global_id,
             CatalogItem::Table(table) => table.global_id_writes(),
         }
     }
@@ -2037,7 +2108,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => false,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => false,
         }
     }
 
@@ -2064,7 +2137,9 @@ impl CatalogItem {
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
             | CatalogItem::Type(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         }
     }
 
@@ -2094,7 +2169,8 @@ impl CatalogItem {
                 | DataSourceDesc::Introspection(_)
                 | DataSourceDesc::Webhook { .. }
                 | DataSourceDesc::Progress
-                | DataSourceDesc::Catalog => Ok(None),
+                | DataSourceDesc::Catalog
+                | DataSourceDesc::DdirRuntime { .. } => Ok(None),
             },
             _ => Err(SqlCatalogError::UnexpectedType {
                 name: entry.name().item.to_string(),
@@ -2132,6 +2208,8 @@ impl CatalogItem {
             CatalogItem::Secret(_) => &*EMPTY,
             CatalogItem::Connection(connection) => &connection.resolved_ids,
             CatalogItem::MetricSink(metric_sink) => &metric_sink.resolved_ids,
+            CatalogItem::DdirRuntime(ddir_runtime) => &ddir_runtime.resolved_ids,
+            CatalogItem::Container(container) => &container.resolved_ids,
         }
     }
 
@@ -2156,7 +2234,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => &*EMPTY,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => &*EMPTY,
         }
     }
 
@@ -2184,6 +2264,8 @@ impl CatalogItem {
             CatalogItem::Secret(_) => {}
             CatalogItem::Connection(_) => {}
             CatalogItem::MetricSink(_) => {}
+            CatalogItem::DdirRuntime(_) => {}
+            CatalogItem::Container(_) => {}
         }
         uses
     }
@@ -2211,7 +2293,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => BTreeSet::new(),
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => BTreeSet::new(),
         }
     }
 
@@ -2230,7 +2314,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         }
     }
 
@@ -2249,7 +2335,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => (),
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => (),
         }
     }
 
@@ -2274,7 +2362,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => {
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => {
                 unreachable!("only views, indexes, and tables can be temporary")
             }
         }
@@ -2360,6 +2450,16 @@ impl CatalogItem {
                 let mut i = i.clone();
                 i.create_sql = do_rewrite(i.create_sql)?;
                 Ok(CatalogItem::MetricSink(i))
+            }
+            CatalogItem::DdirRuntime(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::DdirRuntime(i))
+            }
+            CatalogItem::Container(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::Container(i))
             }
         }
     }
@@ -2447,6 +2547,16 @@ impl CatalogItem {
                 i.create_sql = do_rewrite(i.create_sql)?;
                 Ok(CatalogItem::MetricSink(i))
             }
+            CatalogItem::DdirRuntime(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::DdirRuntime(i))
+            }
+            CatalogItem::Container(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::Container(i))
+            }
         }
     }
 
@@ -2513,6 +2623,16 @@ impl CatalogItem {
                 let mut i = i.clone();
                 i.create_sql = do_rewrite(i.create_sql);
                 CatalogItem::MetricSink(i)
+            }
+            CatalogItem::DdirRuntime(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql);
+                CatalogItem::DdirRuntime(i)
+            }
+            CatalogItem::Container(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql);
+                CatalogItem::Container(i)
             }
         }
     }
@@ -2692,7 +2812,9 @@ impl CatalogItem {
             | CatalogItem::Index(Index { create_sql, .. })
             | CatalogItem::Secret(Secret { create_sql, .. })
             | CatalogItem::Connection(Connection { create_sql, .. })
-            | CatalogItem::MetricSink(MetricSink { create_sql, .. }) => Some(create_sql),
+            | CatalogItem::MetricSink(MetricSink { create_sql, .. })
+            | CatalogItem::DdirRuntime(DdirRuntime { create_sql, .. })
+            | CatalogItem::Container(Container { create_sql, .. }) => Some(create_sql),
             CatalogItem::Func(_) | CatalogItem::Log(_) => None,
         };
         let Some(create_sql) = create_sql else {
@@ -2720,6 +2842,8 @@ impl CatalogItem {
             CatalogItem::Index(index) => Some(index.cluster_id),
             CatalogItem::MetricSink(metric_sink) => Some(metric_sink.cluster_id),
             CatalogItem::Table(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_)
             | CatalogItem::Source(_)
             | CatalogItem::Log(_)
             | CatalogItem::View(_)
@@ -2752,6 +2876,8 @@ impl CatalogItem {
                 DataSourceDesc::Ingestion { .. } | DataSourceDesc::OldSyntaxIngestion { .. }
             ),
             CatalogItem::Table(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_)
             | CatalogItem::Log(_)
             | CatalogItem::View(_)
             | CatalogItem::Type(_)
@@ -2776,10 +2902,13 @@ impl CatalogItem {
                 DataSourceDesc::Webhook { cluster_id, .. } => Some(*cluster_id),
                 DataSourceDesc::Introspection(_)
                 | DataSourceDesc::Progress
-                | DataSourceDesc::Catalog => None,
+                | DataSourceDesc::Catalog
+                | DataSourceDesc::DdirRuntime { .. } => None,
             },
             CatalogItem::Sink(sink) => Some(sink.cluster_id),
             CatalogItem::Table(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_)
             | CatalogItem::Log(_)
             | CatalogItem::View(_)
             | CatalogItem::Type(_)
@@ -2804,7 +2933,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         }
     }
 
@@ -2826,7 +2957,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => return None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => return None,
         };
         Some(cw)
     }
@@ -2851,7 +2984,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => return None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => return None,
         };
         Some(custom_logical_compaction_window.unwrap_or(CompactionWindow::Default))
     }
@@ -2872,7 +3007,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => false,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => false,
         }
     }
 
@@ -2930,6 +3067,8 @@ impl CatalogItem {
             ),
             CatalogItem::Func(_) => unreachable!("cannot serialize functions yet"),
             CatalogItem::MetricSink(ms) => (ms.create_sql.clone(), ms.global_id, BTreeMap::new()),
+            CatalogItem::DdirRuntime(ms) => (ms.create_sql.clone(), ms.global_id, BTreeMap::new()),
+            CatalogItem::Container(ms) => (ms.create_sql.clone(), ms.global_id, BTreeMap::new()),
         }
     }
 
@@ -2976,6 +3115,8 @@ impl CatalogItem {
             }
             CatalogItem::Func(_) => unreachable!("cannot serialize functions yet"),
             CatalogItem::MetricSink(ms) => (ms.create_sql, ms.global_id, BTreeMap::new()),
+            CatalogItem::DdirRuntime(ms) => (ms.create_sql, ms.global_id, BTreeMap::new()),
+            CatalogItem::Container(ms) => (ms.create_sql, ms.global_id, BTreeMap::new()),
         }
     }
 
@@ -2995,6 +3136,8 @@ impl CatalogItem {
             CatalogItem::Secret(secret) => return Some(secret.global_id),
             CatalogItem::Connection(conn) => return Some(conn.global_id),
             CatalogItem::MetricSink(metric_sink) => return Some(metric_sink.global_id),
+            CatalogItem::DdirRuntime(ddir_runtime) => return Some(ddir_runtime.global_id),
+            CatalogItem::Container(container) => return Some(container.global_id),
         };
         match version {
             RelationVersionSelector::Latest => collections.values().last().copied(),
@@ -3188,7 +3331,8 @@ impl CatalogEntry {
                 | DataSourceDesc::Introspection(_)
                 | DataSourceDesc::Progress
                 | DataSourceDesc::Webhook { .. }
-                | DataSourceDesc::Catalog => None,
+                | DataSourceDesc::Catalog
+                | DataSourceDesc::DdirRuntime { .. } => None,
             },
             CatalogItem::Table(_)
             | CatalogItem::Log(_)
@@ -3200,7 +3344,24 @@ impl CatalogEntry {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
+        }
+    }
+
+    /// The DDIR runtime that writes this entry.
+    pub fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        match self.item() {
+            CatalogItem::Table(Table {
+                data_source:
+                    TableDataSource::DataSource {
+                        desc: DataSourceDesc::DdirRuntime { runtime_id, .. },
+                        ..
+                    },
+                ..
+            }) => Some(*runtime_id),
+            _ => None,
         }
     }
 
@@ -3335,6 +3496,8 @@ impl CatalogEntry {
             Type => CommentObjectId::Type(self.id),
             Secret => CommentObjectId::Secret(self.id),
             MetricSink => CommentObjectId::MetricSink(self.id),
+            DdirRuntime => CommentObjectId::DdirRuntime(self.id),
+            Container => CommentObjectId::Container(self.id),
         }
     }
 }
@@ -4369,6 +4532,8 @@ impl mz_sql::catalog::CatalogItem for CatalogEntry {
             CatalogItem::Secret(Secret { create_sql, .. }) => create_sql,
             CatalogItem::Connection(Connection { create_sql, .. }) => create_sql,
             CatalogItem::MetricSink(MetricSink { create_sql, .. }) => create_sql,
+            CatalogItem::DdirRuntime(DdirRuntime { create_sql, .. }) => create_sql,
+            CatalogItem::Container(Container { create_sql, .. }) => create_sql,
             CatalogItem::Func(_) => "<builtin>",
             CatalogItem::Log(_) => "<builtin>",
         }
@@ -4453,6 +4618,10 @@ impl mz_sql::catalog::CatalogItem for CatalogEntry {
 
     fn progress_id(&self) -> Option<CatalogItemId> {
         self.progress_id()
+    }
+
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        self.ddir_runtime_id()
     }
 
     fn owner_id(&self) -> RoleId {

@@ -1,0 +1,145 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+
+# What SQL knows about containers. Here the program that runs images does nothing.
+
+mode cockroach
+
+reset-server
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_containers = false
+----
+COMPLETE 0
+
+statement error CREATE CONTAINER is not available
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE 'app:v1'
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_containers = true
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_ddir_runtime = true
+----
+COMPLETE 0
+
+statement ok
+CREATE SCHEMA claims_out
+
+statement ok
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') OUTPUT SCHEMA claims_out
+
+statement error unknown cluster replica size huge
+CREATE CONTAINER app (SIZE 'huge') IMAGE 'app:v1'
+
+statement error invalid image "--privileged"
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE '--privileged'
+
+statement error invalid image ""
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE ''
+
+statement ok
+CREATE TABLE t (a int)
+
+statement error t is a table, not a DDIR runtime
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE 'app:v1' USING DDIR RUNTIME t
+
+statement ok
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE 'app:v1' USING DDIR RUNTIME claims
+
+statement error container "materialize.public.app" already exists
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE 'app:v1'
+
+statement ok
+CREATE CONTAINER IF NOT EXISTS app (SIZE 'scale=1,workers=1') IMAGE 'app:v2'
+
+statement error DDIR runtime claims is already used by container app
+CREATE CONTAINER other (SIZE 'scale=1,workers=1') IMAGE 'app:v1' USING DDIR RUNTIME claims
+
+statement error still depended upon by container "app"
+DROP DDIR RUNTIME claims
+
+# A container does not need a runtime.
+
+statement ok
+CREATE CONTAINER alone IMAGE 'app:v1'
+
+# Without a SIZE it gets the smallest one, which its definition then has.
+
+simple conn=mz_system,user=mz_system
+SELECT data->'value'->'definition'->'V1'->>'create_sql' FROM mz_internal.mz_catalog_raw WHERE data->'value'->>'name' = 'alone'
+----
+CREATE CONTAINER "materialize"."public"."alone" (SIZE = 'scale=1,workers=1') IMAGE 'app:v1'
+COMPLETE 1
+
+statement error invalid port 0
+CREATE CONTAINER bad IMAGE 'app:v1' PORTS (0)
+
+statement error invalid port 65536
+CREATE CONTAINER bad IMAGE 'app:v1' PORTS (65536)
+
+statement error port 80 appears more than once
+CREATE CONTAINER bad IMAGE 'app:v1' PORTS (80, 80)
+
+# Only who may create clusters may create containers, and only the owner of a runtime may use it.
+
+simple conn=mz_system,user=mz_system
+CREATE ROLE dev
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+GRANT CREATE ON SCHEMA materialize.public TO dev
+----
+COMPLETE 0
+
+simple conn=dev,user=dev
+CREATE CONTAINER mine (SIZE 'scale=1,workers=1') IMAGE 'app:v1'
+----
+db error: ERROR: permission denied for SYSTEM
+DETAIL: The 'dev' role needs CREATECLUSTER privileges on SYSTEM
+
+statement ok
+DROP CONTAINER app
+
+simple conn=mz_system,user=mz_system
+GRANT CREATECLUSTER ON SYSTEM TO dev
+----
+COMPLETE 0
+
+simple conn=dev,user=dev
+CREATE CONTAINER mine (SIZE 'scale=1,workers=1') IMAGE 'app:v1' USING DDIR RUNTIME claims
+----
+db error: ERROR: must be owner of DDIR RUNTIME materialize.public.claims
+
+simple conn=dev,user=dev
+CREATE CONTAINER mine (SIZE 'scale=1,workers=1') IMAGE 'app:v1'
+----
+COMPLETE 0
+
+# The runtime can take another container after its first one is gone.
+
+statement ok
+CREATE CONTAINER app (SIZE 'scale=1,workers=1') IMAGE 'app:v2' USING DDIR RUNTIME claims PORTS (8888, 9999)
+
+statement ok
+DROP DDIR RUNTIME claims CASCADE
+
+query TT
+SELECT event_type, details->>'item' FROM mz_audit_events WHERE object_type = 'container' ORDER BY id
+----
+create  app
+create  alone
+drop  app
+create  mine
+create  app
+drop  app

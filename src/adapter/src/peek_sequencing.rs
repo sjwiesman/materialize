@@ -581,6 +581,8 @@ impl PeekClient {
             | Plan::CreateQueryPolicy(_)
             | Plan::CreateIndex(_)
             | Plan::CreateMetricSink(_)
+            | Plan::CreateDdirRuntime(_)
+            | Plan::CreateContainer(_)
             | Plan::CreateType(_)
             | Plan::Comment(_)
             | Plan::DiscardTemp

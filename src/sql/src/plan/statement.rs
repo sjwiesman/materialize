@@ -159,10 +159,15 @@ pub fn describe(
         Statement::CreateSecret(stmt) => ddl::describe_create_secret(&scx, stmt)?,
         Statement::CreateSink(stmt) => ddl::describe_create_sink(&scx, stmt)?,
         Statement::CreateMetricSink(stmt) => ddl::describe_create_metric_sink(&scx, stmt)?,
+        Statement::CreateDdirRuntime(stmt) => ddl::describe_create_ddir_runtime(&scx, stmt)?,
+        Statement::CreateContainer(stmt) => ddl::describe_create_container(&scx, stmt)?,
         Statement::CreateWebhookSource(stmt) => ddl::describe_create_webhook_source(&scx, stmt)?,
         Statement::CreateSource(stmt) => ddl::describe_create_source(&scx, stmt)?,
         Statement::CreateSubsource(stmt) => ddl::describe_create_subsource(&scx, stmt)?,
         Statement::CreateTable(stmt) => ddl::describe_create_table(&scx, stmt)?,
+        Statement::CreateTableFromDdirRuntime(stmt) => {
+            ddl::describe_create_table_from_ddir_runtime(&scx, stmt)?
+        }
         Statement::CreateTableFromSource(stmt) => {
             ddl::describe_create_table_from_source(&scx, stmt)?
         }
@@ -379,11 +384,16 @@ pub fn plan(
         Statement::CreateSecret(stmt) => ddl::plan_create_secret(scx, stmt),
         Statement::CreateSink(stmt) => ddl::plan_create_sink(scx, stmt),
         Statement::CreateMetricSink(stmt) => ddl::plan_create_metric_sink(scx, stmt),
+        Statement::CreateDdirRuntime(stmt) => ddl::plan_create_ddir_runtime(scx, stmt),
+        Statement::CreateContainer(stmt) => ddl::plan_create_container(scx, stmt),
         Statement::CreateWebhookSource(stmt) => ddl::plan_create_webhook_source(scx, stmt),
         Statement::CreateSource(stmt) => ddl::plan_create_source(scx, stmt),
         Statement::CreateSubsource(stmt) => ddl::plan_create_subsource(scx, stmt),
         Statement::CreateTable(stmt) => ddl::plan_create_table(scx, stmt),
         Statement::CreateTableFromSource(stmt) => ddl::plan_create_table_from_source(scx, stmt),
+        Statement::CreateTableFromDdirRuntime(stmt) => {
+            ddl::plan_create_table_from_ddir_runtime(scx, stmt)
+        }
         Statement::CreateType(stmt) => ddl::plan_create_type(scx, stmt),
         Statement::CreateView(stmt) => ddl::plan_create_view(scx, stmt),
         Statement::CreateMaterializedView(stmt) => ddl::plan_create_materialized_view(scx, stmt),
@@ -525,6 +535,8 @@ impl PartialEq<ObjectType> for CatalogItemType {
             | (CatalogItemType::Table, ObjectType::Table)
             | (CatalogItemType::Sink, ObjectType::Sink)
             | (CatalogItemType::MetricSink, ObjectType::MetricSink)
+            | (CatalogItemType::DdirRuntime, ObjectType::DdirRuntime)
+            | (CatalogItemType::Container, ObjectType::Container)
             | (CatalogItemType::View, ObjectType::View)
             | (CatalogItemType::MaterializedView, ObjectType::MaterializedView)
             | (CatalogItemType::Index, ObjectType::Index)
@@ -1106,11 +1118,14 @@ impl<T: mz_sql_parser::ast::AstInfo> From<&Statement<T>> for StatementClassifica
             Statement::CreateSecret(_) => DDL,
             Statement::CreateSink(_) => DDL,
             Statement::CreateMetricSink(_) => DDL,
+            Statement::CreateDdirRuntime(_) => DDL,
+            Statement::CreateContainer(_) => DDL,
             Statement::CreateWebhookSource(_) => DDL,
             Statement::CreateSource(_) => DDL,
             Statement::CreateSubsource(_) => DDL,
             Statement::CreateTable(_) => DDL,
             Statement::CreateTableFromSource(_) => DDL,
+            Statement::CreateTableFromDdirRuntime(_) => DDL,
             Statement::CreateType(_) => DDL,
             Statement::CreateView(_) => DDL,
             Statement::CreateMaterializedView(_) => DDL,
