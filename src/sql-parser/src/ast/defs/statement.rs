@@ -1670,7 +1670,7 @@ pub struct CreateDdirRuntimeStatement<T: AstInfo> {
     pub if_not_exists: bool,
     pub options: Vec<DdirRuntimeOption<T>>,
     pub inputs: Vec<DdirRuntimeInput<T>>,
-    pub output_schema: UnresolvedSchemaName,
+    pub output_database: UnresolvedDatabaseName,
 }
 
 impl<T: AstInfo> AstDisplay for CreateDdirRuntimeStatement<T> {
@@ -1688,8 +1688,8 @@ impl<T: AstInfo> AstDisplay for CreateDdirRuntimeStatement<T> {
             f.write_node(&display::comma_separated(&self.inputs));
             f.write_str(")");
         }
-        f.write_str(" OUTPUT SCHEMA ");
-        f.write_node(&self.output_schema);
+        f.write_str(" OUTPUT DATABASE ");
+        f.write_node(&self.output_database);
     }
 }
 impl_display_t!(CreateDdirRuntimeStatement);

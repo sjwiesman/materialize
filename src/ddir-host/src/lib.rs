@@ -25,6 +25,7 @@
 pub mod changes;
 mod engine;
 pub mod program;
+mod projection;
 pub mod shard;
 pub mod value;
 
@@ -36,11 +37,11 @@ use differential_dataflow::consolidation::consolidate_updates;
 use futures::StreamExt;
 use futures::future::join_all;
 use interactive::runtime::feed::FeedDecoder;
-use mz_ddir_client::{Clock, Collection, Event, Found, Manifest, Retention};
+use mz_ddir_client::{Clock, Collection, Event, Found, Manifest, Output, Retention};
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
 use mz_persist_client::{PersistClient, ShardId};
-use mz_repr::{Datum, RelationDesc, Row};
+use mz_repr::{Datum, Row};
 use tokio::sync::mpsc;
 
 use crate::engine::{Change, Engine, Feed, Update};
@@ -54,6 +55,8 @@ pub struct Config {
     pub program: String,
     /// The shard behind each collection input, by input label.
     pub collections: BTreeMap<String, Collection>,
+    /// What the program takes from them, as in [`Manifest::inputs`].
+    pub columns: BTreeMap<String, Vec<(String, String)>>,
     /// The program's other inputs, by label.
     pub events: BTreeMap<String, Retention>,
     /// The shard for each output, by name.
@@ -205,7 +208,12 @@ impl Host {
     /// Starts a program, or resumes it where its shards say it stopped.
     pub async fn start(client: &PersistClient, config: Config) -> Result<Self, HostError> {
         let mut prepared = program::prepare(&config.program, None)?;
-        check_inputs(&config.collections, &config.events, &prepared)?;
+        check_inputs(
+            &config.collections,
+            &config.columns,
+            &config.events,
+            &prepared,
+        )?;
         check_outputs(config.outputs.keys(), &config.lookups, &prepared)?;
 
         let mut lookups = BTreeMap::new();
@@ -298,8 +306,12 @@ impl Host {
         let (tx, progress) = mpsc::channel(16);
         let mut listeners = vec![];
         for (label, source) in config.collections.clone() {
-            let codec = RowCodec::new(&source.desc, &prepared.inputs[&label])
-                .map_err(|e| e.context(format!("input {label}")))?;
+            let codec = RowCodec::input(
+                &source.desc,
+                config.columns.get(&label),
+                &prepared.inputs[&label],
+            )
+            .map_err(|e| e.context(format!("input {label}")))?;
             let (client, tx) = (client.clone(), tx.clone());
             let name = format!("ddir-host-listen:{label}");
             let task = mz_ore::task::spawn(|| name, async move {
@@ -604,22 +616,31 @@ impl Sink {
 pub fn check(
     manifest: &Manifest,
     collections: &BTreeMap<String, Collection>,
-) -> Result<BTreeMap<String, RelationDesc>, anyhow::Error> {
+) -> Result<BTreeMap<String, Output>, anyhow::Error> {
     let prepared = program::prepare(&manifest.program, None)?;
-    check_inputs(collections, &manifest.events, &prepared)?;
-    check_outputs(manifest.outputs.keys(), &manifest.lookups, &prepared)?;
+    check_inputs(collections, &manifest.inputs, &manifest.events, &prepared)?;
     if manifest.clock == Clock::Events && manifest.events.is_empty() {
         bail!("a program without event inputs cannot have events for its clock");
     }
-    let mut descs = BTreeMap::new();
-    for (name, columns) in &manifest.outputs {
-        let shapes = &prepared.outputs[name];
-        let desc = value::relation_desc(columns, shapes)
-            .and_then(|desc| RowCodec::new(&desc, shapes).map(|_| desc))
-            .with_context(|| format!("output {name}"))?;
-        descs.insert(name.clone(), desc);
+    let mut outputs = BTreeMap::new();
+    for (schema, tables) in &manifest.outputs {
+        for (name, columns) in tables {
+            let shapes = prepared
+                .outputs
+                .get(name)
+                .ok_or_else(|| anyhow!("the program has no output {name}"))?;
+            let desc = value::relation_desc(columns, shapes)
+                .and_then(|desc| RowCodec::new(&desc, shapes).map(|_| desc))
+                .with_context(|| format!("output {name}"))?;
+            let schema = schema.clone();
+            let output = Output { schema, desc };
+            if outputs.insert(name.clone(), output).is_some() {
+                bail!("output {name} is in more than one schema");
+            }
+        }
     }
-    Ok(descs)
+    check_outputs(outputs.keys(), &manifest.lookups, &prepared)?;
+    Ok(outputs)
 }
 
 /// Checks that the program has these outputs and no others.
@@ -638,6 +659,7 @@ fn check_outputs<'a>(
 
 fn check_inputs(
     collections: &BTreeMap<String, Collection>,
+    columns: &BTreeMap<String, Vec<(String, String)>>,
     events: &BTreeMap<String, Retention>,
     prepared: &program::Prepared,
 ) -> Result<(), anyhow::Error> {
@@ -647,7 +669,7 @@ fn check_inputs(
     for (label, shapes) in &prepared.inputs {
         match (collections.get(label), events.contains_key(label)) {
             (Some(collection), false) => {
-                RowCodec::new(&collection.desc, shapes)
+                RowCodec::input(&collection.desc, columns.get(label), shapes)
                     .with_context(|| format!("input {label}"))?;
             }
             (None, true) => (),
@@ -657,6 +679,12 @@ fn check_inputs(
     let mut labels = collections.keys().chain(events.keys());
     if let Some(label) = labels.find(|label| !prepared.inputs.contains_key(*label)) {
         bail!("the program has no input {label}");
+    }
+    if let Some(label) = columns
+        .keys()
+        .find(|label| !collections.contains_key(*label))
+    {
+        bail!("input {label} has columns but is not a collection");
     }
     Ok(())
 }
@@ -807,13 +835,12 @@ async fn listen(
         .map_err(|e| anyhow!("cannot read input {label}: {e}"))?;
     while let Some(batch) = batches.next().await {
         let (rows, upper) = batch?;
-        let updates = rows.into_iter().map(|(row, time, diff)| Update {
-            row: codec.encode(&row),
-            time,
-            diff,
+        let updates = rows.into_iter().map(|(row, time, diff)| {
+            let row = codec.encode(&row)?;
+            Ok(Update { row, time, diff })
         });
         let feed = Feed {
-            updates: updates.collect(),
+            updates: updates.collect::<Result<_, HostError>>()?,
             upper,
         };
         if tx.send(Ok((label.to_string(), feed))).await.is_err() {

@@ -60,6 +60,13 @@ pub struct DataSnapshot<T> {
 }
 
 impl<T: Timestamp + Lattice + TotalOrder + Codec64 + Sync> DataSnapshot<T> {
+    /// How far to read the data shard itself after this snapshot. Only from there on does
+    /// [`TxnsCacheState::data_listen_next`](crate::txn_cache::TxnsCacheState::data_listen_next)
+    /// know what comes next.
+    pub fn empty_to(&self) -> &T {
+        &self.empty_to
+    }
+
     /// Unblocks reading a snapshot at `self.as_of` by waiting for the latest
     /// write before that time and then running an empty CaA if necessary.
     #[instrument(level = "debug", fields(shard = %self.data_id, ts = ?self.as_of, empty_to = ?self.empty_to))]

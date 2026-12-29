@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use mz_build_info::build_info;
-use mz_ddir_client::{Collection, HostConfig, Status, request, status};
+use mz_ddir_client::{Collection, HostConfig, Output, Status, request, status};
 use mz_ddir_host::shard;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::SYSTEM_TIME;
@@ -109,6 +109,7 @@ async fn events_are_processed_once_across_kills() {
             .with_column("account", SqlScalarType::String.nullable(false))
             .with_column("limit", SqlScalarType::Int64.nullable(false))
             .finish(),
+        txns: None,
     };
     let limit = Row::pack_slice(&[Datum::String("a"), Datum::Int64(200)]);
     let mut writer = shard::appender(&client, &limits).await.unwrap();
@@ -124,6 +125,8 @@ async fn events_are_processed_once_across_kills() {
         state: ShardId::new(),
         outputs: None,
         timestamp_oracle_url: None,
+        persist_pubsub_url: None,
+        tick: Duration::from_secs(1),
     };
     let write_config = |config: &HostConfig| {
         // The host may read at any time, so the change must be atomic.
@@ -137,17 +140,17 @@ async fn events_are_processed_once_across_kills() {
     let program = json!({
         "program": include_str!("testdata/claims.ddp"),
         "events": {"claims": "pulse"},
-        "outputs": {
+        "outputs": {"claims_out": {
             "decisions": [
                 ["account", "text"], ["id", "bigint"], ["amount", "bigint"], ["accepted", "boolean"],
             ],
             "available": [["account", "text"], ["amount", "bigint"]],
-        },
+        }},
     });
     let host = start(dir.path());
     wait_for(&addr, |status| *status == Status::NeedsProgram).await;
     let mut wrong = program.clone();
-    wrong["outputs"]["available"][1][1] = json!("text");
+    wrong["outputs"]["claims_out"]["available"][1][1] = json!("text");
     let (code, error) = send_program(&addr, &wrong).await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(error.contains("output available"), "{error}");
@@ -164,9 +167,17 @@ async fn events_are_processed_once_across_kills() {
     };
     let outputs: BTreeMap<_, _> = descs
         .into_iter()
-        .map(|(name, desc)| {
+        .map(|(name, Output { schema, desc })| {
+            assert_eq!(schema, "claims_out");
             let shard = ShardId::new();
-            (name, Collection { shard, desc })
+            (
+                name,
+                Collection {
+                    shard,
+                    desc,
+                    txns: None,
+                },
+            )
         })
         .collect();
     let decisions = outputs["decisions"].clone();

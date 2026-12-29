@@ -366,7 +366,7 @@ pub enum Message {
     /// The host of a DDIR runtime waits for tables of these descriptions.
     DdirRuntimeNeedsOutputs {
         runtime_id: CatalogItemId,
-        outputs: BTreeMap<String, RelationDesc>,
+        outputs: BTreeMap<String, mz_ddir_client::Output>,
     },
     Command(OpenTelemetryContext, Command),
     ControllerReady {

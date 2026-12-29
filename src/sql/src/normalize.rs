@@ -398,7 +398,7 @@ pub fn create_statement(
             if_not_exists,
             options: _,
             inputs: _,
-            output_schema: _,
+            output_database: _,
         }) => {
             *name = allocate_name(name)?;
             *if_not_exists = false;

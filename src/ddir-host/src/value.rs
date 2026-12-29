@@ -24,6 +24,9 @@ use itertools::Itertools;
 use mz_repr::adt::jsonb::{JsonbPacker, JsonbRef};
 use mz_repr::{Datum, RelationDesc, Row, SqlColumnType, SqlScalarType};
 
+use crate::HostError;
+use crate::projection::Projection;
+
 /// The key and value shapes of a DDIR collection.
 pub type ColumnShapes = (Shape, Shape);
 
@@ -138,6 +141,21 @@ impl Group {
     }
 }
 
+/// The types that both SQL and DDIR have.
+pub fn scalar_type(name: &str) -> Option<SqlScalarType> {
+    Some(match name {
+        "boolean" | "bool" => SqlScalarType::Bool,
+        "smallint" | "int2" => SqlScalarType::Int16,
+        "integer" | "int" | "int4" => SqlScalarType::Int32,
+        "bigint" | "int8" => SqlScalarType::Int64,
+        "double precision" | "double" | "float8" => SqlScalarType::Float64,
+        "text" => SqlScalarType::String,
+        "bytea" => SqlScalarType::Bytes,
+        "jsonb" => SqlScalarType::Jsonb,
+        _ => return None,
+    })
+}
+
 /// Describes a relation with these column names and SQL types, whose rows have the given shapes.
 pub fn relation_desc(
     columns: &[(String, String)],
@@ -154,17 +172,8 @@ pub fn relation_desc(
     }
     let mut desc = RelationDesc::builder();
     for ((name, typ), shape) in columns.iter().zip_eq(shapes) {
-        let scalar_type = match typ.to_lowercase().as_str() {
-            "boolean" | "bool" => SqlScalarType::Bool,
-            "smallint" | "int2" => SqlScalarType::Int16,
-            "integer" | "int" | "int4" => SqlScalarType::Int32,
-            "bigint" | "int8" => SqlScalarType::Int64,
-            "double precision" | "double" | "float8" => SqlScalarType::Float64,
-            "text" => SqlScalarType::String,
-            "bytea" => SqlScalarType::Bytes,
-            "jsonb" => SqlScalarType::Jsonb,
-            _ => bail!("column {name} has unsupported type {typ}"),
-        };
+        let scalar_type = scalar_type(&typ.to_lowercase())
+            .ok_or_else(|| anyhow!("column {name} has unsupported type {typ}"))?;
         // Of the SQL types only `jsonb` can have a sum for its shape, so this one stands for a null.
         let nullable = matches!(shape, Shape::Sum(_)) && scalar_type != SqlScalarType::Jsonb;
         let typ = scalar_type.nullable(nullable);
@@ -180,12 +189,40 @@ pub fn relation_desc(
 /// Converts between rows of one `RelationDesc` and rows of one DDIR shape.
 #[derive(Clone, Debug)]
 pub struct RowCodec {
+    /// Comes before everything else in [`RowCodec::encode`].
+    projection: Option<Projection>,
     columns: Vec<(SqlColumnType, Shape)>,
     key: Group,
     val: Group,
 }
 
 impl RowCodec {
+    /// For a collection of which the program takes [these columns](Projection::new). The program
+    /// may use `Option` for a column that has no nulls, since it may not know that.
+    pub fn input(
+        desc: &RelationDesc,
+        columns: Option<&Vec<(String, String)>>,
+        shapes: &ColumnShapes,
+    ) -> Result<Self, anyhow::Error> {
+        let (projection, desc) = Projection::new(desc, columns)?;
+        let mut fields = Group::new(&shapes.0).1;
+        fields.extend(Group::new(&shapes.1).1);
+        let mut widened = RelationDesc::builder();
+        for (i, (name, typ)) in desc.iter().enumerate() {
+            let nullable = typ.scalar_type.clone().nullable(true);
+            let optional = fields
+                .get(i)
+                .is_some_and(|f| column_shape(&nullable).as_ref() == Some(f));
+            let typ = if optional { nullable } else { typ.clone() };
+            widened = widened.with_column(name.clone(), typ);
+        }
+        let codec = RowCodec::new(&widened.finish(), shapes)?;
+        Ok(RowCodec {
+            projection: Some(projection),
+            ..codec
+        })
+    }
+
     /// Fails if some column cannot be represented at its DDIR shape.
     pub fn new(desc: &RelationDesc, (key, val): &ColumnShapes) -> Result<Self, anyhow::Error> {
         let (key, mut shapes) = Group::new(key);
@@ -210,11 +247,25 @@ impl RowCodec {
             }
             columns.push((typ.clone(), shape.clone()));
         }
-        Ok(RowCodec { columns, key, val })
+        Ok(RowCodec {
+            projection: None,
+            columns,
+            key,
+            val,
+        })
     }
 
     /// Spells a Materialize row as DDIR text.
-    pub fn encode(&self, row: &Row) -> TextRow {
+    pub fn encode(&self, row: &Row) -> Result<TextRow, HostError> {
+        let projected;
+        let row = match &self.projection {
+            Some(projection) => {
+                let row = projection.apply(row);
+                projected = row.map_err(|e| HostError::Input(e.to_string()))?;
+                &projected
+            }
+            None => row,
+        };
         let mut fields = row
             .iter()
             .zip_eq(&self.columns)
@@ -235,10 +286,10 @@ impl RowCodec {
                 format!("tuple({})", fields.join(","))
             }
         };
-        TextRow {
+        Ok(TextRow {
             key: group(self.key),
             val: group(self.val),
-        }
+        })
     }
 
     /// Packs a DDIR row as a Materialize row. Fails if a value is out of range for its column.
@@ -324,7 +375,7 @@ fn from_json(json: serde_json::Value, shape: &Shape) -> Option<Value> {
     })
 }
 
-fn column_shape(typ: &SqlColumnType) -> Option<Shape> {
+pub fn column_shape(typ: &SqlColumnType) -> Option<Shape> {
     let shape = match typ.scalar_type {
         SqlScalarType::Bool
         | SqlScalarType::Int16
@@ -419,6 +470,6 @@ mod tests {
             key: "7".into(),
             val: val.to_string(),
         };
-        assert_eq!(codec.encode(&row), expected);
+        assert_eq!(codec.encode(&row).unwrap(), expected);
     }
 }

@@ -82,7 +82,7 @@ use crate::catalog::{
     RoleAttributesRaw,
 };
 use crate::names::{
-    Aug, CommentObjectId, DependencyIds, FullItemName, ItemQualifiers, ObjectId, QualifiedItemName,
+    Aug, CommentObjectId, DatabaseId, DependencyIds, FullItemName, ObjectId, QualifiedItemName,
     ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier, SystemObjectId,
 };
 
@@ -2164,8 +2164,8 @@ pub struct DdirRuntime {
     pub inputs: BTreeMap<String, GlobalId>,
     /// The replica size whose resources the host gets.
     pub size: String,
-    /// Where the runtime's tables go.
-    pub output_schema: ItemQualifiers,
+    /// Where the program's schemas are. The log and state are next to the runtime.
+    pub output_database: DatabaseId,
 }
 
 #[derive(Clone, Debug)]

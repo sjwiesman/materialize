@@ -477,6 +477,23 @@ pub fn check_plan(
     rbac_requirements.validate(catalog, session, resolved_ids)
 }
 
+/// Checks that a role may create objects in databases or schemas while it has no session.
+pub fn check_create_without_session(
+    catalog: &impl SessionCatalog,
+    role_id: RoleId,
+    containers: impl IntoIterator<Item = ObjectId>,
+) -> Result<(), UnauthorizedError> {
+    if role_id.is_system() || !catalog.system_vars().enable_rbac_checks() {
+        return Ok(());
+    }
+    let privileges = containers
+        .into_iter()
+        .map(|id| (SystemObjectId::Object(id), AclMode::CREATE, role_id))
+        .collect();
+    let role_membership = catalog.collect_role_membership(&role_id);
+    check_object_privileges(catalog, privileges, role_membership, role_id)
+}
+
 /// Returns true if RBAC is turned on for a session, false otherwise.
 pub fn is_rbac_enabled_for_session(
     system_vars: &SystemVars,
@@ -829,12 +846,11 @@ fn generate_rbac_requirements(
                 .map(|id| catalog.resolve_item_id(id));
             let mut privileges = generate_read_privileges(catalog, items, role_id);
             privileges.push((SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id));
-            for qualifiers in [&name.qualifiers, &runtime.output_schema] {
-                privileges.push((
-                    SystemObjectId::Object(qualifiers.clone().into()),
-                    AclMode::CREATE,
-                    role_id,
-                ));
+            for object_id in [
+                name.qualifiers.clone().into(),
+                ObjectId::Database(runtime.output_database),
+            ] {
+                privileges.push((SystemObjectId::Object(object_id), AclMode::CREATE, role_id));
             }
             RbacRequirements {
                 privileges,

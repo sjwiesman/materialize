@@ -34,6 +34,7 @@ pub struct DdirController {
     image: Option<String>,
     persist_location: PersistLocation,
     timestamp_oracle_url: Option<SensitiveUrl>,
+    persist_pubsub_url: String,
     deploy_generation: u64,
     secrets_args: SecretsReaderCliArgs,
     /// The addresses of the hosts that this process has launched.
@@ -46,6 +47,7 @@ impl DdirController {
         image: Option<String>,
         persist_location: PersistLocation,
         timestamp_oracle_url: Option<SensitiveUrl>,
+        persist_pubsub_url: String,
         deploy_generation: u64,
         secrets_args: SecretsReaderCliArgs,
     ) -> Self {
@@ -54,6 +56,7 @@ impl DdirController {
             image,
             persist_location,
             timestamp_oracle_url,
+            persist_pubsub_url,
             deploy_generation,
             secrets_args,
             addrs: Default::default(),
@@ -73,6 +76,11 @@ impl DdirController {
     /// Where hosts find the timestamp oracle.
     pub fn timestamp_oracle_url(&self) -> Option<&SensitiveUrl> {
         self.timestamp_oracle_url.as_ref()
+    }
+
+    /// Where hosts learn of new data in their shards.
+    pub fn persist_pubsub_url(&self) -> &str {
+        &self.persist_pubsub_url
     }
 
     /// Ensures that the runtime's host is running, and returns its HTTP address. The host reads its

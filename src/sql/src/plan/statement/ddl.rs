@@ -143,10 +143,9 @@ use crate::catalog::{
 use crate::iceberg::IcebergSinkConfigOptionExtracted;
 use crate::kafka_util::{KafkaSinkConfigOptionExtracted, KafkaSourceConfigOptionExtracted};
 use crate::names::{
-    Aug, CommentObjectId, DatabaseId, DependencyIds, ItemQualifiers, ObjectId, PartialItemName,
-    QualifiedItemName, ResolvedClusterName, ResolvedColumnReference, ResolvedDataType,
-    ResolvedDatabaseSpecifier, ResolvedIds, ResolvedItemName, ResolvedNetworkPolicyName,
-    SchemaSpecifier, SystemObjectId,
+    Aug, CommentObjectId, DatabaseId, DependencyIds, ObjectId, PartialItemName, QualifiedItemName,
+    ResolvedClusterName, ResolvedColumnReference, ResolvedDataType, ResolvedDatabaseSpecifier,
+    ResolvedIds, ResolvedItemName, ResolvedNetworkPolicyName, SchemaSpecifier, SystemObjectId,
 };
 use crate::normalize::{self, ident};
 use crate::plan::error::PlanError;
@@ -4560,30 +4559,9 @@ pub fn describe_create_ddir_runtime(
 
 generate_extracted_config!(DdirRuntimeOption, (Size, String));
 
-/// Checks that DDIR has a counterpart for each column's type.
-fn validate_ddir_columns(desc: &RelationDesc) -> Result<(), PlanError> {
-    for (name, typ) in desc.iter() {
-        match typ.scalar_type {
-            SqlScalarType::Bool
-            | SqlScalarType::Int16
-            | SqlScalarType::Int32
-            | SqlScalarType::Int64
-            | SqlScalarType::Float64
-            | SqlScalarType::String
-            | SqlScalarType::Bytes => (),
-            _ => sql_bail!(
-                "column {} has type {}, which DDIR programs do not support",
-                name.quoted(),
-                mz_pgrepr::Type::from(&typ.scalar_type).name(),
-            ),
-        }
-    }
-    Ok(())
-}
-
 pub fn plan_create_ddir_runtime(
     scx: &StatementContext,
-    mut stmt: CreateDdirRuntimeStatement<Aug>,
+    stmt: CreateDdirRuntimeStatement<Aug>,
 ) -> Result<Plan, PlanError> {
     scx.require_feature_flag(&vars::ENABLE_DDIR_RUNTIME)?;
 
@@ -4607,42 +4585,16 @@ pub fn plan_create_ddir_runtime(
         let item = scx.get_item_by_resolved_name(&input.from)?;
         let item_name = scx.catalog.minimal_qualification(item.name());
         match item.item_type() {
-            CatalogItemType::MaterializedView | CatalogItemType::Source => (),
-            // A writable table's shard alone does not tell which of its times are complete.
-            CatalogItemType::Table if item.writable_table_details().is_none() => (),
-            CatalogItemType::Table => sql_bail!(
-                "DDIR runtimes cannot read table {item_name} directly, use a materialized view of it"
-            ),
+            CatalogItemType::MaterializedView | CatalogItemType::Table => (),
             typ => sql_bail!("DDIR runtimes cannot read {item_name} because it is a {typ}"),
         }
-        let desc = item
-            .relation_desc()
-            .ok_or_else(|| sql_err!("{item_name} has no columns"))?;
-        validate_ddir_columns(&desc)?;
         let label = normalize::ident(input.label.clone());
         if inputs.insert(label.clone(), item.global_id()).is_some() {
             sql_bail!("input {} specified more than once", label.quoted());
         }
     }
 
-    let schema = scx.resolve_schema(stmt.output_schema.clone())?;
-    let output_schema = ItemQualifiers {
-        database_spec: schema.database().clone(),
-        schema_spec: schema.id().clone(),
-    };
-    if schema.id().is_temporary() || schema.id().is_system() {
-        sql_bail!(
-            "DDIR runtimes cannot write to schema {}",
-            stmt.output_schema
-        );
-    }
-    let schema_name = scx.catalog.resolve_full_schema_name(schema.name());
-    stmt.output_schema = UnresolvedSchemaName(
-        [schema_name.database.to_string(), schema_name.schema]
-            .into_iter()
-            .map(Ident::new)
-            .collect::<Result<_, _>>()?,
-    );
+    let output_database = scx.resolve_database(&stmt.output_database)?.id();
 
     let create_sql = normalize::create_statement(scx, Statement::CreateDdirRuntime(stmt))?;
     Ok(Plan::CreateDdirRuntime(CreateDdirRuntimePlan {
@@ -4651,7 +4603,7 @@ pub fn plan_create_ddir_runtime(
             create_sql,
             inputs,
             size,
-            output_schema,
+            output_database,
         },
         if_not_exists,
     }))
@@ -6500,6 +6452,25 @@ fn plan_drop_database(
                     "database '{}' cannot be dropped with RESTRICT while it contains schemas",
                     name,
                 );
+            }
+            let id = ObjectId::Database(database.id());
+            let dependents = scx.catalog.object_dependents(&vec![id]);
+            if !cascade
+                // A runtime comes after its own tables.
+                && let Some(id) = dependents.iter().rev().find_map(|id| match id {
+                    ObjectId::Item(id) => Some(id),
+                    _ => None,
+                })
+            {
+                let item = scx.catalog.get_item(id);
+                return Err(PlanError::DependentObjectsStillExist {
+                    object_type: "database".to_string(),
+                    object_name: database.name().to_string(),
+                    dependents: vec![(
+                        item.item_type().to_string(),
+                        scx.catalog.minimal_qualification(item.name()).to_string(),
+                    )],
+                });
             }
             Some(database.id())
         }

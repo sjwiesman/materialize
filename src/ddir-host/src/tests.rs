@@ -7,15 +7,21 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use differential_dataflow::consolidation::consolidate_updates;
 use mz_persist_client::Diagnostics;
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
 use mz_persist_client::cfg::PersistConfig;
 use mz_persist_client::critical::{CriticalReaderId, Opaque, SinceHandle};
-use mz_repr::{SqlScalarType, Timestamp};
+use mz_persist_types::codec_impls::UnitSchema;
+use mz_repr::{RelationDesc, SqlScalarType, Timestamp};
 use mz_storage_types::StorageDiff;
+use mz_storage_types::controller::TxnsCodecRow;
 use mz_storage_types::sources::SourceData;
+use mz_txn_wal::txns::TxnsHandle;
 
 use super::*;
 
@@ -47,6 +53,7 @@ fn collection(columns: &[(&str, SqlScalarType, bool)]) -> Collection {
     Collection {
         shard: ShardId::new(),
         desc: desc(columns),
+        txns: None,
     }
 }
 
@@ -66,6 +73,7 @@ fn config(program: &str, collections: &[(&str, &Collection)]) -> Config {
             .iter()
             .map(|(label, collection)| (label.to_string(), (*collection).clone()))
             .collect(),
+        columns: BTreeMap::new(),
         events: BTreeMap::new(),
         outputs: BTreeMap::new(),
         lookups: BTreeSet::new(),
@@ -923,4 +931,84 @@ async fn client_responds_at_the_time_of_a_change() {
         Datum::True,
     ]);
     assert_eq!(decided, [(accepted.to_string(), 7, 1)]);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn tables_are_read_through_their_transactions() {
+    use SqlScalarType::{Date, Int64, String};
+    let client = client().await;
+    let mut limits = collection(&[
+        ("account", String, false),
+        ("limit", Int64, false),
+        ("at", Date, true),
+    ]);
+    let txns_id = ShardId::new();
+    limits.txns = Some(txns_id);
+    let mut txns = TxnsHandle::<_, _, _, _, TxnsCodecRow>::open(
+        Timestamp::MIN,
+        client.clone(),
+        mz_txn_wal::all_dyncfgs(client.dyncfgs().clone()),
+        Arc::new(mz_txn_wal::metrics::Metrics::new(
+            &mz_ore::metrics::MetricsRegistry::new(),
+        )),
+        txns_id,
+        Opaque::encode(&0u64),
+    )
+    .await;
+    let writer = client
+        .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+            limits.shard,
+            Arc::new(limits.desc.clone()),
+            Arc::new(UnitSchema),
+            Diagnostics::for_tests(),
+        )
+        .await
+        .unwrap();
+    txns.register(Timestamp::new(1), [writer]).await.unwrap();
+
+    let seen = collection(&[("account", String, false), ("row", String, false)]);
+    let program = "input limits : (List(int), List(int)); output seen = limits;";
+    let mut config = config(program, &[("limits", &limits)]);
+    config.start = 1;
+    let columns = [("account", "text"), ("*", "json")];
+    let columns = columns.map(|(name, typ)| (name.to_string(), typ.to_string()));
+    config.columns.insert("limits".into(), columns.into());
+    config.outputs.insert("seen".into(), seen.clone());
+    hold(&client, seen.shard, &CriticalReaderId::new()).await;
+
+    let reader = CriticalReaderId::new();
+    for round in 1..5u64 {
+        let at = round * 10;
+        let mut host = Host::start(&client, config.clone()).await.unwrap();
+        let mut txn = txns.begin();
+        let limit = Datum::Int64(round.try_into().unwrap());
+        let row = Row::pack_slice(&[Datum::String("ann"), limit, Datum::Null]);
+        txn.write(&limits.shard, SourceData(Ok(row)), (), 1).await;
+        let apply = txn.commit_at(&mut txns, Timestamp::new(at)).await.unwrap();
+        // The next transaction writes nothing to this table, and time passes for it all the same.
+        let mut empty = txns.begin();
+        let _ = empty.commit_at(&mut txns, Timestamp::new(at + 5)).await;
+        // The table's own shard gets the row only now, and the host has to wait for that.
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            apply.apply(&mut txns).await
+        };
+        let (settled, tidy) = futures::join!(host.settle(at + 4), late);
+        settled.unwrap();
+        drop(host);
+        compact(&client, &config, &reader).await;
+        // The next host starts from a time that the transactions no longer know about.
+        let later = Timestamp::new(at + 8);
+        let mut cleanup = txns.begin();
+        cleanup.tidy(tidy);
+        cleanup.commit_at(&mut txns, later).await.unwrap();
+        txns.compact_to(later).await;
+    }
+    let rows = history(&client, &seen).await;
+    let expected = (1..5u64).map(|round| {
+        let json = format!(r#"{{\"account\":\"ann\",\"at\":null,\"limit\":{round}}}"#);
+        (format!(r#"("ann", "{json}")"#), round * 10, 1)
+    });
+    assert_eq!(rows, expected.collect::<Vec<_>>());
 }

@@ -4045,24 +4045,24 @@ COMMENT ON CONTAINER app IS 'x'
            ^
 
 parse-statement
-CREATE DDIR RUNTIME claims (SIZE '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT SCHEMA claims_out
+CREATE DDIR RUNTIME claims (SIZE '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT DATABASE claims_out
 ----
-CREATE DDIR RUNTIME claims (SIZE = '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT SCHEMA claims_out
+CREATE DDIR RUNTIME claims (SIZE = '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT DATABASE claims_out
 =>
-CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: false, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [DdirRuntimeInput { label: Ident("limits"), from: Name(UnresolvedItemName([Ident("public"), Ident("limits_mv")])) }, DdirRuntimeInput { label: Ident("other"), from: Name(UnresolvedItemName([Ident("t")])) }], output_schema: UnresolvedSchemaName([Ident("claims_out")]) })
+CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: false, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [DdirRuntimeInput { label: Ident("limits"), from: Name(UnresolvedItemName([Ident("public"), Ident("limits_mv")])) }, DdirRuntimeInput { label: Ident("other"), from: Name(UnresolvedItemName([Ident("t")])) }], output_database: UnresolvedDatabaseName(Ident("claims_out")) })
 
 parse-statement
-CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT SCHEMA db.claims_out
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT DATABASE claims_out
 ----
-CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT SCHEMA db.claims_out
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT DATABASE claims_out
 =>
-CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: true, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [], output_schema: UnresolvedSchemaName([Ident("db"), Ident("claims_out")]) })
+CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: true, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [], output_database: UnresolvedDatabaseName(Ident("claims_out")) })
 
 parse-statement
-CREATE DDIR RUNTIME claims OUTPUT SCHEMA claims_out
+CREATE DDIR RUNTIME claims OUTPUT DATABASE claims_out
 ----
 error: Expected left parenthesis, found OUTPUT
-CREATE DDIR RUNTIME claims OUTPUT SCHEMA claims_out
+CREATE DDIR RUNTIME claims OUTPUT DATABASE claims_out
                            ^
 
 parse-statement

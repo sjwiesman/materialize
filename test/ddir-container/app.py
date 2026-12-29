@@ -31,13 +31,15 @@ MANIFEST = {
     "program": Path("claims.ddp").read_text(),
     "events": {"claims": "pulse"},
     "outputs": {
-        "decisions": [
-            ["account", "text"],
-            ["id", "bigint"],
-            ["amount", "bigint"],
-            ["accepted", "boolean"],
-        ],
-        "available": [["account", "text"], ["amount", "bigint"]],
+        "claims_out": {
+            "decisions": [
+                ["account", "text"],
+                ["id", "bigint"],
+                ["amount", "bigint"],
+                ["accepted", "boolean"],
+            ],
+            "available": [["account", "text"], ["amount", "bigint"]],
+        },
     },
     "lookups": ["available"],
 }

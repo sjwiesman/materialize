@@ -3845,14 +3845,14 @@ impl<'a> Parser<'a> {
         } else {
             vec![]
         };
-        self.expect_keywords(&[OUTPUT, SCHEMA])?;
-        let output_schema = self.parse_schema_name()?;
+        self.expect_keywords(&[OUTPUT, DATABASE])?;
+        let output_database = self.parse_database_name()?;
         Ok(Statement::CreateDdirRuntime(CreateDdirRuntimeStatement {
             name,
             if_not_exists,
             options,
             inputs,
-            output_schema,
+            output_database,
         }))
     }
 

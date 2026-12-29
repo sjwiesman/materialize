@@ -862,6 +862,14 @@ impl CatalogState {
                     seen,
                 ));
             }
+            // These can be in another database, and may not have any tables here yet.
+            for (id, entry) in &self.entry_by_id {
+                if let CatalogItem::DdirRuntime(runtime) = entry.item()
+                    && runtime.output_database == database_id
+                {
+                    dependents.extend(self.item_dependents(*id, seen));
+                }
+            }
             dependents.push(object_id);
         }
         dependents
@@ -1961,7 +1969,7 @@ impl CatalogState {
                     global_id,
                     inputs: runtime.inputs,
                     size: runtime.size,
-                    output_schema: runtime.output_schema,
+                    output_database: runtime.output_database,
                     resolved_ids,
                 })
             }

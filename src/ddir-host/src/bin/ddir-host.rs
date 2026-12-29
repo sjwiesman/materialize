@@ -33,6 +33,7 @@ use mz_ddir_client::{
 };
 use mz_ddir_host::changes::{Reader, Side};
 use mz_ddir_host::{Config, Host, HostError, check, install, installed};
+use mz_dyncfg::ConfigUpdates;
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::CliConfig;
 use mz_ore::metrics::MetricsRegistry;
@@ -40,7 +41,9 @@ use mz_ore::netio::{Listener, SocketAddr, Stream};
 use mz_ore::now::SYSTEM_TIME;
 use mz_persist_client::cache::PersistClientCache;
 use mz_persist_client::cfg::PersistConfig;
-use mz_persist_client::rpc::PubSubClientConnection;
+use mz_persist_client::rpc::{
+    GrpcPubSubClient, PersistPubSubClient, PersistPubSubClientConfig, PubSubClientConnection,
+};
 use mz_persist_client::{PersistClient, PersistLocation};
 use mz_repr::{CatalogItemId, Timestamp};
 use mz_secrets::SecretsReader;
@@ -348,10 +351,23 @@ async fn main() -> Result<(), anyhow::Error> {
         .await?;
     let secrets = mz_secrets_loader::load(args.secrets).await?;
     let mut config = read_config(&*secrets, args.config_secret).await?;
+    let persist_cfg = PersistConfig::new_default_configs(&BUILD_INFO, SYSTEM_TIME.clone());
+    // The PubSub client only connects once the configs have been synced. Hosts keep the defaults.
+    persist_cfg.apply_from(&ConfigUpdates::default());
     let persist = PersistClientCache::new(
-        PersistConfig::new_default_configs(&BUILD_INFO, SYSTEM_TIME.clone()),
+        persist_cfg,
         &metrics_registry,
-        |_, _| PubSubClientConnection::noop(),
+        |persist_cfg, metrics| match &config.persist_pubsub_url {
+            Some(url) => {
+                let config = PersistPubSubClientConfig {
+                    url: url.clone(),
+                    caller_id: args.tracing.log_prefix.clone().unwrap_or_default(),
+                    persist_cfg: persist_cfg.clone(),
+                };
+                GrpcPubSubClient::connect(config, metrics)
+            }
+            None => PubSubClientConnection::noop(),
+        },
     );
     let client = persist
         .open(PersistLocation {
@@ -410,9 +426,11 @@ async fn main() -> Result<(), anyhow::Error> {
         outputs.clone(),
         config.log,
     )?;
+    let tick = config.tick;
     let config = Config {
         program: manifest.program.clone(),
         collections: config.inputs,
+        columns: manifest.inputs.clone(),
         events: manifest.events.clone(),
         outputs,
         lookups: manifest.lookups.clone(),
@@ -422,13 +440,14 @@ async fn main() -> Result<(), anyhow::Error> {
         clock: manifest.clock,
         start: config.start,
     };
-    run(&client, config, &manifest, &server, reader, rx).await
+    run(&client, config, &manifest, tick, &server, reader, rx).await
 }
 
 async fn run(
     client: &PersistClient,
     config: Config,
     manifest: &Manifest,
+    tick: Duration,
     server: &Server,
     reader: Reader,
     mut requests: mpsc::Receiver<Request>,
@@ -454,7 +473,7 @@ async fn run(
     // Before this, the outputs may have no contents to start a stream from.
     let mut reader = Some(reader);
     let mut held = (host.floor(), Instant::now() + HOLD_DURATION);
-    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    let mut ticks = tokio::time::interval(tick);
     // The commits whose clients wait for the outputs.
     let mut waiting: Vec<(u64, oneshot::Sender<Result<u64, Failure>>)> = vec![];
     loop {

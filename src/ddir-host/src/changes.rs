@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::anyhow;
+use differential_dataflow::consolidation::consolidate_updates;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use mz_ddir_client::{Change, Collection, Cut, Event, Kept, Manifest, Retention};
@@ -20,7 +21,7 @@ use mz_persist_types::ShardId;
 use mz_repr::Row;
 
 use crate::shard::{Upper, meet, passed};
-use crate::value::{ColumnShapes, RowCodec, TextRow};
+use crate::value::{RowCodec, TextRow};
 use crate::{HostError, program, shard, unpack_text};
 
 type Collections = BTreeMap<String, (Collection, RowCodec)>;
@@ -53,21 +54,28 @@ impl Reader {
         log: ShardId,
     ) -> Result<Self, anyhow::Error> {
         let prepared = program::prepare(&manifest.program, None)?;
-        let codecs = |collections: BTreeMap<String, Collection>,
-                      shapes: &BTreeMap<String, ColumnShapes>| {
+        let codecs = |collections: BTreeMap<String, Collection>, side| {
+            let shapes = match side {
+                Side::Inputs => &prepared.inputs,
+                Side::Outputs => &prepared.outputs,
+            };
             let collections = collections.into_iter().map(|(name, collection)| {
                 let shapes = shapes
                     .get(&name)
                     .ok_or_else(|| anyhow!("the program has no {name}"))?;
-                let codec = RowCodec::new(&collection.desc, shapes)?;
+                let desc = &collection.desc;
+                let codec = match side {
+                    Side::Inputs => RowCodec::input(desc, manifest.inputs.get(&name), shapes)?,
+                    Side::Outputs => RowCodec::new(desc, shapes)?,
+                };
                 Ok((name, (collection, codec)))
             });
             collections.collect::<Result<_, anyhow::Error>>()
         };
         Ok(Reader {
             client,
-            inputs: codecs(inputs, &prepared.inputs)?,
-            outputs: codecs(outputs, &prepared.outputs)?,
+            inputs: codecs(inputs, Side::Inputs)?,
+            outputs: codecs(outputs, Side::Outputs)?,
             log: shard::log(log),
             kept: manifest
                 .events
@@ -130,8 +138,7 @@ impl Reader {
             None => {
                 let mut uppers = vec![];
                 for (_, (collection, _)) in &collections {
-                    let appender = shard::appender(&self.client, collection).await?;
-                    uppers.push(appender.upper());
+                    uppers.push(shard::complete(&self.client, collection).await?);
                 }
                 match meet(uppers) {
                     Some(0) => return Err(HostError::TooNew),
@@ -181,18 +188,20 @@ fn cuts(
             let mut changes = BTreeMap::new();
             for (i, (name, (_, codec))) in state.collections.iter().enumerate() {
                 let ready = state.pending[i].extract_if(.., |(_, time, _)| passed(upper, *time));
-                let mut ready: Vec<_> = ready
-                    .map(|(row, time, diff)| {
-                        let text = codec.encode(&row);
-                        Change {
-                            key: text.key,
-                            val: text.val,
+                let ready = ready.map(|(row, time, diff)| Ok((codec.encode(&row)?, time, diff)));
+                let mut ready = ready.collect::<Result<Vec<_>, HostError>>()?;
+                // An input can change in columns that the program does not take.
+                consolidate_updates(&mut ready);
+                if !ready.is_empty() {
+                    let ready = ready.into_iter();
+                    let mut ready: Vec<_> = ready
+                        .map(|(TextRow { key, val }, time, diff)| Change {
+                            key,
+                            val,
                             time,
                             diff,
-                        }
-                    })
-                    .collect();
-                if !ready.is_empty() {
+                        })
+                        .collect();
                     ready.sort_by(|a, b| (a.time, a).cmp(&(b.time, b)));
                     changes.insert(name.clone(), ready);
                 }

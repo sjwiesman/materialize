@@ -67,6 +67,23 @@ pub struct HostConfig {
     /// The timestamp oracle of the environment, if hosts can use it.
     #[serde(default)]
     pub timestamp_oracle_url: Option<String>,
+    /// The server that tells hosts of new data in their shards. Without it they poll.
+    #[serde(default)]
+    pub persist_pubsub_url: Option<String>,
+    /// How often the time of a program with [`Clock::Host`] advances.
+    #[serde(default = "default_tick")]
+    pub tick: Duration,
+}
+
+fn default_tick() -> Duration {
+    Duration::from_secs(1)
+}
+
+/// A table that a program needs for one of its outputs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Output {
+    pub schema: String,
+    pub desc: RelationDesc,
 }
 
 /// A shard that holds a Materialize collection.
@@ -74,6 +91,9 @@ pub struct HostConfig {
 pub struct Collection {
     pub shard: ShardId,
     pub desc: RelationDesc,
+    /// The shard of the transactions that write this one, which says how far it is complete.
+    #[serde(default)]
+    pub txns: Option<ShardId>,
 }
 
 /// The columns of a log shard.
@@ -113,9 +133,16 @@ pub struct Manifest {
     /// The inputs that take events. The program's other inputs are collections.
     #[serde(default)]
     pub events: BTreeMap<String, Retention>,
-    /// The name and SQL type of each column of each output. A column is nullable if the program
-    /// gives it an `Option` type.
-    pub outputs: BTreeMap<String, Vec<(String, String)>>,
+    /// The columns that the program takes from a collection, in the order of its input's fields. Each
+    /// has a name and a type, which is that of the column, or `text` or `json` for any column. The
+    /// name `*` with the type `json` is an object of the whole row. A collection that is not here
+    /// gives all of its columns with their own types.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, Vec<(String, String)>>,
+    /// The outputs in each schema, with the name and SQL type of each column. An output is a table
+    /// of the same name. A schema that does not exist is created. A column is nullable if the
+    /// program gives it an `Option` type.
+    pub outputs: BTreeMap<String, BTreeMap<String, Vec<(String, String)>>>,
     /// The outputs that the host keeps in memory to answer a [`Lookup`]. Those that are not in
     /// `outputs` as well are not stored anywhere.
     #[serde(default)]
@@ -151,7 +178,7 @@ pub enum Status {
     /// No program is installed.
     NeedsProgram,
     /// The program is installed and needs these outputs.
-    NeedsOutputs(BTreeMap<String, RelationDesc>),
+    NeedsOutputs(BTreeMap<String, Output>),
     /// The outputs are durable up to this time, or complete if there is none.
     Running { upper: Option<u64> },
 }

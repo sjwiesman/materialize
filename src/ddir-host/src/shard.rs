@@ -18,9 +18,13 @@ use mz_persist_client::read::{Listen, ListenEvent, ReadHandle, Since};
 use mz_persist_client::write::WriteHandle;
 use mz_persist_client::{Diagnostics, PersistClient, ShardId};
 use mz_persist_types::codec_impls::UnitSchema;
+use mz_persist_types::txn::TxnsCodec;
 use mz_repr::{Row, Timestamp};
 use mz_storage_types::StorageDiff;
+use mz_storage_types::controller::TxnsCodecRow;
 use mz_storage_types::sources::SourceData;
+use mz_txn_wal::txn_cache::TxnsCache;
+use mz_txn_wal::txn_read::DataListenNext;
 use timely::progress::Antichain;
 
 use crate::HostError;
@@ -48,12 +52,20 @@ pub fn from_antichain(upper: &Antichain<Timestamp>) -> Upper {
 
 pub fn log(shard: ShardId) -> Collection {
     let desc = mz_ddir_client::log_desc();
-    Collection { shard, desc }
+    Collection {
+        shard,
+        desc,
+        txns: None,
+    }
 }
 
 pub fn state(shard: ShardId) -> Collection {
     let desc = mz_ddir_client::state_desc();
-    Collection { shard, desc }
+    Collection {
+        shard,
+        desc,
+        txns: None,
+    }
 }
 
 fn diagnostics(shard: ShardId) -> Diagnostics {
@@ -65,7 +77,7 @@ fn diagnostics(shard: ShardId) -> Diagnostics {
 
 pub async fn reader(
     client: &PersistClient,
-    Collection { shard, desc }: &Collection,
+    Collection { shard, desc, .. }: &Collection,
 ) -> Result<ReadHandle<SourceData, (), Timestamp, StorageDiff>, anyhow::Error> {
     let desc = Arc::new(desc.clone());
     Ok(client
@@ -93,39 +105,121 @@ pub async fn follow(
     let too_old =
         |since: Since<Timestamp>| HostError::TooOld(from_antichain(&since.0).unwrap_or(u64::MAX));
     let mut reader = reader(client, collection).await?;
-    let as_of = to_antichain(Some(start));
-    let mut first = None;
-    if contents {
-        let snapshot = reader.snapshot_and_fetch(as_of.clone()).await;
-        let rows = snapshot.map_err(too_old)?.into_iter();
-        let rows = rows.map(|((data, ()), _, diff)| Ok((row(data)?, start, diff)));
-        let rows = rows.collect::<Result<_, HostError>>()?;
-        first = Some(Ok((rows, start.checked_add(1))));
-    }
-    let listen = reader.listen(as_of).await.map_err(too_old)?;
-    let later = stream::unfold(Some(listen), async |listen| {
-        let mut listen = listen?;
-        let batch = next(&mut listen).await;
+    let as_of = Timestamp::new(start);
+    let mut read_to = Timestamp::MIN;
+    let mut txns = None;
+    let snapshot = match collection.txns {
+        Some(id) => {
+            let mut cache = TxnsCache::open(client, id, Some(collection.shard)).await;
+            let _ = cache.update_gt(&as_of).await;
+            let snapshot = cache.data_snapshot(collection.shard, as_of);
+            read_to = *snapshot.empty_to();
+            txns = Some(cache);
+            // The shard itself stands still between writes. This takes it past `start`, and the
+            // listen below needs that even if nobody wants the contents.
+            Some(snapshot.snapshot_and_fetch(&mut reader).await)
+        }
+        None if contents => Some(reader.snapshot_and_fetch(Antichain::from_elem(as_of)).await),
+        None => None,
+    };
+    let rows = snapshot.transpose().map_err(too_old)?;
+    let first = match rows {
+        Some(rows) if contents => {
+            let rows = rows.into_iter();
+            let rows = rows.map(|((data, ()), _, diff)| Ok((row(data)?, start, diff)));
+            let rows = rows.collect::<Result<_, HostError>>()?;
+            Some(Ok((rows, start.checked_add(1))))
+        }
+        _ => None,
+    };
+    let listen = reader
+        .listen(Antichain::from_elem(as_of))
+        .await
+        .map_err(too_old)?;
+    let follower = Follower {
+        shard: collection.shard,
+        listen,
+        txns,
+        read_to,
+        upper: as_of.step_forward(),
+    };
+    let later = stream::unfold(Some(follower), async |follower| {
+        let mut follower = follower?;
+        let batch = follower.next().await;
         let more = matches!(&batch, Ok((_, Some(_))));
-        Some((batch, more.then_some(listen)))
+        Some((batch, more.then_some(follower)))
     });
     Ok(stream::iter(first).chain(later).boxed())
 }
 
-async fn next(listen: &mut Listen<SourceData, (), Timestamp, StorageDiff>) -> Batch {
-    let mut rows = vec![];
-    loop {
-        for event in listen.fetch_next().await {
-            match event {
-                ListenEvent::Updates(updates) => {
-                    for ((data, ()), time, diff) in updates {
-                        rows.push((row(data)?, time.into(), diff));
+struct Follower {
+    shard: ShardId,
+    listen: Listen<SourceData, (), Timestamp, StorageDiff>,
+    /// Knows that times are complete which the shard itself has yet to reach.
+    txns: Option<TxnsCache<Timestamp, TxnsCodecRow>>,
+    /// The shard itself will get this far, so `txns` has nothing to add before.
+    read_to: Timestamp,
+    /// What [`Follower::next`] has returned everything before.
+    upper: Timestamp,
+}
+
+impl Follower {
+    async fn next(&mut self) -> Batch {
+        if let Some(txns) = &mut self.txns {
+            while self.read_to <= self.upper {
+                let _ = txns.update_ge(&self.upper).await;
+                match txns.data_listen_next(&self.shard, &self.upper) {
+                    DataListenNext::ReadDataTo(time) => self.read_to = time,
+                    DataListenNext::EmitLogicalProgress(upper) => {
+                        self.upper = upper;
+                        return Ok((vec![], Some(upper.into())));
+                    }
+                    DataListenNext::WaitForTxnsProgress => {
+                        let _ = txns.update_gt(&self.upper).await;
                     }
                 }
-                ListenEvent::Progress(upper) => return Ok((rows, from_antichain(&upper))),
+            }
+        }
+        let mut rows = vec![];
+        loop {
+            for event in self.listen.fetch_next().await {
+                match event {
+                    ListenEvent::Updates(updates) => {
+                        for ((data, ()), time, diff) in updates {
+                            rows.push((row(data)?, time.into(), diff));
+                        }
+                    }
+                    ListenEvent::Progress(upper) => {
+                        let Some(upper) = upper.into_option() else {
+                            return Ok((rows, None));
+                        };
+                        self.upper = self.upper.max(upper);
+                        return Ok((rows, Some(self.upper.into())));
+                    }
+                }
             }
         }
     }
+}
+
+/// Everything before this time is complete in a collection by now.
+pub async fn complete(
+    client: &PersistClient,
+    collection: &Collection,
+) -> Result<Upper, anyhow::Error> {
+    let Some(txns) = collection.txns else {
+        return Ok(appender(client, collection).await?.upper());
+    };
+    let (keys, vals) = TxnsCodecRow::schemas();
+    let mut writer = client
+        .open_writer::<SourceData, (), Timestamp, i64>(
+            txns,
+            Arc::new(keys),
+            Arc::new(vals),
+            diagnostics(txns),
+        )
+        .await?;
+    Ok(from_antichain(writer.fetch_recent_upper().await))
 }
 
 /// The accumulated rows as of a time that the shard has passed.
@@ -151,7 +245,7 @@ pub async fn snapshot(
 
 pub async fn appender(
     client: &PersistClient,
-    Collection { shard, desc }: &Collection,
+    Collection { shard, desc, .. }: &Collection,
 ) -> Result<Appender, anyhow::Error> {
     let desc = Arc::new(desc.clone());
     let mut writer = client

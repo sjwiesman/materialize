@@ -61,15 +61,6 @@ pub fn create_stmt_rename_schema_refs(
                 error: None,
             };
             visitor.visit_statement_mut(stmt);
-            if let Statement::CreateDdirRuntime(CreateDdirRuntimeStatement {
-                output_schema, ..
-            }) = stmt
-                && let [in_database, schema] = &mut *output_schema.0
-                && in_database.as_str() == database
-                && schema.as_str() == cur_schema
-            {
-                *schema = Ident::new_unchecked(new_schema);
-            }
 
             if let Some(e) = visitor.error.take() {
                 Err(e)

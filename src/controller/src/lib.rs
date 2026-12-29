@@ -768,6 +768,7 @@ impl Controller {
                 config.ddir_host_image,
                 persist_location,
                 config.timestamp_oracle_url,
+                config.persist_pubsub_url.clone(),
                 config.deploy_generation,
                 config.secrets_args.clone(),
             ),

@@ -2754,7 +2754,8 @@ fn array_create_scalar<'a>(
     Ok(datum.unwrap_array())
 }
 
-fn stringify_datum<'a, B>(
+/// Writes a non-null datum in the text format of its type.
+pub fn stringify_datum<'a, B>(
     buf: &mut B,
     d: Datum<'a>,
     ty: &SqlScalarType,

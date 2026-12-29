@@ -33,10 +33,7 @@ ALTER SYSTEM SET enable_ddir_runtime = true
 COMPLETE 0
 
 statement ok
-CREATE SCHEMA claims_out
-
-statement ok
-CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') OUTPUT SCHEMA claims_out
+CREATE DDIR RUNTIME claims (SIZE 'scale=1,workers=1') OUTPUT DATABASE materialize
 
 statement error unknown cluster replica size huge
 CREATE CONTAINER app (SIZE 'huge') IMAGE 'app:v1'

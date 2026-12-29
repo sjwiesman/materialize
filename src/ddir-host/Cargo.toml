@@ -20,6 +20,8 @@ interactive.workspace = true
 itertools.workspace = true
 mz-build-info = { path = "../build-info" }
 mz-ddir-client = { path = "../ddir-client" }
+mz-dyncfg = { path = "../dyncfg" }
+mz-expr = { path = "../expr" }
 mz-ore = { path = "../ore", default-features = false, features = ["async", "cli", "panic"] }
 mz-orchestrator-tracing = { path = "../orchestrator-tracing" }
 mz-persist-client = { path = "../persist-client" }
@@ -30,6 +32,7 @@ mz-secrets-cli = { path = "../secrets-cli" }
 mz-secrets-loader = { path = "../secrets-loader" }
 mz-storage-types = { path = "../storage-types" }
 mz-timestamp-oracle = { path = "../timestamp-oracle" }
+mz-txn-wal = { path = "../txn-wal" }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

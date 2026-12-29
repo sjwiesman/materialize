@@ -33,9 +33,9 @@ class DdirRuntime(Check):
 
                 > CREATE SCHEMA ddir_runtime_out2
 
-                > CREATE DDIR RUNTIME ddir_runtime1 (SIZE 'scale=1,workers=1') INPUTS (limits FROM ddir_runtime_mv) OUTPUT SCHEMA ddir_runtime_out1
+                > CREATE DDIR RUNTIME ddir_runtime_out1.ddir_runtime1 (SIZE 'scale=1,workers=1') INPUTS (limits FROM ddir_runtime_mv) OUTPUT DATABASE materialize
 
-                > CREATE DDIR RUNTIME ddir_runtime_dropped (SIZE 'scale=1,workers=1') OUTPUT SCHEMA ddir_runtime_out1
+                > CREATE DDIR RUNTIME ddir_runtime_out1.ddir_runtime_dropped (SIZE 'scale=1,workers=1') OUTPUT DATABASE materialize
 
                 # This makes one runtime read what another one writes.
                 > CREATE MATERIALIZED VIEW ddir_runtime_log_mv AS SELECT key FROM ddir_runtime_out1.ddir_runtime1_log
@@ -46,12 +46,12 @@ class DdirRuntime(Check):
             Testdrive(dedent(s))
             for s in [
                 """
-                > CREATE DDIR RUNTIME ddir_runtime2 (SIZE 'scale=1,workers=1') INPUTS (keys FROM ddir_runtime_log_mv) OUTPUT SCHEMA ddir_runtime_out2
+                > CREATE DDIR RUNTIME ddir_runtime_out2.ddir_runtime2 (SIZE 'scale=1,workers=1') INPUTS (keys FROM ddir_runtime_log_mv) OUTPUT DATABASE materialize
 
                 > ALTER SCHEMA ddir_runtime_out1 RENAME TO ddir_runtime_renamed
                 """,
                 """
-                > DROP DDIR RUNTIME ddir_runtime_dropped
+                > DROP DDIR RUNTIME ddir_runtime_renamed.ddir_runtime_dropped
 
                 > ALTER MATERIALIZED VIEW ddir_runtime_mv RENAME TO ddir_runtime_mv_renamed
                 """,
@@ -72,6 +72,6 @@ class DdirRuntime(Check):
                 ! DROP TABLE ddir_runtime_renamed.ddir_runtime1_state
                 contains:still depended upon by
 
-                ! CREATE DDIR RUNTIME ddir_runtime1 (SIZE 'scale=1,workers=1') OUTPUT SCHEMA ddir_runtime_out2
+                ! CREATE DDIR RUNTIME ddir_runtime_renamed.ddir_runtime1 (SIZE 'scale=1,workers=1') OUTPUT DATABASE materialize
                 contains:already exists
                 """))

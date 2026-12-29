@@ -9,23 +9,25 @@
 
 //! Creates DDIR runtimes and keeps their hosts running.
 //!
-//! A runtime's tables come in two steps. Its log and state exist from the start. Its outputs depend
-//! on the program, so they are created once the host has one and says what they are.
+//! A runtime's tables come in two steps. Its log and state exist from the start, next to it. Its
+//! outputs depend on the program, so they and their schemas are created once the host has one and
+//! says what they are.
 //!
 //! [`Coordinator::launch_ddir_runtime`] brings a host up to date with the catalog. It runs when the
 //! coordinator starts and whenever a runtime gets tables. The host's config is a secret, both because
 //! it has credentials and because the host can then restart without the coordinator.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use itertools::Itertools;
+use mz_catalog::SYSTEM_CONN_ID;
 use mz_catalog::memory::error::ErrorKind;
 use mz_catalog::memory::objects::{
     CatalogItem, DataSourceDesc, DdirRuntime, Table, TableDataSource,
 };
-use mz_ddir_client::{Collection, HostConfig, Status};
+use mz_ddir_client::{Collection, HostConfig, Output, Status};
 use mz_ore::collections::CollectionExt;
 use mz_ore::instrument;
 use mz_ore::retry::Retry;
@@ -33,8 +35,11 @@ use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, GlobalId, RelationDesc, RelationVersion, Timestamp};
 use mz_secrets::SecretsController;
 use mz_sql::catalog::CatalogError;
-use mz_sql::names::{QualifiedItemName, ResolvedIds};
+use mz_sql::names::{
+    DatabaseId, ItemQualifiers, ObjectId, QualifiedItemName, ResolvedDatabaseSpecifier, ResolvedIds,
+};
 use mz_sql::plan::{self, DdirRuntimeCollection, StatementContext};
+use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_storage_client::controller::DataSource;
 use mz_storage_types::sources::Timeline;
@@ -102,7 +107,7 @@ impl Coordinator {
                 global_id,
                 inputs: runtime.inputs.clone(),
                 size: runtime.size,
-                output_schema: runtime.output_schema.clone(),
+                output_database: runtime.output_database,
                 resolved_ids,
             }),
             owner_id: role_id,
@@ -123,7 +128,7 @@ impl Coordinator {
             ),
         ] {
             let table_name = QualifiedItemName {
-                qualifiers: runtime.output_schema.clone(),
+                qualifiers: name.qualifiers.clone(),
                 item: format!("{}_{suffix}", name.item),
             };
             ops.push(create_table_op(
@@ -163,7 +168,7 @@ impl Coordinator {
     pub(super) async fn create_ddir_outputs(
         &mut self,
         runtime_id: CatalogItemId,
-        outputs: BTreeMap<String, RelationDesc>,
+        outputs: BTreeMap<String, Output>,
     ) {
         let Some(entry) = self.catalog().try_get_entry(&runtime_id) else {
             return;
@@ -177,25 +182,37 @@ impl Coordinator {
         {
             return;
         }
-        let (name, owner_id) = (entry.name().clone(), *entry.owner_id());
-        let schema = runtime.output_schema.clone();
+        let (runtime_name, owner_id) = (entry.name().clone(), *entry.owner_id());
+        let database = runtime.output_database;
 
         let created: Result<(), AdapterError> = async {
+            let schemas = outputs.values().map(|output| output.schema.clone());
+            self.ensure_ddir_schemas(owner_id, database, schemas.collect())
+                .await?;
             let count = u64::try_from(outputs.len()).expect("known to fit");
             let ids = self.allocate_user_ids(count).await?;
             let mut ops = vec![];
-            for (ids, (output, desc)) in ids.into_iter().zip_eq(outputs) {
+            for (ids, (name, Output { schema, desc })) in ids.into_iter().zip_eq(outputs) {
+                let database_spec = ResolvedDatabaseSpecifier::Id(database);
+                let schema = self.catalog().resolve_schema_in_database(
+                    &database_spec,
+                    &schema,
+                    &SYSTEM_CONN_ID,
+                )?;
                 let table_name = QualifiedItemName {
-                    qualifiers: schema.clone(),
-                    item: output.clone(),
+                    qualifiers: ItemQualifiers {
+                        database_spec,
+                        schema_spec: schema.id.clone(),
+                    },
+                    item: name.clone(),
                 };
                 ops.push(create_table_op(
                     self.catalog(),
                     owner_id,
-                    (runtime_id, &name),
+                    (runtime_id, &runtime_name),
                     table_name,
                     ids,
-                    DdirRuntimeCollection::Output(output),
+                    DdirRuntimeCollection::Output(name),
                     desc,
                 )?);
             }
@@ -206,6 +223,43 @@ impl Coordinator {
             // The launch task asks again, so this can still succeed once the cause is gone.
             tracing::warn!(%runtime_id, %error, "cannot create the outputs of a DDIR runtime");
         }
+    }
+
+    /// Creates those schemas of a runtime's program that do not exist. They outlive the runtime.
+    ///
+    /// The program picks the names, so this checks that the runtime's owner may use them.
+    async fn ensure_ddir_schemas(
+        &mut self,
+        owner_id: RoleId,
+        database_id: DatabaseId,
+        schemas: BTreeSet<String>,
+    ) -> Result<(), AdapterError> {
+        let database_spec = ResolvedDatabaseSpecifier::Id(database_id);
+        let mut containers = vec![];
+        let mut ops = vec![];
+        for schema_name in schemas {
+            let existing = self.catalog().resolve_schema_in_database(
+                &database_spec,
+                &schema_name,
+                &SYSTEM_CONN_ID,
+            );
+            if let Ok(schema) = existing {
+                containers.push(ObjectId::Schema((database_spec, schema.id.clone())));
+            } else {
+                containers.push(ObjectId::Database(database_id));
+                ops.push(catalog::Op::CreateSchema {
+                    database_id: database_spec,
+                    schema_name,
+                    owner_id,
+                });
+            }
+        }
+        let catalog = self.catalog().for_sessionless_user(owner_id);
+        rbac::check_create_without_session(&catalog, owner_id, containers)?;
+        if !ops.is_empty() {
+            self.catalog_transact(None, ops).await?;
+        }
+        Ok(())
     }
 
     /// The first time at which all of a new runtime's tables are readable.
@@ -353,6 +407,7 @@ impl Coordinator {
             Collection {
                 shard: metadata.data_shard,
                 desc: metadata.relation_desc,
+                txns: metadata.txns_shard,
             }
         };
         let tables = DdirTables::new(self.catalog(), runtime_id);
@@ -385,6 +440,8 @@ impl Coordinator {
                 .ddir
                 .timestamp_oracle_url()
                 .map(|url| url.to_string_unredacted()),
+            persist_pubsub_url: Some(self.controller.ddir.persist_pubsub_url().to_string()),
+            tick: self.catalog().system_config().default_timestamp_interval(),
         }
     }
 }

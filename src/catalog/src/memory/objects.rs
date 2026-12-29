@@ -48,9 +48,8 @@ use mz_sql::catalog::{
     RoleAttributes, RoleMembership, RoleVars, SystemObjectType,
 };
 use mz_sql::names::{
-    Aug, CommentObjectId, DatabaseId, DependencyIds, FullItemName, ItemQualifiers,
-    QualifiedItemName, QualifiedSchemaName, ResolvedDatabaseSpecifier, ResolvedIds, SchemaId,
-    SchemaSpecifier,
+    Aug, CommentObjectId, DatabaseId, DependencyIds, FullItemName, QualifiedItemName,
+    QualifiedSchemaName, ResolvedDatabaseSpecifier, ResolvedIds, SchemaId, SchemaSpecifier,
 };
 use mz_sql::plan::{
     AutoScalingStrategy, ClusterSchedule, ComputeReplicaConfig, ComputeReplicaIntrospectionConfig,
@@ -1790,8 +1789,8 @@ pub struct DdirRuntime {
     pub inputs: BTreeMap<String, GlobalId>,
     /// The replica size whose resources the host gets.
     pub size: String,
-    /// Where the runtime's tables go.
-    pub output_schema: ItemQualifiers,
+    /// Where the program's schemas are. The log and state are next to the runtime.
+    pub output_database: DatabaseId,
     /// Other catalog objects referenced by this runtime.
     pub resolved_ids: ResolvedIds,
 }
