@@ -7176,6 +7176,8 @@ dependencies = [
  "http",
  "interactive",
  "itertools 0.16.0",
+ "mz-alloc",
+ "mz-alloc-default",
  "mz-build-info",
  "mz-ddir-client",
  "mz-dyncfg",

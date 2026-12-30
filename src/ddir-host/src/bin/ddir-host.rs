@@ -357,6 +357,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .tracing
         .configure_tracing(static_config, metrics_registry.clone())
         .await?;
+    mz_alloc::register_metrics_into(&metrics_registry).await;
     let secrets = mz_secrets_loader::load(args.secrets).await?;
     let mut config = read_config(&*secrets, args.config_secret).await?;
     let persist_cfg = PersistConfig::new_default_configs(&BUILD_INFO, SYSTEM_TIME.clone());

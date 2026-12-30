@@ -18,6 +18,8 @@ differential-dataflow.workspace = true
 futures.workspace = true
 interactive.workspace = true
 itertools.workspace = true
+mz-alloc = { path = "../alloc" }
+mz-alloc-default = { path = "../alloc-default", optional = true }
 mz-build-info = { path = "../build-info" }
 mz-ddir-client = { path = "../ddir-client" }
 mz-dyncfg = { path = "../dyncfg" }
@@ -47,3 +49,10 @@ http.workspace = true
 mz-ore = { path = "../ore", features = ["test"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process"] }
+
+[features]
+default = ["mz-alloc-default"]
+jemalloc = ["mz-alloc/jemalloc"]
+
+[package.metadata.unused-deps]
+ignore = ["mz-alloc-default"]

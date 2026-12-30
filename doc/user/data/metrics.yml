@@ -1292,6 +1292,25 @@ metrics:
   - replica_id
   source: src/cluster-client/src/metrics.rs
   visibility: internal
+- name: mz_ddir_host_step_part_seconds_bucket
+  help: The time that each part of a step of a DDIR program took.
+  labels:
+  - le
+  - part
+  source: src/ddir-host/src/metrics.rs
+  visibility: internal
+- name: mz_ddir_host_step_part_seconds_count
+  help: The time that each part of a step of a DDIR program took.
+  labels:
+  - part
+  source: src/ddir-host/src/metrics.rs
+  visibility: internal
+- name: mz_ddir_host_step_part_seconds_sum
+  help: The time that each part of a step of a DDIR program took.
+  labels:
+  - part
+  source: src/ddir-host/src/metrics.rs
+  visibility: internal
 - name: mz_determine_timestamp
   help: The total number of calls to determine_timestamp.
   labels:
