@@ -9,27 +9,31 @@
 //! Rewriting a program so that it can restart from a snapshot.
 //!
 //! A snapshot says what each input holds at some time, and not when it came to. For most operators
-//! that is enough: their output at a time follows from their inputs at that time. Two kinds of
-//! collection need more, and the rewritten program reports it through extra outputs and takes it
-//! back through extra inputs.
+//! that is enough: their output at a time follows from their inputs at that time. This includes
+//! `delay` and `join_function`, which take the new time from the row. At any time they hold what
+//! they make of their input, without the rows that are due later.
 //!
 //! A *feedback variable* outside of a loop holds what its `set` held one time earlier. Its contents
 //! are saved, and stand in for that earlier time after a restart.
 //!
-//! A *timed* collection depends on when updates happen, by way of `lift`, `join_function` (which
-//! `delay` is an instance of) or `half_join`. These act on each update alone, as do `map`, `+` and
-//! the other operators that need no index. An expression of such operators is therefore the sum of
+//! `lift` depends on when updates happen. Nearly always it is part of a *pulse*,
+//! `x | lift` less the same `| delay(t + 1)`, which holds the changes to `x` at the current time
+//! only. A pulse is right at a time if `x` is right then and one time earlier. So the restarted
+//! program begins earlier than the time that it resumes from, by the largest number of pulses that
+//! depend on each other ([`Prepared::lookback`]). Until it gets there some collections are wrong.
+//! Variables must not remember that, so they follow their saved history and not their `set`.
+//!
+//! What else comes from `lift`, and all that comes from `half_join`, is *timed*. The operators that
+//! need no index act on each update alone. An expression of such operators is therefore the sum of
 //! its value at the restart and its response to later updates. The former is saved where an operator
 //! that needs an index, or another scope, reads the expression. The latter is computed by dropping
-//! the snapshot's updates where the expression begins.
-//!
-//! What `join_function` has moved to a time after the restart is in neither part. Those rows are
-//! saved apart, each with the time that it is due.
+//! earlier updates where the expression begins. Rows that a timed `join_function` has moved to a
+//! time after the restart are in neither part. They are saved apart, each with the time it is due.
 //!
 //! `half_join` also reports the time of the row it finds. DDIR compacts such times as it runs, so
 //! they are not reproducible for a row that is older than the time carried by the stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::anyhow;
 use corgi::Shape;
@@ -64,12 +68,23 @@ pub struct Prepared {
     /// The outputs the program declares, without those of `saved`.
     pub outputs: BTreeMap<String, ColumnShapes>,
     pub saved: Vec<Saved>,
+    /// How many times before `as_of` the program must begin to be right from `as_of` on.
+    pub lookback: u64,
 }
 
-/// Parses `source` and rewrites it to resume from a snapshot at `as_of`, or to start afresh.
+/// The times that a restarted program runs through before it does anything new.
+#[derive(Clone, Copy, Debug)]
+pub struct Replay {
+    /// The time of the snapshot.
+    pub begin: u64,
+    /// The time to resume from.
+    pub as_of: u64,
+}
+
+/// Parses `source` and rewrites it to resume after `replay`, or to start afresh.
 ///
-/// Only the program depends on `as_of`. The rest is the same at each start.
-pub fn prepare(source: &str, as_of: Option<u64>) -> Result<Prepared, anyhow::Error> {
+/// Only the program depends on `replay`. The rest is the same at each start.
+pub fn prepare(source: &str, replay: Option<Replay>) -> Result<Prepared, anyhow::Error> {
     let mut program = parse(source)?;
     let outputs = interactive::validate::validate(&program, &|_| None)
         .map_err(|problems| anyhow!("invalid program: {}", problems.join("; ")))?
@@ -94,11 +109,14 @@ pub fn prepare(source: &str, as_of: Option<u64>) -> Result<Prepared, anyhow::Err
         prefix.push('_');
     }
     let mut rewrite = Rewrite {
-        after: as_of.map_or(Ok(-1), i64::try_from)?,
+        begin: replay.map_or(Ok(-1), |replay| i64::try_from(replay.begin))?,
+        after: replay.map_or(Ok(-1), |replay| i64::try_from(replay.as_of))?,
         prefix,
         saved: vec![],
+        next_time: next_time()?,
     };
-    let mut root = rewrite.scope(program.root, &inferred, ROOT_WIDTH)?;
+    let depths = vec![0; program.root.imports.len()];
+    let (mut root, lookback) = rewrite.scope(program.root, &inferred, ROOT_WIDTH, depths)?;
     for import in &mut root.imports {
         if matches!(import.from, Source::Parent(_)) {
             import.from = Source::Input(InputId::Name(import.name.clone()));
@@ -109,7 +127,17 @@ pub fn prepare(source: &str, as_of: Option<u64>) -> Result<Prepared, anyhow::Err
         inputs,
         outputs,
         saved: rewrite.saved,
+        lookback,
     })
+}
+
+/// The operator that moves each lifted row to the time after its own.
+fn next_time() -> Result<LinearOp, anyhow::Error> {
+    let source = "input i : (int, int); let o = i | delay((_, (_, (t))) -> ((t, 1) add));";
+    match parse(source)?.root.items.pop() {
+        Some(Item::Op(Node::Linear { mut ops, .. })) if ops.len() == 1 => Ok(ops.remove(0)),
+        other => Err(anyhow!("a delay became {other:?}")),
+    }
 }
 
 fn parse(source: &str) -> Result<Program, anyhow::Error> {
@@ -196,10 +224,98 @@ fn for_each_ref(item: &mut Item, f: &mut dyn FnMut(&mut Ref)) {
 }
 
 struct Rewrite {
-    /// Updates up to this time come from the snapshot.
+    /// The time to resume from. Whatever the program does up to then is not new.
     after: i64,
+    /// The time of the snapshot.
+    begin: i64,
     prefix: String,
     saved: Vec<Saved>,
+    next_time: LinearOp,
+}
+
+/// The pulses in a scope, by its items' indexes.
+#[derive(Default)]
+struct Pulses {
+    /// For each sum, the collections whose pulse it has, with the two inputs that make the pulse.
+    sums: BTreeMap<usize, Vec<(Ref, [Ref; 2])>>,
+    /// Items that are of no use outside of a pulse.
+    parts: BTreeSet<usize>,
+}
+
+impl Pulses {
+    fn find(scope: &Scope, next_time: &LinearOp) -> Self {
+        // The input of an item that is just this operator.
+        let input_of = |r: &Ref, op: &LinearOp| match r {
+            Ref::Local(i) => match &scope.items[*i] {
+                Item::Op(Node::Linear { input, ops }) if ops.as_slice() == [op.clone()] => {
+                    Some(input.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut found = Pulses::default();
+        let mut uses = BTreeMap::<usize, usize>::new();
+        let mut count = |r: &mut Ref| {
+            if let Ref::Local(i) | Ref::ChildExport(i, _) = r {
+                *uses.entry(*i).or_default() += 1;
+            }
+        };
+        for item in &scope.items {
+            for_each_ref(&mut item.clone(), &mut count);
+        }
+        for bind in &scope.binds {
+            count(&mut bind.value.clone());
+        }
+        for export in &scope.exports {
+            count(&mut export.value.clone());
+        }
+        for (at, item) in scope.items.iter().enumerate() {
+            let Item::Op(Node::Concat(inputs)) = item else {
+                continue;
+            };
+            let mut left = inputs.clone();
+            for negated in inputs {
+                let Some(delayed) = input_of(negated, &LinearOp::Negate) else {
+                    continue;
+                };
+                let Some(lifted) = input_of(&delayed, next_time) else {
+                    continue;
+                };
+                let Some(of) = input_of(&lifted, &LinearOp::Lift) else {
+                    continue;
+                };
+                if !left.contains(&lifted) || !left.contains(negated) {
+                    continue;
+                }
+                for part in [negated, &lifted] {
+                    let i = left.iter().position(|r| r == part);
+                    left.remove(i.expect("an input of the sum"));
+                    if let Ref::Local(i) = part {
+                        *uses.get_mut(i).expect("used here") -= 1;
+                    }
+                }
+                if let Ref::Local(i) | Ref::ChildExport(i, _) = &of {
+                    *uses.entry(*i).or_default() += 1;
+                }
+                let pulse = (of, [negated.clone(), lifted]);
+                found.sums.entry(at).or_default().push(pulse);
+            }
+        }
+        // An operator that only a useless one reads is useless too, and comes before it.
+        for (i, item) in scope.items.iter().enumerate().rev() {
+            let linear = matches!(item, Item::Op(Node::Linear { .. }));
+            if linear && uses.get(&i) == Some(&0) {
+                found.parts.insert(i);
+                for_each_ref(&mut item.clone(), &mut |r| {
+                    if let Ref::Local(i) = r {
+                        *uses.get_mut(i).expect("used here") -= 1;
+                    }
+                });
+            }
+        }
+        found
+    }
 }
 
 /// What an item of the original scope became.
@@ -209,6 +325,8 @@ enum Rewritten {
     /// The response of a timed collection to updates after the restart, and once something has
     /// needed it, the whole collection.
     Timed { later: Ref, whole: Option<Ref> },
+    /// Nothing, since only pulses read it.
+    Unused,
 }
 
 /// A scope under construction.
@@ -225,6 +343,10 @@ struct Builder<'a> {
     vars: BTreeMap<usize, Ref>,
     /// The later updates of collections that are not timed.
     gates: Vec<(Ref, Ref)>,
+    pulses: Pulses,
+    /// How many pulses in a row each import and item depends on.
+    import_depths: Vec<u64>,
+    depths: Vec<u64>,
 }
 
 impl Rewrite {
@@ -232,12 +354,19 @@ impl Rewrite {
     ///
     /// Imports and exports are only ever added at the end. An added import has a placeholder source,
     /// for the parent to replace by an import of its own with the same name.
+    ///
+    /// Also returns the largest number of pulses in a row that anything in the scope depends on.
     fn scope(
         &mut self,
         scope: Scope,
         shapes: &ScopeShapes,
         width: usize,
-    ) -> Result<Scope, anyhow::Error> {
+        import_depths: Vec<u64>,
+    ) -> Result<(Scope, u64), anyhow::Error> {
+        let pulses = match width {
+            ROOT_WIDTH => Pulses::find(&scope, &self.next_time),
+            _ => Pulses::default(),
+        };
         let mut builder = Builder {
             rewrite: self,
             shapes,
@@ -248,6 +377,9 @@ impl Rewrite {
             done: vec![],
             vars: BTreeMap::new(),
             gates: vec![],
+            pulses,
+            import_depths,
+            depths: vec![],
         };
         // A loop's variables start empty at each time.
         if width == ROOT_WIDTH {
@@ -260,6 +392,8 @@ impl Rewrite {
             }
         }
         for (i, item) in scope.items.into_iter().enumerate() {
+            let depth = builder.item_depth(i, &item);
+            builder.depths.push(depth);
             let done = builder.item(i, item)?;
             builder.done.push(done);
         }
@@ -270,6 +404,14 @@ impl Rewrite {
         let mut binds = scope.binds;
         for bind in &mut binds {
             bind.value = builder.whole(&bind.value)?;
+            let after = builder.rewrite.after;
+            if width == ROOT_WIDTH && after >= 0 {
+                // The saved history has the variable's contents up to `after`.
+                bind.value = builder.apply(
+                    bind.value.clone(),
+                    &format!("map(x -> (x, ())) | delay((_, _) -> ({after})) | map((x, _) -> x)"),
+                )?;
+            }
         }
         exports.append(&mut builder.exports);
         let mut out = Scope::new(scope.kind, scope.name);
@@ -278,7 +420,8 @@ impl Rewrite {
         out.items = builder.items;
         out.binds = binds;
         out.exports = exports;
-        Ok(out)
+        let depths = builder.import_depths.iter().chain(&builder.depths);
+        Ok((out, depths.copied().max().unwrap_or(0)))
     }
 }
 
@@ -289,16 +432,19 @@ struct Restored {
 
 impl Builder<'_> {
     fn item(&mut self, index: usize, item: Item) -> Result<Rewritten, anyhow::Error> {
+        if self.pulses.parts.contains(&index) {
+            return Ok(Rewritten::Unused);
+        }
         let later = match item {
             Item::Op(Node::Linear { input, ops }) => match ops.as_slice() {
-                [LinearOp::JoinFunction(function)] => {
+                [LinearOp::JoinFunction(function)] if self.is_timed(&input) => {
                     let input = self.later(&input)?;
                     let ops = vec![LinearOp::FlatMap(function.clone())];
                     let moves = self.push(Node::Linear { input, ops });
                     let shape = self.shape(index)?.clone();
                     self.delay(moves, &shape)?
                 }
-                ops if ops.iter().any(is_timed) || self.is_timed(&input) => {
+                ops if ops.contains(&LinearOp::Lift) || self.is_timed(&input) => {
                     let input = self.later(&input)?;
                     let ops = ops.to_vec();
                     self.push(Node::Linear { input, ops })
@@ -308,10 +454,29 @@ impl Builder<'_> {
                     return Ok(Rewritten::Whole(self.push(Node::Linear { input, ops })));
                 }
             },
-            Item::Op(Node::Concat(inputs)) if inputs.iter().any(|r| self.is_timed(r)) => {
-                let inputs = inputs.iter().map(|r| self.later(r));
-                let inputs = inputs.collect::<Result<_, _>>()?;
-                self.push(Node::Concat(inputs))
+            Item::Op(Node::Concat(mut inputs)) => {
+                let mut pulses = vec![];
+                for (of, parts) in self.pulses.sums.remove(&index).unwrap_or_default() {
+                    for part in parts {
+                        let i = inputs.iter().position(|r| *r == part);
+                        inputs.remove(i.expect("an input of the sum"));
+                    }
+                    pulses.push(self.pulse(&of)?);
+                }
+                let timed = inputs.iter().any(|r| self.is_timed(r));
+                let inputs = inputs.iter().map(|r| match timed {
+                    true => self.later(r),
+                    false => self.whole(r),
+                });
+                let mut inputs = inputs.collect::<Result<Vec<_>, _>>()?;
+                for pulse in pulses {
+                    inputs.push(if timed { self.gate(pulse)? } else { pulse });
+                }
+                let sum = self.push(Node::Concat(inputs));
+                if !timed {
+                    return Ok(Rewritten::Whole(sum));
+                }
+                sum
             }
             Item::Op(Node::Inspect { input, label }) if self.is_timed(&input) => {
                 let input = self.later(&input)?;
@@ -347,18 +512,61 @@ impl Builder<'_> {
         Ok(Rewritten::Timed { later, whole: None })
     }
 
+    /// The changes at the current time to `of`.
+    fn pulse(&mut self, of: &Ref) -> Result<Ref, anyhow::Error> {
+        let input = self.whole(of)?;
+        // The snapshot's rows did not all change when it was taken. Left out, they cannot start
+        // work that the program never did, such as a loop that does not end.
+        let begin = self.rewrite.begin;
+        let ops = vec![LinearOp::Lift];
+        let mut lifted = self.push(Node::Linear { input, ops });
+        if begin >= 0 {
+            lifted = self.apply(lifted, &format!("filter((_, (_, (t))) -> (t, {begin}) gt)"))?;
+        }
+        let ops = vec![self.rewrite.next_time.clone(), LinearOp::Negate];
+        let input = lifted.clone();
+        let ended = self.push(Node::Linear { input, ops });
+        Ok(self.push(Node::Concat(vec![lifted, ended])))
+    }
+
+    fn depth(&self, r: &Ref) -> u64 {
+        match r {
+            Ref::Import(i) => self.import_depths[*i],
+            Ref::Local(i) | Ref::ChildExport(i, _) => self.depths[*i],
+            // Its history is saved.
+            Ref::Var(_) if self.width == ROOT_WIDTH => 0,
+            // A loop has no pulses of its own.
+            Ref::Var(_) => self.import_depths.iter().copied().max().unwrap_or(0),
+        }
+    }
+
+    fn item_depth(&self, index: usize, item: &Item) -> u64 {
+        let mut depth = 0;
+        for_each_ref(&mut item.clone(), &mut |r| depth = depth.max(self.depth(r)));
+        let pulses = self.pulses.sums.get(&index).into_iter().flatten();
+        let pulses = pulses.map(|(of, _)| self.depth(of) + 1);
+        pulses.fold(depth, u64::max)
+    }
+
     fn child(&mut self, index: usize, mut child: Scope) -> Result<Rewritten, anyhow::Error> {
         let ItemShapes::Sub(shapes) = &self.shapes.items[index] else {
             unreachable!("shapes follow the program");
         };
+        let mut depths = vec![];
         for import in &mut child.imports {
-            if let Source::Parent(r) = &mut import.from {
-                *r = self.whole(r)?;
-            }
+            depths.push(match &mut import.from {
+                Source::Parent(r) => {
+                    let depth = self.depth(r);
+                    *r = self.whole(r)?;
+                    depth
+                }
+                _ => 0,
+            });
         }
         let width = self.width + usize::from(child.kind == ScopeKind::Loop);
         let (imports, exports) = (child.imports.len(), child.exports.len());
-        let mut child = self.rewrite.scope(child, shapes, width)?;
+        let (mut child, depth) = self.rewrite.scope(child, shapes, width, depths)?;
+        self.depths[index] = self.depths[index].max(depth);
         for import in &mut child.imports[imports..] {
             import.from = Source::Parent(self.import(&import.name, import.shape.clone()));
         }
@@ -434,6 +642,7 @@ impl Builder<'_> {
             (Rewritten::Whole(whole), _) => return Ok(whole.clone()),
             (Rewritten::Timed { whole: Some(r), .. }, _) => return Ok(r.clone()),
             (Rewritten::Timed { later, .. }, _) => later.clone(),
+            (Rewritten::Unused, _) => unreachable!("only pulses read it"),
         };
         let shape = self.shapes.of(r);
         let shape = known(&shape)?;
@@ -455,6 +664,11 @@ impl Builder<'_> {
             }
         }
         let whole = self.whole(r)?;
+        self.gate(whole)
+    }
+
+    /// The updates after the restart of a collection in the new scope.
+    fn gate(&mut self, whole: Ref) -> Result<Ref, anyhow::Error> {
         if let Some((_, gate)) = self.gates.iter().find(|(r, _)| *r == whole) {
             return Ok(gate.clone());
         }

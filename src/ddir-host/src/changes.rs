@@ -7,9 +7,10 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Follows what a program's inputs and outputs durably hold.
+//! Follows what a program's inputs and outputs hold.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use differential_dataflow::consolidation::consolidate_updates;
@@ -19,12 +20,16 @@ use mz_ddir_client::{Change, Collection, Cut, Event, Kept, Manifest, Retention};
 use mz_persist_client::PersistClient;
 use mz_persist_types::ShardId;
 use mz_repr::Row;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 
-use crate::shard::{Upper, meet, passed};
+use crate::live::{Live, Step};
+use crate::shard::{Upper, meet, passed, reached};
 use crate::value::{RowCodec, TextRow};
 use crate::{HostError, program, shard, unpack_text};
 
 type Collections = BTreeMap<String, (Collection, RowCodec)>;
+type Named = Vec<(String, (Collection, RowCodec))>;
 
 /// Everything needed to read a running program's inputs and outputs.
 #[derive(Clone, Debug)]
@@ -32,6 +37,7 @@ pub struct Reader {
     client: PersistClient,
     inputs: Collections,
     outputs: Collections,
+    live: Live,
     log: Collection,
     /// The inputs whose events stay.
     kept: BTreeSet<String>,
@@ -52,6 +58,7 @@ impl Reader {
         inputs: BTreeMap<String, Collection>,
         outputs: BTreeMap<String, Collection>,
         log: ShardId,
+        live: Live,
     ) -> Result<Self, anyhow::Error> {
         let prepared = program::prepare(&manifest.program, None)?;
         let codecs = |collections: BTreeMap<String, Collection>, side| {
@@ -76,6 +83,7 @@ impl Reader {
             client,
             inputs: codecs(inputs, Side::Inputs)?,
             outputs: codecs(outputs, Side::Outputs)?,
+            live,
             log: shard::log(log),
             kept: manifest
                 .events
@@ -130,14 +138,30 @@ impl Reader {
         if collections.is_empty() {
             return Err(HostError::InvalidRead("nothing to follow".into()));
         }
+        match side {
+            Side::Inputs => Ok(self.stored(&collections, from).await?.1),
+            Side::Outputs => {
+                let (steps, upper) = self.live.follow();
+                let (start, stored) = self.stored(&collections, from).await?;
+                Ok(self.clone().live(collections, stored, start, steps, upper))
+            }
+        }
+    }
 
+    /// Streams what the shards hold, after the time that this returns too. The contents at that time
+    /// come first if `from` does not say where to start.
+    async fn stored(
+        &self,
+        collections: &Named,
+        from: Option<u64>,
+    ) -> Result<(u64, BoxStream<'static, Result<Cut, HostError>>), HostError> {
         // A listen excludes its start, so the contents are only read where nothing precedes them.
         let (start, contents) = match from {
             Some(0) => (0, true),
             Some(from) => (from - 1, false),
             None => {
                 let mut uppers = vec![];
-                for (_, (collection, _)) in &collections {
+                for (_, (collection, _)) in collections {
                     uppers.push(shard::complete(&self.client, collection).await?);
                 }
                 match meet(uppers) {
@@ -152,13 +176,119 @@ impl Reader {
             let batch = shard::follow(&self.client, collection, start, contents).await?;
             batches.push(batch.map(move |batch| (i, batch)));
         }
-        Ok(cuts(collections, stream::select_all(batches)).boxed())
+        let cuts = cuts(collections.clone(), stream::select_all(batches));
+        Ok((start, cuts.boxed()))
     }
+
+    /// Continues a stream of what the shards hold with the steps, which follow `joined`. A follower
+    /// that is too slow for them returns to the shards.
+    fn live(
+        self,
+        collections: Named,
+        stored: BoxStream<'static, Result<Cut, HostError>>,
+        start: u64,
+        steps: broadcast::Receiver<Arc<Step>>,
+        joined: Upper,
+    ) -> BoxStream<'static, Result<Cut, HostError>> {
+        /// What comes next, given everything before `sent`.
+        struct State {
+            sent: Upper,
+            /// Read until it reaches the steps.
+            stored: Option<BoxStream<'static, Result<Cut, HostError>>>,
+            joined: Upper,
+            steps: broadcast::Receiver<Arc<Step>>,
+        }
+        // The contents at the start can be later than the steps' beginning after a restart.
+        let after = |joined: Upper, start: u64| joined.map(|joined| joined.max(start + 1));
+        let state = State {
+            sent: Some(0),
+            stored: Some(stored),
+            joined: after(joined, start),
+            steps,
+        };
+        stream::try_unfold(
+            (self, collections, state),
+            move |(reader, names, mut state)| async move {
+                loop {
+                    if state.sent.is_none() {
+                        return Ok(None);
+                    }
+                    let cut = if let Some(stored) = &mut state.stored {
+                        let Some(mut cut) = stored.next().await.transpose()? else {
+                            return Ok(None);
+                        };
+                        if reached(cut.upper, state.joined) {
+                            state.stored = None;
+                            cut.upper = state.joined;
+                            for changes in cut.changes.values_mut() {
+                                changes.retain(|change| passed(state.joined, change.time));
+                            }
+                            cut.changes.retain(|_, changes| !changes.is_empty());
+                        }
+                        cut
+                    } else {
+                        match state.steps.recv().await {
+                            Ok(step) => {
+                                let mut changes = BTreeMap::new();
+                                for (name, (_, codec)) in &names {
+                                    let rows = step.updates.get(name).into_iter();
+                                    let rows = rows.flat_map(|rows| rows.iter());
+                                    let new = rows.filter(|(_, t, _)| !passed(state.sent, *t));
+                                    let new = encode(codec, new)?;
+                                    if !new.is_empty() {
+                                        changes.insert(name.clone(), new);
+                                    }
+                                }
+                                let upper = step.upper;
+                                Cut { upper, changes }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                let (steps, joined) = reader.live.follow();
+                                let (start, stored) = reader.stored(&names, state.sent).await?;
+                                state.stored = Some(stored);
+                                state.joined = after(joined, start);
+                                state.steps = steps;
+                                continue;
+                            }
+                            Err(RecvError::Closed) => return Ok(None),
+                        }
+                    };
+                    if !reached(state.sent, cut.upper) {
+                        state.sent = cut.upper;
+                        return Ok(Some((cut, (reader, names, state))));
+                    }
+                }
+            },
+        )
+        .boxed()
+    }
+}
+
+/// In the spelling and order of a [`Cut`].
+fn encode<'a>(
+    codec: &RowCodec,
+    rows: impl Iterator<Item = &'a (Row, u64, i64)>,
+) -> Result<Vec<Change>, HostError> {
+    let rows = rows.map(|(row, time, diff)| Ok((codec.encode(row)?, *time, *diff)));
+    let mut rows = rows.collect::<Result<Vec<_>, HostError>>()?;
+    // An input can change in columns that the program does not take.
+    consolidate_updates(&mut rows);
+    let rows = rows
+        .into_iter()
+        .map(|(TextRow { key, val }, time, diff)| Change {
+            key,
+            val,
+            time,
+            diff,
+        });
+    let mut changes: Vec<_> = rows.collect();
+    changes.sort_by(|a, b| (a.time, a).cmp(&(b.time, b)));
+    Ok(changes)
 }
 
 /// Lines the collections up by time.
 fn cuts(
-    collections: Vec<(String, (Collection, RowCodec))>,
+    collections: Named,
     batches: impl StreamExt<Item = (usize, shard::Batch)> + Send + Unpin + 'static,
 ) -> impl StreamExt<Item = Result<Cut, HostError>> + Send {
     struct State<S> {
@@ -166,7 +296,7 @@ fn cuts(
         uppers: Vec<Upper>,
         pending: Vec<Vec<(Row, u64, i64)>>,
         sent: Upper,
-        collections: Vec<(String, (Collection, RowCodec))>,
+        collections: Named,
     }
     let state = State {
         batches,
@@ -188,21 +318,8 @@ fn cuts(
             let mut changes = BTreeMap::new();
             for (i, (name, (_, codec))) in state.collections.iter().enumerate() {
                 let ready = state.pending[i].extract_if(.., |(_, time, _)| passed(upper, *time));
-                let ready = ready.map(|(row, time, diff)| Ok((codec.encode(&row)?, time, diff)));
-                let mut ready = ready.collect::<Result<Vec<_>, HostError>>()?;
-                // An input can change in columns that the program does not take.
-                consolidate_updates(&mut ready);
+                let ready = encode(codec, ready.collect::<Vec<_>>().iter())?;
                 if !ready.is_empty() {
-                    let ready = ready.into_iter();
-                    let mut ready: Vec<_> = ready
-                        .map(|(TextRow { key, val }, time, diff)| Change {
-                            key,
-                            val,
-                            time,
-                            diff,
-                        })
-                        .collect();
-                    ready.sort_by(|a, b| (a.time, a).cmp(&(b.time, b)));
                     changes.insert(name.clone(), ready);
                 }
             }

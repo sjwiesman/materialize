@@ -42,6 +42,15 @@ pub fn passed(upper: Upper, time: u64) -> bool {
     upper.is_none_or(|upper| upper > time)
 }
 
+/// Whether `upper` is at `goal` or beyond.
+pub fn reached(upper: Upper, goal: Upper) -> bool {
+    match (upper, goal) {
+        (None, _) => true,
+        (Some(upper), Some(goal)) => upper >= goal,
+        (Some(_), None) => false,
+    }
+}
+
 pub fn to_antichain(upper: Upper) -> Antichain<Timestamp> {
     upper.map(Timestamp::new).into_iter().collect()
 }

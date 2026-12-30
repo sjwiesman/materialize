@@ -53,23 +53,58 @@ pub enum Value {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let list = |f: &mut fmt::Formatter<'_>, name, values: &[Value]| {
-            write!(f, "{name}(")?;
+        let mut out = String::new();
+        self.write(&mut out);
+        f.write_str(&out)
+    }
+}
+
+impl Value {
+    /// Appends the spelling that DDIR feeds use.
+    ///
+    /// Text is a list of its bytes, so most of what this writes is small integers. Those skip the
+    /// formatting machinery, which made a replayed workload take 10% longer.
+    pub fn write(&self, out: &mut String) {
+        let list = |out: &mut String, name, values: &[Value]| {
+            out.push_str(name);
             for (i, value) in values.iter().enumerate() {
                 if i > 0 {
-                    f.write_char(',')?;
+                    out.push(',');
                 }
-                write!(f, "{value}")?;
+                value.write(out);
             }
-            f.write_char(')')
+            out.push(')');
         };
-        match self {
-            Value::Int(x) => write!(f, "{x}"),
-            Value::Float(x) => write!(f, "{x:?}"),
-            Value::List(values) => list(f, "list", values),
-            Value::Tuple(values) => list(f, "tuple", values),
-            Value::Variant(lane, value) => write!(f, "inject({lane},{value})"),
-        }
+        let written = match self {
+            Value::Int(x @ 0..1000) => {
+                let digit = |n: i64| char::from(b'0' + u8::try_from(n % 10).expect("a digit"));
+                if *x >= 100 {
+                    out.push(digit(x / 100));
+                }
+                if *x >= 10 {
+                    out.push(digit(x / 10));
+                }
+                out.push(digit(*x));
+                Ok(())
+            }
+            Value::Int(x) => write!(out, "{x}"),
+            Value::Float(x) => write!(out, "{x:?}"),
+            Value::List(values) => {
+                list(out, "list(", values);
+                Ok(())
+            }
+            Value::Tuple(values) => {
+                list(out, "tuple(", values);
+                Ok(())
+            }
+            Value::Variant(lane, value) => {
+                let lane = write!(out, "inject({lane},");
+                value.write(out);
+                out.push(')');
+                lane
+            }
+        };
+        written.expect("writing to a string succeeds");
     }
 }
 

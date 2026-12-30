@@ -20,33 +20,44 @@
 //! Each output shard's upper says which of those it already holds. Appends to several shards need no
 //! transaction, since a reader compares them at the same time.
 //!
+//! For the same reason, nothing waits for those appends. Clients see results as soon as the log
+//! determines them, and every shard follows at its own pace.
+//!
 //! The program must stay the same for as long as its shards are in use.
 
 pub mod changes;
 mod engine;
+mod live;
+pub mod metrics;
 pub mod program;
 mod projection;
+mod save;
 pub mod shard;
 pub mod value;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZero;
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
-use differential_dataflow::consolidation::consolidate_updates;
+use differential_dataflow::consolidation::consolidate;
 use futures::StreamExt;
-use futures::future::join_all;
 use interactive::runtime::feed::FeedDecoder;
-use mz_ddir_client::{Clock, Collection, Event, Found, Manifest, Output, Retention};
+use mz_ddir_client::{Clock, Collection, Event, Found, Lookup, Manifest, Output, Retention};
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
 use mz_persist_client::{PersistClient, ShardId};
 use mz_repr::{Datum, Row};
 use tokio::sync::mpsc;
 
-use crate::engine::{Change, Engine, Feed, Update};
-use crate::program::Saved;
-use crate::shard::{Appender, Upper, from_antichain, meet, passed, row};
+use crate::engine::{Changes, Engine, Feed, Format, Update};
+pub use crate::live::Live;
+use crate::live::Step;
+use crate::metrics::Metrics;
+use crate::program::{Replay, Saved};
+use crate::save::Saver;
+use crate::shard::{Appender, Upper, from_antichain, meet, passed, reached, row};
 use crate::value::{ColumnShapes, RowCodec, TextRow};
 
 #[derive(Clone, Debug)]
@@ -77,6 +88,11 @@ pub struct Config {
     /// Slack makes an event see the collections as they were up to this long ago, and it delays SQL
     /// reads of the outputs at the current time by as much.
     pub slack: u64,
+    /// How many threads run the program.
+    pub workers: NonZero<usize>,
+    pub metrics: Metrics,
+    /// Where the results go before they are durable.
+    pub live: Live,
     pub clock: Clock,
     /// The time whose input contents the program starts from. Once every output and the state have a
     /// first commit, the program resumes just before the least of their uppers instead.
@@ -122,7 +138,8 @@ pub struct Host {
     feedback: bool,
     slack: u64,
     clock: Clock,
-    /// The time of the snapshot that this incarnation started from.
+    metrics: Metrics,
+    /// The time that this incarnation resumed from.
     start: u64,
     /// The engine has completed every time before this.
     frontier: Upper,
@@ -134,11 +151,16 @@ pub struct Host {
     pending: BTreeMap<String, Feed>,
     collections: BTreeMap<String, Upper>,
     progress: mpsc::Receiver<Result<(String, Feed), HostError>>,
+    /// Whether some collection can still progress.
+    listening: bool,
     _listeners: Vec<AbortOnDropHandle<()>>,
     log: Log,
     sinks: Vec<Sink>,
-    /// Where each program output goes.
-    routes: BTreeMap<String, Route>,
+    /// How far each sink has become durable, by its index.
+    saves: mpsc::UnboundedReceiver<Result<(usize, Upper), HostError>>,
+    live: Live,
+    /// The sink of each program output. The last one takes the state.
+    routes: BTreeMap<String, usize>,
     #[cfg(test)]
     crash: Option<Crash>,
 }
@@ -176,22 +198,11 @@ impl Log {
 
 #[derive(Debug)]
 struct Sink {
-    appender: Appender,
-    /// Updates at or beyond the shard's upper.
-    pending: Vec<(Row, u64, i64)>,
-}
-
-#[derive(Debug)]
-struct Route {
-    sink: usize,
-    format: Format,
-}
-
-#[derive(Debug)]
-enum Format {
-    Relation(RowCodec),
-    /// A row of the state shard, under this name.
-    State(String),
+    saver: Saver,
+    /// The shard's upper.
+    upper: Upper,
+    /// Updates at times that the engine has not completed.
+    pending: Changes,
 }
 
 /// Where a test makes the host fail.
@@ -202,6 +213,8 @@ enum Crash {
     AfterLog,
     /// While appending outputs, after exactly the sinks in this bit mask.
     Sinks(usize),
+    /// Never by itself, but only the sinks in this bit mask save anything.
+    Behind(usize),
 }
 
 impl Host {
@@ -226,49 +239,81 @@ impl Host {
         let state = shard::state(config.state);
         let mut targets = vec![];
         let mut routes = BTreeMap::new();
+        let mut formats = BTreeMap::new();
         for (name, target) in &config.outputs {
             let format = Format::Relation(
                 RowCodec::new(&target.desc, &prepared.outputs[name])
                     .map_err(|e| e.context(format!("output {name}")))?,
             );
-            let sink = targets.len();
-            routes.insert(name.clone(), Route { sink, format });
+            formats.insert(name.clone(), format);
+            routes.insert(name.clone(), targets.len());
             targets.push(target);
         }
         for Saved { name, .. } in &prepared.saved {
-            let sink = targets.len();
-            let format = Format::State(name.clone());
-            routes.insert(name.clone(), Route { sink, format });
+            formats.insert(name.clone(), Format::State(name.clone()));
+            routes.insert(name.clone(), targets.len());
         }
         targets.push(&state);
 
+        let (tx, saves) = mpsc::unbounded_channel();
         let mut sinks = vec![];
-        for target in &targets {
+        for (i, target) in targets.iter().enumerate() {
+            let appender = shard::appender(client, target).await?;
             sinks.push(Sink {
-                appender: shard::appender(client, target).await?,
+                upper: appender.upper(),
+                saver: Saver::start(i, appender, tx.clone(), config.metrics.save.clone()),
                 pending: vec![],
             });
         }
-        let resume = match meet(sinks.iter().map(|sink| sink.appender.upper())) {
+        let resume = match meet(sinks.iter().map(|sink| sink.upper)) {
             Some(resume) => resume,
             None => return Err(HostError::Finished),
         };
 
         let resumed = resume > config.start;
+        if resume <= config.start {
+            let row = TextRow {
+                key: config.start.to_string(),
+                val: String::new(),
+            };
+            let state = sinks.last_mut().expect("the state is always there");
+            state
+                .pending
+                .push((pack_text(ORIGIN, &row), config.start, 1));
+        }
         let start = if resumed { resume - 1 } else { config.start };
+        let first = if resumed { resume } else { 0 };
+        // The program does not repeat what was there at its start.
+        config.live.begin(if resumed { resume } else { start });
 
         let mut pending: BTreeMap<String, Feed> = BTreeMap::new();
         for Saved { name, .. } in &prepared.saved {
             // Finished from the start, but for the contents added below.
             pending.insert(name.clone(), Feed::default());
         }
+        let mut begin = start;
         if resumed {
-            prepared = program::prepare(&config.program, Some(start))?;
-            restore(client, &state, &prepared.saved, start, &mut pending).await?;
+            let lookback = prepared.lookback;
+            begin = start.saturating_sub(lookback).max(config.start);
+            let times = (begin, start);
+            let origin = restore(client, &state, &prepared.saved, times, &mut pending).await?;
+            if begin > start.saturating_sub(lookback).max(origin) {
+                return Err(anyhow!(
+                    "resuming from {start} takes {lookback} earlier times, but the state is only \
+                     readable from {begin}"
+                )
+                .into());
+            }
+            begin = begin.max(origin);
+            let replay = Replay {
+                begin,
+                as_of: start,
+            };
+            prepared = program::prepare(&config.program, Some(replay))?;
         }
 
         let appender = shard::appender(client, &log).await?;
-        let updates = read_log(client, &log, start, appender.upper()).await?;
+        let updates = read_log(client, &log, begin, appender.upper()).await?;
         for label in config.events.keys() {
             pending.insert(label.clone(), Feed::default());
         }
@@ -315,7 +360,7 @@ impl Host {
             let (client, tx) = (client.clone(), tx.clone());
             let name = format!("ddir-host-listen:{label}");
             let task = mz_ore::task::spawn(|| name, async move {
-                let done = listen(client, &label, source, codec, start, &tx).await;
+                let done = listen(client, &label, source, codec, begin, &tx).await;
                 if let Err(e) = done {
                     // The host is gone if this fails.
                     let _ = tx.send(Err(e)).await;
@@ -328,15 +373,22 @@ impl Host {
         for Saved { name, shape, .. } in &prepared.saved {
             inputs.insert(name.clone(), shape.clone());
         }
-        let outputs = routes.keys().cloned().collect();
-        let engine =
-            Engine::start(prepared.program, inputs, outputs, config.lookups, start).await?;
-        tracing::info!(start, resumed, "started ddir program");
-        Ok(Host {
+        let engine = Engine::start(
+            prepared.program,
+            inputs,
+            formats,
+            lookups.clone(),
+            (begin, first),
+            config.workers,
+        )
+        .await?;
+        tracing::info!(start, begin, resumed, "started ddir program");
+        let mut host = Host {
             engine,
             feedback: prepared.saved.iter().any(|saved| saved.momentary),
             slack: config.slack,
             clock: config.clock,
+            metrics: config.metrics,
             start,
             frontier: Some(start),
             lookups,
@@ -345,21 +397,29 @@ impl Host {
             collections: config
                 .collections
                 .into_keys()
-                .map(|label| (label, Some(start)))
+                .map(|label| (label, Some(begin)))
                 .collect(),
             progress,
+            listening: !listeners.is_empty(),
             _listeners: listeners,
             log,
             sinks,
+            saves,
+            live: config.live,
             routes,
             #[cfg(test)]
             crash: None,
-        })
+        };
+        if resumed {
+            // Until then a lookup can wait forever for a step that only the same task takes.
+            host.replay().await?;
+        }
+        Ok(host)
     }
 
     /// The time up to which every output is durable.
     pub fn upper(&self) -> Upper {
-        meet(self.sinks.iter().map(|sink| sink.appender.upper()))
+        meet(self.sinks.iter().map(|sink| sink.upper))
     }
 
     /// The time of the last commit, or one that no commit can have anymore.
@@ -406,7 +466,9 @@ impl Host {
         if matches!(self.crash, Some(Crash::BeforeLog)) {
             return Err(anyhow!("crash").into());
         }
+        let timer = self.metrics.log.start_timer();
         let updates = log.append(updates, Some(time + 1)).await?;
+        timer.observe_duration();
         log.pulses = pulses;
         #[cfg(test)]
         if matches!(self.crash, Some(Crash::AfterLog)) {
@@ -434,23 +496,45 @@ impl Host {
         if stored.is_none() || upper.is_some_and(|upper| passed(stored, upper - 1)) {
             return Ok(());
         }
+        let timer = self.metrics.log.start_timer();
         let updates = self.log.append(vec![], upper).await?;
+        timer.observe_duration();
         self.feed(updates);
         Ok(())
     }
 
-    /// Waits until some input collection progresses. Returns false once none ever will. This is
-    /// cancel safe.
-    pub async fn changed(&mut self) -> Result<bool, HostError> {
-        match self.progress.recv().await {
-            Some(progress) => self.absorb(progress).map(|()| true),
-            None => Ok(false),
+    /// Whether some input collection can still progress.
+    pub fn listening(&self) -> bool {
+        self.listening
+    }
+
+    /// Waits until some input collection progresses or finishes, or some output becomes durable. This
+    /// is cancel safe.
+    pub async fn changed(&mut self) -> Result<(), HostError> {
+        tokio::select! {
+            saved = self.saves.recv() => self.note(saved.context("nothing saves the outputs")?),
+            progress = self.progress.recv(), if self.listening => match progress {
+                Some(progress) => self.absorb(progress),
+                None => {
+                    self.listening = false;
+                    Ok(())
+                }
+            },
         }
     }
 
-    /// Processes what the inputs allow and makes the results durable. Returns whether that advanced
-    /// the outputs.
+    fn note(&mut self, saved: Result<(usize, Upper), HostError>) -> Result<(), HostError> {
+        let (sink, upper) = saved?;
+        self.sinks[sink].upper = upper;
+        Ok(())
+    }
+
+    /// Processes what the inputs allow. Returns whether that advanced the outputs, which become
+    /// durable later. This only waits for that if too much is not durable yet.
     pub async fn step(&mut self) -> Result<bool, HostError> {
+        while let Ok(saved) = self.saves.try_recv() {
+            self.note(saved)?;
+        }
         while let Ok(progress) = self.progress.try_recv() {
             self.absorb(progress)?;
         }
@@ -465,6 +549,12 @@ impl Host {
         } else if self.log.inputs.is_empty() && !self.collections.is_empty() {
             self.close_log(None).await?;
         }
+        self.process().await
+    }
+
+    /// [`Host::step`] for the inputs as they are.
+    async fn process(&mut self) -> Result<bool, HostError> {
+        let collections = meet(self.collections.values().copied());
         let log = self.log.appender.upper();
         let frontier = meet([collections, log]);
         if frontier.is_none() && self.feedback {
@@ -479,83 +569,78 @@ impl Host {
         for label in self.log.inputs.keys() {
             feeds.entry(label.clone()).or_default().upper = log;
         }
-        for (output, changes) in self.engine.step(feeds).await? {
-            let route = &self.routes[&output];
-            let sink = &mut self.sinks[route.sink];
-            for Change {
-                key,
-                val,
-                time,
-                diff,
-            } in changes
-            {
-                // Already stored by an earlier incarnation.
-                if !passed(sink.appender.upper(), time) {
-                    let row = match &route.format {
-                        Format::Relation(codec) => codec
-                            .decode(key, val)
-                            .map_err(|e| e.context(format!("output {output}")))?,
-                        Format::State(variable) => {
-                            let (key, val) = (key.to_string(), val.to_string());
-                            pack_text(variable, &TextRow { key, val })
-                        }
-                    };
-                    sink.pending.push((row, time, diff));
-                }
-            }
-        }
-
-        // Finish the other appends before reporting an error, as a crash would not prevent them.
-        #[cfg(test)]
-        let crash = self.crash;
-        let appends = self
-            .sinks
-            .iter_mut()
-            .enumerate()
-            .map(|(_i, sink)| async move {
-                #[cfg(test)]
-                if matches!(crash, Some(Crash::Sinks(mask)) if mask & (1 << _i) == 0) {
-                    return Err(anyhow!("crash").into());
-                }
-                sink.append(frontier).await
-            });
-        join_all(appends)
-            .await
-            .into_iter()
-            .collect::<Result<(), _>>()?;
-        #[cfg(test)]
-        if crash.is_some() {
-            return Err(anyhow!("crash").into());
+        let timer = self.metrics.dataflow.start_timer();
+        let results = self.engine.step(feeds).await?;
+        timer.observe_duration();
+        for (output, changes) in results {
+            self.sinks[self.routes[&output]].pending.extend(changes);
         }
         self.frontier = frontier;
+
+        let mut ready = vec![];
+        for sink in &mut self.sinks {
+            let done = |(_, time, _): &mut (Row, u64, i64)| passed(frontier, *time);
+            let updates: Changes = sink.pending.extract_if(.., done).collect();
+            ready.push(Arc::new(updates));
+        }
+        let state = self.sinks.len() - 1;
+        let relations = self.routes.iter().filter(|(_, sink)| **sink != state);
+        let relations = relations.map(|(name, sink)| (name.clone(), Arc::clone(&ready[*sink])));
+        self.live.publish(Step {
+            upper: frontier,
+            updates: relations.collect(),
+        });
+
+        let timer = self.metrics.outputs.start_timer();
+        for (i, updates) in ready.into_iter().enumerate() {
+            #[cfg(test)]
+            if let Some(Crash::Sinks(mask) | Crash::Behind(mask)) = self.crash
+                && mask & (1 << i) == 0
+            {
+                continue;
+            }
+            if !self.sinks[i].saver.save(updates, frontier).await {
+                // It says why it stopped.
+                while !self.saves.is_empty() {
+                    self.changed().await?;
+                }
+                return Err(anyhow!("nothing saves output {i}").into());
+            }
+        }
+        timer.observe_duration();
+        #[cfg(test)]
+        if let Some(Crash::Sinks(mask)) = self.crash {
+            self.saved(mask).await?;
+            return Err(anyhow!("crash").into());
+        }
         Ok(true)
     }
 
-    /// The rows of an output that have `key`, as of a time that is durable.
-    pub async fn lookup(
-        &self,
-        output: String,
-        key: String,
-        at: u64,
-    ) -> Result<Vec<Found>, HostError> {
-        let shape = self.lookups.get(&output).ok_or_else(|| {
-            HostError::InvalidRead(format!(
-                "the program keeps no output {output:?} for lookups"
-            ))
-        })?;
-        FeedDecoder::new(shape, &Shape::Unit)
-            .push(&key, None, 1)
-            .map_err(HostError::InvalidRead)?;
-        if !passed(self.upper(), at) {
-            return Err(HostError::TooNew);
+    /// The rows that each lookup finds. The outputs must have reached their times.
+    pub async fn lookup(&self, lookups: Vec<Lookup>) -> Result<Vec<Vec<Found>>, HostError> {
+        for Lookup { output, key, at } in &lookups {
+            let shape = self.lookups.get(output).ok_or_else(|| {
+                HostError::InvalidRead(format!(
+                    "the program keeps no output {output:?} for lookups"
+                ))
+            })?;
+            FeedDecoder::new(shape, &Shape::Unit)
+                .push(key, None, 1)
+                .map_err(HostError::InvalidRead)?;
+            if !passed(self.frontier, *at) {
+                return Err(HostError::TooNew);
+            }
+            if *at < self.floor {
+                return Err(HostError::TooOld(self.floor));
+            }
         }
-        if at < self.floor {
-            return Err(HostError::TooOld(self.floor));
-        }
-        let found = self.engine.lookup(output, key, at).await?;
-        let found = found.into_iter().map(|(val, diff)| Found {
-            val: val.to_string(),
-            diff,
+        let found = self.engine.lookup(lookups).await?;
+        let found = found.into_iter().map(|rows| {
+            let rows = rows.into_iter().map(|(val, diff)| (val.to_string(), diff));
+            let mut rows: Vec<_> = rows.collect();
+            consolidate(&mut rows);
+            let rows = rows.into_iter().map(|(val, diff)| Found { val, diff });
+            rows.collect()
         });
         Ok(found.collect())
     }
@@ -568,7 +653,9 @@ impl Host {
     /// Gives up lookups before `at`. This saves memory.
     pub async fn trim(&mut self, at: u64) -> Result<(), HostError> {
         if at > self.floor {
+            let timer = self.metrics.trim.start_timer();
             self.engine.trim(at).await?;
+            timer.observe_duration();
             self.floor = at;
         }
         Ok(())
@@ -577,8 +664,52 @@ impl Host {
     /// Runs until the outputs are durable at `time`.
     pub async fn settle(&mut self, time: u64) -> Result<(), HostError> {
         while !passed(self.upper(), time) {
-            if !self.step().await? && !self.changed().await? {
+            // Even a step that advances nothing can learn that the outputs are durable.
+            if self.step().await? || passed(self.upper(), time) {
+                continue;
+            }
+            if !self.listening && reached(self.upper(), self.frontier) {
                 return Err(anyhow!("no input can advance the program past {time}").into());
+            }
+            self.changed().await?;
+        }
+        Ok(())
+    }
+
+    /// Runs until the engine has completed the time that this incarnation resumed from. The log is
+    /// already past it, and must not be closed further before clients had a chance to commit.
+    async fn replay(&mut self) -> Result<(), HostError> {
+        while !passed(self.frontier, self.start) {
+            if self.process().await? {
+                continue;
+            }
+            if !self.listening {
+                let start = self.start;
+                return Err(anyhow!("the inputs do not reach {start}").into());
+            }
+            self.changed().await?;
+        }
+        Ok(())
+    }
+
+    /// Runs until the engine has completed `time`, whatever is durable.
+    #[cfg(test)]
+    async fn complete(&mut self, time: u64) -> Result<(), HostError> {
+        while !passed(self.frontier, time) {
+            if !self.step().await? {
+                self.changed().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until the sinks in this bit mask have everything that the engine has completed.
+    #[cfg(test)]
+    async fn saved(&mut self, mask: usize) -> Result<(), HostError> {
+        let sinks = (0..self.sinks.len()).filter(|i| mask & (1 << i) != 0);
+        for sink in sinks {
+            while !reached(self.sinks[sink].upper, self.frontier) {
+                self.changed().await?;
             }
         }
         Ok(())
@@ -594,30 +725,19 @@ impl Host {
     }
 }
 
-impl Sink {
-    /// Stores the pending updates before `upper`, unless the shard is already there.
-    async fn append(&mut self, upper: Upper) -> Result<(), HostError> {
-        let stored = self.appender.upper();
-        self.pending.retain(|(_, time, _)| !passed(stored, *time));
-        if stored.is_none() || upper.is_some_and(|upper| passed(stored, upper - 1)) {
-            return Ok(());
-        }
-        let pending = std::mem::take(&mut self.pending);
-        let (mut ready, pending): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .partition(|(_, time, _)| passed(upper, *time));
-        self.pending = pending;
-        consolidate_updates(&mut ready);
-        self.appender.append(ready, upper).await
-    }
-}
-
 /// Checks that a program can run with these inputs, and describes its outputs.
 pub fn check(
     manifest: &Manifest,
     collections: &BTreeMap<String, Collection>,
 ) -> Result<BTreeMap<String, Output>, anyhow::Error> {
     let prepared = program::prepare(&manifest.program, None)?;
+    if prepared.lookback > MAX_LOOKBACK {
+        bail!(
+            "{} collections in a row depend on when the one before changed, and the limit is \
+             {MAX_LOOKBACK}",
+            prepared.lookback
+        );
+    }
     check_inputs(collections, &manifest.inputs, &manifest.events, &prepared)?;
     if manifest.clock == Clock::Events && manifest.events.is_empty() {
         bail!("a program without event inputs cannot have events for its clock");
@@ -689,8 +809,16 @@ fn check_inputs(
     Ok(())
 }
 
+/// A restart reads this many times before the least upper of the state and the outputs. This must
+/// be less than the milliseconds that Materialize's default compaction window keeps readable.
+const MAX_LOOKBACK: u64 = 100;
+
 /// The input name of the log's manifest, which no program can use for an input.
 const MANIFEST: &str = "";
+
+/// The name of the state's row that has the time the program first started, which no saved
+/// collection has.
+const ORIGIN: &str = "";
 
 /// Durably records the manifest that belongs to an empty log. Given the same `start`, only one of
 /// several concurrent calls succeeds.
@@ -747,23 +875,28 @@ fn unpack_text(row: &Row) -> (String, TextRow) {
     (name, TextRow { key, val })
 }
 
-/// Feeds the saved contents at `start` to the inputs that take them.
+/// Feeds the saved contents from `begin` through `end` to the inputs that take them. Returns when
+/// the program first started.
 async fn restore(
     client: &PersistClient,
     state: &Collection,
     saved: &[Saved],
-    start: u64,
+    (begin, end): (u64, u64),
     pending: &mut BTreeMap<String, Feed>,
-) -> Result<(), HostError> {
-    if saved.is_empty() {
-        return Ok(());
-    }
+) -> Result<u64, HostError> {
     let momentary: BTreeMap<_, _> = saved
         .iter()
         .map(|saved| (saved.name.as_str(), saved.momentary))
         .collect();
-    for (row, diff) in shard::snapshot(client, state, start).await? {
-        let (name, row) = unpack_text(&row);
+    let mut origin = None;
+    for (name, update) in read_text(client, state, begin, end.checked_add(1)).await? {
+        if update.time > end {
+            continue;
+        }
+        if name == ORIGIN {
+            origin = update.row.key.parse().ok();
+            continue;
+        }
         let momentary = momentary
             .get(name.as_str())
             .ok_or_else(|| anyhow!("the state has unknown name {name}"))?;
@@ -771,15 +904,16 @@ async fn restore(
         if *momentary {
             // From the next time on, the variable follows its own `set`.
             updates.push(Update {
-                row: row.clone(),
-                time: start + 1,
-                diff: -diff,
+                row: update.row.clone(),
+                time: end + 1,
+                diff: -update.diff,
             });
         }
-        let time = start;
-        updates.push(Update { row, time, diff });
+        updates.push(update);
     }
-    Ok(())
+    Ok(origin.context(
+        "the state does not say when the program started, so an incompatible version wrote it",
+    )?)
 }
 
 /// Reads the log's events up to its `upper`, moving those before `start` to it.
@@ -789,16 +923,29 @@ async fn read_log(
     start: u64,
     upper: Upper,
 ) -> Result<Vec<(String, Update)>, HostError> {
-    let mut events = vec![];
     // The log is empty if it has not reached `start`, since commits start after it.
     if !passed(upper, start) {
-        return Ok(events);
+        return Ok(vec![]);
     }
-    let mut subscribe = shard::reader(client, log)
+    let mut events = read_text(client, log, start, upper).await?;
+    events.retain(|(input, _)| input != MANIFEST);
+    Ok(events)
+}
+
+/// Reads the named rows of the log or the state up to `upper` or a little later, moving updates
+/// before `start` to it.
+async fn read_text(
+    client: &PersistClient,
+    shard: &Collection,
+    start: u64,
+    upper: Upper,
+) -> Result<Vec<(String, Update)>, HostError> {
+    let mut events = vec![];
+    let mut subscribe = shard::reader(client, shard)
         .await?
         .subscribe(shard::to_antichain(Some(start)))
         .await
-        .map_err(|since| anyhow!("the log is compacted to {since:?}, past {start}"))?;
+        .map_err(|since| anyhow!("{} is compacted to {since:?}, past {start}", shard.shard))?;
     let mut reached = Some(start);
     while reached.is_some() && reached < upper {
         for event in subscribe.fetch_next().await {
@@ -807,9 +954,6 @@ async fn read_log(
                 ListenEvent::Updates(updates) => {
                     for ((data, ()), time, diff) in updates {
                         let (input, text) = unpack_text(&row(data)?);
-                        if input == MANIFEST {
-                            continue;
-                        }
                         let time = u64::from(time).max(start);
                         let row = text;
                         events.push((input, Update { row, time, diff }));

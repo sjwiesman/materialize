@@ -14,14 +14,15 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::num::NonZero;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -32,7 +33,8 @@ use mz_ddir_client::{
     Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, Lookup, Manifest, Status,
 };
 use mz_ddir_host::changes::{Reader, Side};
-use mz_ddir_host::{Config, Host, HostError, check, install, installed};
+use mz_ddir_host::metrics::Metrics;
+use mz_ddir_host::{Config, Host, HostError, Live, check, install, installed};
 use mz_dyncfg::ConfigUpdates;
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::CliConfig;
@@ -64,6 +66,9 @@ struct Args {
     /// The secret that holds the host's config.
     #[clap(long)]
     config_secret: CatalogItemId,
+    /// How many threads run the program.
+    #[clap(long, default_value = "1")]
+    workers: NonZero<usize>,
     #[clap(flatten)]
     secrets: SecretsReaderCliArgs,
     #[clap(flatten)]
@@ -82,7 +87,10 @@ type Failure = (StatusCode, String);
 enum Request {
     Install(Manifest, oneshot::Sender<Result<(), Failure>>),
     Commit(Events, oneshot::Sender<Result<u64, Failure>>),
-    Lookup(Lookup, oneshot::Sender<Result<Vec<Found>, Failure>>),
+    Lookup(
+        Vec<Lookup>,
+        oneshot::Sender<Result<Vec<Vec<Found>>, Failure>>,
+    ),
     Hold(Hold, oneshot::Sender<Result<(), Failure>>),
 }
 
@@ -197,8 +205,8 @@ fn router(server: Server, token: String) -> Router {
         .route(
             "/lookup",
             post(
-                async |State(server): State<Server>, Json(lookup): Json<Lookup>| {
-                    let found = server.send(|tx| Request::Lookup(lookup, tx)).await?;
+                async |State(server): State<Server>, Json(lookups): Json<Vec<Lookup>>| {
+                    let found = server.send(|tx| Request::Lookup(lookups, tx)).await?;
                     Ok::<_, Failure>(Json(found))
                 },
             ),
@@ -398,7 +406,13 @@ async fn main() -> Result<(), anyhow::Error> {
         oracle,
     };
     let listener = Incoming(Listener::bind(args.listen_addr).await?);
-    let serve = axum::serve(listener, router(server.clone(), config.token.clone())).into_future();
+    let registry = metrics_registry.clone();
+    let metrics = get(async move |headers: HeaderMap| {
+        mz_http_util::handle_prometheus(&registry, headers).await
+    });
+    // Whoever collects metrics has no token.
+    let router = router(server.clone(), config.token.clone()).route("/metrics", metrics);
+    let serve = axum::serve(listener, router).into_future();
     let _serve = mz_ore::task::spawn(|| "ddir-host-http", serve).abort_on_drop();
 
     let manifest = match manifest {
@@ -419,12 +433,14 @@ async fn main() -> Result<(), anyhow::Error> {
         }
         config = read_config(&*secrets, args.config_secret).await?;
     };
+    let live = Live::default();
     let reader = Reader::new(
         client.clone(),
         &manifest,
         config.inputs.clone(),
         outputs.clone(),
         config.log,
+        live.clone(),
     )?;
     let tick = config.tick;
     let config = Config {
@@ -437,6 +453,9 @@ async fn main() -> Result<(), anyhow::Error> {
         log: config.log,
         state: config.state,
         slack: 0,
+        workers: args.workers,
+        metrics: Metrics::register_into(&metrics_registry),
+        live,
         clock: manifest.clock,
         start: config.start,
     };
@@ -452,9 +471,6 @@ async fn run(
     reader: Reader,
     mut requests: mpsc::Receiver<Request>,
 ) -> Result<(), anyhow::Error> {
-    // Whether some collection can still progress. Without one, nothing else tells the program that
-    // time passes, and its outputs must keep up with the clock for SQL to read them.
-    let mut following = !config.collections.is_empty();
     let mut host = match Host::start(client, config).await {
         Ok(host) => host,
         Err(HostError::Finished) => {
@@ -489,7 +505,9 @@ async fn run(
             let _ = tx.send(Ok(time));
         }
 
-        let ticking = !following && manifest.clock == Clock::Host;
+        // Without a collection, nothing else tells the program that time passes, and its outputs must
+        // keep up with the clock for SQL to read them.
+        let ticking = !host.listening() && manifest.clock == Clock::Host;
         // These futures are cancel safe. Everything else runs to completion between them.
         tokio::select! {
             request = requests.recv() => match request.context("the server stopped")? {
@@ -498,6 +516,7 @@ async fn run(
                         at,
                         after,
                         wait,
+                        hold,
                         events,
                     },
                     tx,
@@ -507,6 +526,13 @@ async fn run(
                         let error = format!("the last commit is at {last}");
                         let _ = tx.send(Err((StatusCode::CONFLICT, error)));
                         continue;
+                    }
+                    if let Some(at) = hold {
+                        if at < host.floor() {
+                            let _ = tx.send(Err(failure(HostError::TooOld(host.floor()))));
+                            continue;
+                        }
+                        held = (at, Instant::now() + HOLD_DURATION);
                     }
                     match host.commit(events, at).await {
                         Ok(time) if wait => waiting.push((time, tx)),
@@ -519,8 +545,8 @@ async fn run(
                         Err(e) => return Err(e.into()),
                     }
                 }
-                Request::Lookup(Lookup { output, key, at }, tx) => {
-                    let _ = tx.send(host.lookup(output, key, at).await.map_err(failure));
+                Request::Lookup(lookups, tx) => {
+                    let _ = tx.send(host.lookup(lookups).await.map_err(failure));
                     continue;
                 }
                 Request::Hold(Hold { at }, tx) => {
@@ -534,7 +560,7 @@ async fn run(
                 }
                 request @ Request::Install(..) => refuse(request, manifest),
             },
-            changed = host.changed(), if following => following = changed?,
+            changed = host.changed() => changed?,
             _ = ticks.tick(), if ticking => host.advance(SYSTEM_TIME()).await?,
         }
         host.step().await?;

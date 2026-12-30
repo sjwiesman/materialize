@@ -86,7 +86,7 @@ def run() -> None:
             at = cut["upper"] - 1
             assert request("POST", "/hold", {"at": at}).status == 200
             query = {"output": "available", "key": "list(97,100,97)", "at": at}
-            print("available", request("POST", "/lookup", query).read(), flush=True)
+            print("available", request("POST", "/lookup", [query]).read(), flush=True)
             sent = id
 
 

@@ -39,6 +39,7 @@ fn start(dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_ddir-host"))
         .arg(flag("listen-addr", &dir.join("socket")))
         .arg("--config-secret=u1")
+        .arg("--workers=3")
         .arg("--secrets-reader=local-file")
         .arg(flag("secrets-reader-local-file-dir", dir))
         .kill_on_drop(true)

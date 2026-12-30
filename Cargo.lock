@@ -7180,6 +7180,7 @@ dependencies = [
  "mz-ddir-client",
  "mz-dyncfg",
  "mz-expr",
+ "mz-http-util",
  "mz-orchestrator-tracing",
  "mz-ore",
  "mz-persist-client",

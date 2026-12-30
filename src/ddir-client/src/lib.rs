@@ -20,12 +20,13 @@
 //! * `GET /events` returns [`Kept`], for a client that has lost track of what it sent.
 //! * `GET /changes?outputs=a,b&from=time` streams a [`Cut`] per line. Without `from`, the first line
 //!   has the outputs' contents. Fails with 410 if some change at `from` is no longer available, which
-//!   can only be after a minute. `inputs=a,b` instead streams what the program's collections hold,
+//!   can only be after a minute. A line can come before SQL can read its changes, but no restart takes
+//!   them back. `inputs=a,b` instead streams what the program's collections hold,
 //!   which the outputs may not reflect yet.
 //! * `GET /now` returns `{"now": time}`, a time no earlier than that of any write to Materialize that
 //!   finished before the request. A stream of inputs that is complete through it has those writes.
-//! * `POST /lookup` takes a [`Lookup`] and returns a list of [`Found`]. Fails with 410 if the time is
-//!   no longer available, and with 425 if the outputs have not reached it.
+//! * `POST /lookup` takes a list of [`Lookup`] and returns a list of [`Found`] for each. Fails with 410
+//!   if some time is no longer available, and with 425 if the outputs have not reached it.
 //! * `POST /hold` takes a [`Hold`]. Fails with 410 if the time is no longer available.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -193,9 +194,12 @@ pub struct Events {
     /// thereby stops an earlier one that always sends this.
     #[serde(default)]
     pub after: Option<u64>,
-    /// Whether to respond only once the program's outputs reflect the events.
+    /// Whether to respond only once the program's outputs durably reflect the events.
     #[serde(default)]
     pub wait: bool,
+    /// Does the same as a [`Hold`] at this time. Nothing commits if that fails.
+    #[serde(default)]
+    pub hold: Option<u64>,
     pub events: Vec<Event>,
 }
 

@@ -105,6 +105,7 @@ impl DdirController {
                     let mut args = vec![
                         format!("--listen-addr={}", assigned.listen_addrs["http"]),
                         format!("--config-secret={runtime}"),
+                        format!("--workers={}", allocation.workers),
                     ];
                     args.extend(secrets_args.clone());
                     args

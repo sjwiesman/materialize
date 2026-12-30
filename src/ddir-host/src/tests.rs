@@ -7,10 +7,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::num::NonZero;
 use std::sync::Arc;
 use std::time::Duration;
 
 use differential_dataflow::consolidation::consolidate_updates;
+use futures::future::join_all;
+use mz_ddir_client::Lookup;
+use mz_ore::metrics::MetricsRegistry;
 use mz_persist_client::Diagnostics;
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
@@ -80,6 +84,9 @@ fn config(program: &str, collections: &[(&str, &Collection)]) -> Config {
         log: ShardId::new(),
         state: ShardId::new(),
         slack: 0,
+        workers: NonZero::new(3).expect("not zero"),
+        metrics: Metrics::register_into(&MetricsRegistry::new()),
+        live: Live::default(),
         clock: Clock::Host,
         start: 0,
     }
@@ -97,14 +104,15 @@ async fn hold(
         .unwrap()
 }
 
-/// Compacts everything that a restart may read as far as [`Config::start`] permits.
+/// Compacts everything that a restart may read as far as it permits.
 async fn compact(client: &PersistClient, config: &Config, reader: &CriticalReaderId) {
     let state = shard::state(config.state);
     let mut uppers = vec![];
     for target in config.outputs.values().chain([&state]) {
         uppers.push(shard::appender(client, target).await.unwrap().upper());
     }
-    let since = meet(uppers).map_or(u64::MAX, |upper| upper.saturating_sub(1));
+    let lookback = program::prepare(&config.program, None).unwrap().lookback;
+    let since = meet(uppers).map_or(u64::MAX, |upper| upper.saturating_sub(1 + lookback));
     let sources = config.collections.values().map(|source| source.shard);
     for shard in sources.chain([config.log, config.state]) {
         let mut hold = hold(client, shard, reader).await;
@@ -242,6 +250,16 @@ async fn run(scenario: &Scenario, crash: Option<Crash>) -> Vec<Vec<(String, u64,
             changes.push((limit("ann", 20), at + 5, 1));
         }
         writer.append(changes, Some(at + 10)).await.unwrap();
+        if let Some(Crash::Behind(mask)) = crash {
+            host.complete(committed.unwrap()).await.unwrap();
+            if round % 4 == 3 {
+                host.saved(mask).await.unwrap();
+                drop(host);
+                compact(&client, &config, &reader).await;
+                host = Host::start(&client, config.clone()).await.unwrap();
+            }
+            continue;
+        }
         if crash.is_some() {
             if let Ok(time) = committed {
                 host.settle(time).await.expect_err("crash");
@@ -277,6 +295,7 @@ async fn check_crashes(scenario: fn() -> Scenario) {
     let sinks = scenario.outputs.len() + 1;
     let mut crashes = vec![Crash::BeforeLog, Crash::AfterLog];
     crashes.extend((0..1 << sinks).map(Crash::Sinks));
+    crashes.extend((0..1 << sinks).map(Crash::Behind));
     for crash in crashes {
         assert_eq!(run(&scenario, Some(crash)).await, expected, "{crash:?}");
     }
@@ -430,6 +449,94 @@ const TIMED: &[(&str, &str)] = &[
             | map((k, ((v, (a)), (b))) -> (k, (a, (b, 1000) mul) add));",
     ),
     (
+        "delayed rows among others",
+        "let late = x | delay((_, v) -> ((v, 40) mul)) | map((k, v) -> (k, (v, 10) add));
+         let all = late + y - (y | delay((_, v) -> ((v, 30) mul)));
+         output out = all | map((k, v) -> (v, k)) | min;",
+    ),
+    (
+        "delayed again",
+        "let once = x | delay((_, v) -> ((v, 40) mul)) | map((k, v) -> (k, (v, 10) add));
+         let twice = once + y | delay((_, v) -> ((v, 9) mul));
+         output out = twice | map((k, v) -> (v, k)) | min;",
+    ),
+    (
+        "changes as they happen",
+        "let at = x | lift;
+         let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add)));
+         output out = now | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add)) | min;",
+    ),
+    (
+        "changes to changes",
+        "let a_at = x + y | lift;
+         let a = a_at - (a_at | delay((_, (_, (t))) -> ((t, 1) add))) | map((k, (v, _)) -> (k, v));
+         let b_at = a | min | lift;
+         let b = b_at - (b_at | delay((_, (_, (t))) -> ((t, 1) add)));
+         let c_at = b | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add)) | min | lift;
+         let c = c_at - (c_at | delay((_, (_, (t))) -> ((t, 1) add)));
+         output out = c | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add));",
+    ),
+    (
+        "changes to what only they read",
+        "let at = x | map((k, v) -> (v, k)) | lift;
+         let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add)));
+         output out = now | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add));",
+    ),
+    (
+        "changes that never start a loop",
+        "let at = x | lift;
+         let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add)));
+         let seed = now | filter((_, (_, (t))) -> (t, 1) gt) | map((k, (v, _)) -> (k, v))
+            | join(now | filter((_, (_, (t))) -> (t, 1) le) | map((k, _) -> (k, ())), (k, (v, ())) -> (k, v));
+         let r = loop {
+            var reach : (int, int);
+            let next = seed + reach;
+            set reach = next;
+         };
+         output out = r::next + y;",
+    ),
+    (
+        "feedback that remembers changes",
+        "var seen : (int, int);
+         let at = x | lift;
+         let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add))) | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add));
+         let next = seen + (now | min) | distinct;
+         let new_at = next | lift;
+         let new = new_at - (new_at | delay((_, (_, (t))) -> ((t, 1) add))) | map((k, (v, _)) -> (k, v));
+         set seen = next;
+         output out = next + (new | min);",
+    ),
+    (
+        "changes in a region and a loop",
+        "let r = region {
+            var before : (int, int);
+            let at = x + before | lift;
+            let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add))) | map((k, (v, _)) -> (k, v));
+            set before = now | min | map((k, v) -> (v, k));
+         };
+         let added = r::now | count | filter((_, n) -> (n, 0) gt) | map((row, _) -> row);
+         let l = loop {
+            var reach : (int, int);
+            let next = added + (reach | join(y, (_, (a, to)) -> (to, a))) | min;
+            set reach = next;
+         };
+         let at = l::next | lift;
+         let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add)));
+         output out = now | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add));",
+    ),
+    (
+        "changes next to when rows arrived",
+        "let at = x | lift;
+         let now = at - (at | delay((_, (_, (t))) -> ((t, 1) add)));
+         output out = now + at + (y | lift) | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add)) | min;",
+    ),
+    (
+        "changes for a while",
+        "let at = x | lift;
+         let now = at - (at | delay((_, (v, (t))) -> ((t, (v, 9) mul) add)));
+         output out = now + (y | lift) | map((k, (v, (t))) -> (k, ((v, 1000) mul, t) add)) | min;",
+    ),
+    (
         "one row to many times",
         "output out = x | join_function((k, v) ->
             (((k, v), (0), 1) enlist, ((k, (v, 100) add), ((v, 30) mul), -2) enlist) append);",
@@ -545,6 +652,7 @@ async fn run_timed(program: &str, restart: bool) -> (Vec<(String, u64, i64)>, us
     let client = client().await;
     let program = format!("input x : (int, int); input y : (int, int); {program}");
     let mut config = config(&program, &[]);
+    let pulses = program::prepare(&config.program, None).unwrap().lookback > 0;
     for input in ["x", "y"] {
         config.events.insert(input.into(), Retention::Keep);
     }
@@ -585,7 +693,12 @@ async fn run_timed(program: &str, restart: bool) -> (Vec<(String, u64, i64)>, us
                 events.push(event);
             }
         }
-        let time = host.commit(events, round * 5).await.unwrap();
+        // A restart is only hard for pulses if something changed just before.
+        let time = match pulses {
+            true => round / 3 * 5 + round % 3,
+            false => round * 5,
+        };
+        let time = host.commit(events, time).await.unwrap();
         host.settle(time).await.unwrap();
         if restart {
             drop(host);
@@ -598,7 +711,8 @@ async fn run_timed(program: &str, restart: bool) -> (Vec<(String, u64, i64)>, us
     let state = shard::state(config.state);
     let mut rows = shard::snapshot(&client, &state, 399).await.unwrap();
     differential_dataflow::consolidation::consolidate(&mut rows);
-    (history(&client, &out).await, rows.len())
+    // One row has the origin.
+    (history(&client, &out).await, rows.len() - 1)
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -616,6 +730,64 @@ async fn timed_programs_survive_restarts() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+#[mz_ore::test]
+fn only_feedback_is_saved() {
+    let program = |name| {
+        let (_, program) = TIMED.iter().find(|(n, _)| *n == name).unwrap();
+        let program = format!("input x : (int, int); input y : (int, int); {program}");
+        let prepared = program::prepare(&program, None).unwrap();
+        let other = prepared.saved.iter().filter(|saved| !saved.momentary);
+        (prepared.lookback, other.count())
+    };
+    assert_eq!(program("delayed again"), (0, 0));
+    assert_eq!(program("delay in a loop"), (0, 0));
+    assert_eq!(program("changes as they happen"), (1, 0));
+    assert_eq!(program("changes to changes"), (3, 0));
+    assert_eq!(program("feedback that remembers changes"), (2, 0));
+    assert_eq!(program("changes in a region and a loop"), (2, 0));
+}
+
+/// The replay makes up changes that the program never had, and they need not fit the columns.
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn a_replay_is_not_seen() {
+    let client = client().await;
+    let program = "input x : (int, int);
+        let one_at = x | lift;
+        let one = one_at - (one_at | delay((_, (_, (t))) -> ((t, 1) add))) | map((k, (v, _)) -> (k, v));
+        let two_at = x - one | lift;
+        let two = two_at - (two_at | delay((_, (_, (t))) -> ((t, 1) add)));
+        output out = two | map((k, (_, (t))) -> (k, t));";
+    let input = collection(&[
+        ("a", SqlScalarType::Int64, false),
+        ("b", SqlScalarType::Int64, false),
+    ]);
+    let mut config = config(program, &[("x", &input)]);
+    let out = collection(&[
+        ("a", SqlScalarType::Int64, false),
+        ("b", SqlScalarType::Int16, false),
+    ]);
+    config.outputs.insert("out".into(), out.clone());
+    config.lookups.insert("out".into());
+    let mut writer = shard::appender(&client, &input).await.unwrap();
+    let row = Row::pack_slice(&[Datum::Int64(1), Datum::Int64(2)]);
+    writer
+        .append(vec![(row, 1, 1)], Some(40_001))
+        .await
+        .unwrap();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    host.settle(40_000).await.unwrap();
+    drop(host);
+
+    let host = Host::start(&client, config).await.unwrap();
+    let lookup = Lookup {
+        output: "out".into(),
+        key: "1".into(),
+        at: 40_000,
+    };
+    assert!(host.lookup(vec![lookup]).await.unwrap()[0].is_empty());
+}
+
 /// The state holds what is still to come, and not what has been.
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
 #[cfg_attr(miri, ignore)] // too slow
@@ -625,6 +797,11 @@ async fn state_does_not_grow_with_history() {
     let (_, rows) = run_timed(edges, true).await;
     // At most the rows of `x` that are present.
     assert!(rows <= 8, "{rows}");
+
+    let delayed = "let late = x | delay((_, v) -> ((v, 4) mul)) | map((k, v) -> (k, (v, 10) add));
+         output out = late + y | min;";
+    let (_, rows) = run_timed(delayed, true).await;
+    assert_eq!(rows, 0);
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -714,6 +891,7 @@ async fn followed() -> (Host, changes::Reader, impl Sized) {
         BTreeMap::new(),
         outputs,
         config.log,
+        config.live.clone(),
     )
     .unwrap();
     let mut host = Host::start(&client, config).await.unwrap();
@@ -790,13 +968,64 @@ async fn changes_start_from_contents_or_a_time() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
 #[cfg_attr(miri, ignore)] // too slow
+async fn changes_do_not_wait_until_they_are_durable() {
+    use futures::StreamExt;
+    let (mut host, outputs, _history) = followed().await;
+    let names = ["decisions".to_string(), "available".to_string()];
+    let follow = || outputs.follow(changes::Side::Outputs, &names, Some(11));
+    let (mut prompt, mut slow) = (follow().await.unwrap(), follow().await.unwrap());
+    let claim = |id: u64| Event {
+        input: "claims".into(),
+        key: format!("tuple(list(97),{id})"),
+        val: "0".into(),
+        diff: 1,
+    };
+    assert_eq!(prompt.next().await.unwrap().unwrap().upper, Some(11));
+    // More steps than a slow follower can catch up with from memory.
+    for id in 11..=200 {
+        host.commit(vec![claim(id)], id).await.unwrap();
+        host.step().await.unwrap();
+        let cut = prompt.next().await.unwrap().unwrap();
+        assert_eq!(
+            (cut.upper, cut.changes["decisions"].len()),
+            (Some(id + 1), 1)
+        );
+    }
+    let mut decided = vec![];
+    let mut seen = Some(0);
+    while seen < Some(201) {
+        let (cut, ()) = futures::join!(slow.next(), async { host.settle(200).await.unwrap() });
+        let cut = cut.unwrap().unwrap();
+        assert!(cut.upper > seen);
+        seen = cut.upper;
+        decided.extend(
+            cut.changes
+                .into_values()
+                .flatten()
+                .map(|c| (c.time, c.diff)),
+        );
+    }
+    assert_eq!(decided, (11..=200).map(|id| (id, 1)).collect::<Vec<_>>());
+
+    host.crash = Some(Crash::Behind(0));
+    host.commit(vec![claim(201)], 201).await.unwrap();
+    host.step().await.unwrap();
+    let cut = prompt.next().await.unwrap().unwrap();
+    assert_eq!(cut.changes["decisions"][0].time, 201);
+    assert_eq!(host.upper(), Some(201), "this became durable");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
 async fn lookups_read_held_times() {
     let (mut host, _outputs, _history) = followed().await;
     let find = async |host: &Host, output: &str, key: &str, at| {
-        let found = host.lookup(output.into(), key.into(), at).await?;
+        let (output, key) = (output.into(), key.into());
+        let found = host.lookup(vec![Lookup { output, key, at }]).await?;
         Ok::<_, HostError>(
             found
                 .into_iter()
+                .flatten()
                 .map(|f| (f.val, f.diff))
                 .collect::<Vec<_>>(),
         )
@@ -807,6 +1036,15 @@ async fn lookups_read_held_times() {
         assert_eq!(found, one(val), "at {at}");
     }
     assert_eq!(find(&host, "available", "list(98)", 9).await.unwrap(), []);
+    let lookups = [("list(97)", 9), ("list(98)", 9), ("list(97)", 1)].map(|(key, at)| Lookup {
+        output: "available".into(),
+        key: key.into(),
+        at,
+    });
+    let found = host.lookup(lookups.into()).await.unwrap();
+    let vals = found.iter().map(|rows| rows.iter().map(|f| &*f.val));
+    let vals: Vec<Vec<_>> = vals.map(Iterator::collect).collect();
+    assert_eq!(vals, [vec!["6"], vec![], vec!["10"]]);
     let early = find(&host, "available", "list(97)", 11).await;
     assert!(matches!(early, Err(HostError::TooNew)), "{early:?}");
     for (output, key) in [("decisions", "tuple(list(97),1)"), ("available", "list(")] {
@@ -844,9 +1082,14 @@ async fn events_can_have_consecutive_times() {
     host.commit(vec![], 22).await.unwrap();
     assert_eq!(host.committed().unwrap(), 22);
     host.settle(22).await.unwrap();
-    let found = host.lookup("available".into(), "list(97)".into(), 22).await;
+    let lookup = Lookup {
+        output: "available".into(),
+        key: "list(97)".into(),
+        at: 22,
+    };
+    let found = host.lookup(vec![lookup]).await;
     // Every claim counted once, so every pulse ended.
-    assert_eq!(found.unwrap()[0].val, "1");
+    assert_eq!(found.unwrap()[0][0].val, "1");
     let kept = outputs.kept().await.unwrap();
     assert_eq!(kept.at, 22);
     let inputs: Vec<_> = kept.events.iter().map(|e| (&*e.input, e.diff)).collect();
@@ -884,6 +1127,7 @@ async fn client_responds_at_the_time_of_a_change() {
         config.collections.clone(),
         config.outputs.clone(),
         config.log,
+        config.live.clone(),
     )
     .unwrap();
     let decisions = config.outputs["decisions"].clone();
