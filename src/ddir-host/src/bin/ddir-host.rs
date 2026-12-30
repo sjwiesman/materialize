@@ -546,7 +546,7 @@ async fn run(
                     }
                 }
                 Request::Lookup(lookups, tx) => {
-                    let _ = tx.send(host.lookup(lookups).await.map_err(failure));
+                    let _ = tx.send(host.lookup(&lookups).map_err(failure));
                     continue;
                 }
                 Request::Hold(Hold { at }, tx) => {
@@ -571,6 +571,6 @@ async fn run(
             .upper()
             .map_or_else(|| host.floor(), |upper| upper.saturating_sub(1));
         let floor = if Instant::now() < expiry { at } else { latest };
-        host.trim(floor.min(latest)).await?;
+        host.trim(floor.min(latest));
     }
 }

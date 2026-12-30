@@ -20,6 +20,7 @@ use std::fmt::{self, Write};
 
 use anyhow::{anyhow, bail};
 use corgi::{Field, Shape};
+use interactive::runtime::feed::FeedDecoder;
 use itertools::Itertools;
 use mz_repr::adt::jsonb::{JsonbPacker, JsonbRef};
 use mz_repr::{Datum, RelationDesc, Row, SqlColumnType, SqlScalarType};
@@ -106,6 +107,14 @@ impl Value {
         };
         written.expect("writing to a string succeeds");
     }
+}
+
+/// The spelling of a key that [`Value`] has, if it fits the shape.
+pub fn spell(key: &str, shape: &Shape) -> Result<String, String> {
+    let mut rows = FeedDecoder::new(shape, &Shape::Unit);
+    rows.push(key, None, 1)?;
+    let rows = rows.finish();
+    Ok(values(rows.keys.root())[0].to_string())
 }
 
 /// Reads every row of a DDIR column.

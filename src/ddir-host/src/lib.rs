@@ -27,6 +27,7 @@
 
 pub mod changes;
 mod engine;
+mod index;
 mod live;
 pub mod metrics;
 pub mod program;
@@ -41,7 +42,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
-use differential_dataflow::consolidation::consolidate;
 use futures::StreamExt;
 use interactive::runtime::feed::FeedDecoder;
 use mz_ddir_client::{Clock, Collection, Event, Found, Lookup, Manifest, Output, Retention};
@@ -51,14 +51,15 @@ use mz_persist_client::{PersistClient, ShardId};
 use mz_repr::{Datum, Row};
 use tokio::sync::mpsc;
 
-use crate::engine::{Changes, Engine, Feed, Format, Update};
+use crate::engine::{Changes, Completed, Engine, Feed, Format, Update};
+use crate::index::Index;
 pub use crate::live::Live;
 use crate::live::Step;
 use crate::metrics::Metrics;
 use crate::program::{Replay, Saved};
 use crate::save::Saver;
 use crate::shard::{Appender, Upper, from_antichain, meet, passed, reached, row};
-use crate::value::{ColumnShapes, RowCodec, TextRow};
+use crate::value::{ColumnShapes, RowCodec, TextRow, spell};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -144,7 +145,7 @@ pub struct Host {
     /// The engine has completed every time before this.
     frontier: Upper,
     /// The outputs that can be looked up, with the shape of their keys.
-    lookups: BTreeMap<String, Shape>,
+    lookups: BTreeMap<String, (Shape, Index)>,
     /// The earliest time that can be looked up.
     floor: u64,
     /// Updates and uppers that the engine has not seen.
@@ -159,10 +160,23 @@ pub struct Host {
     /// How far each sink has become durable, by its index.
     saves: mpsc::UnboundedReceiver<Result<(usize, Upper), HostError>>,
     live: Live,
+    running: Option<Running>,
+    /// The results of a step that ran, with its upper.
+    completed: Option<(Upper, Results)>,
     /// The sink of each program output. The last one takes the state.
     routes: BTreeMap<String, usize>,
     #[cfg(test)]
     crash: Option<Crash>,
+}
+
+type Results = Result<Completed, anyhow::Error>;
+
+/// A step that the engine is working on. Clients can commit and look things up meanwhile.
+#[derive(Debug)]
+struct Running {
+    /// What the engine will have completed.
+    upper: Upper,
+    results: AbortOnDropHandle<Results>,
 }
 
 #[derive(Debug)]
@@ -232,7 +246,7 @@ impl Host {
         let mut lookups = BTreeMap::new();
         for name in &config.lookups {
             let (key, _) = &prepared.outputs[name];
-            lookups.insert(name.clone(), key.clone());
+            lookups.insert(name.clone(), (key.clone(), Index::default()));
         }
 
         let log = shard::log(config.log);
@@ -377,7 +391,7 @@ impl Host {
             prepared.program,
             inputs,
             formats,
-            lookups.clone(),
+            config.lookups,
             (begin, first),
             config.workers,
         )
@@ -406,12 +420,14 @@ impl Host {
             sinks,
             saves,
             live: config.live,
+            running: None,
+            completed: None,
             routes,
             #[cfg(test)]
             crash: None,
         };
         if resumed {
-            // Until then a lookup can wait forever for a step that only the same task takes.
+            // Until then every lookup is too early.
             host.replay().await?;
         }
         Ok(host)
@@ -428,8 +444,9 @@ impl Host {
         Ok(upper.saturating_sub(1))
     }
 
-    /// Durably records events, all at the one time returned. That time is `at` or later. The
-    /// program's response is durable once [`Host::settle`] returns for the same time.
+    /// Durably records events, and returns the time of the commit, which is `at` or later. Events
+    /// have that time or, if they ask for an earlier one, the first from then on that is not taken.
+    /// The program's response is durable once [`Host::settle`] returns for the time of the commit.
     ///
     /// If this fails with anything but [`HostError::InvalidEvent`], the events may or may not be
     /// recorded. A client that retries must put an id in its events for the program to recognize.
@@ -443,12 +460,19 @@ impl Host {
         let mut updates = vec![];
         let mut pulses = vec![];
         for Event {
+            at,
             input,
             key,
             val,
             diff,
         } in events
         {
+            if at.is_some_and(|at| at > time) {
+                return Err(invalid(format!(
+                    "an event is later than its commit at {time}"
+                )));
+            }
+            let own = at.map_or(time, |at| at.max(upper).max(self.start));
             let row = TextRow { key, val };
             let (retention, (key_shape, val_shape)) = log
                 .inputs
@@ -458,8 +482,15 @@ impl Host {
                 .push(&row.key, Some(&row.val), diff)
                 .map_err(invalid)?;
             if *retention == Retention::Pulse {
-                pulses.push((input.clone(), row.clone(), diff));
+                if own < time {
+                    let (time, diff) = (own + 1, -diff);
+                    let row = row.clone();
+                    updates.push((input.clone(), Update { row, time, diff }));
+                } else {
+                    pulses.push((input.clone(), row.clone(), diff));
+                }
             }
+            let time = own;
             updates.push((input, Update { row, time, diff }));
         }
         #[cfg(test)]
@@ -508,10 +539,20 @@ impl Host {
         self.listening
     }
 
-    /// Waits until some input collection progresses or finishes, or some output becomes durable. This
-    /// is cancel safe.
+    /// Waits until some input collection progresses or finishes, the engine completes a step, or some
+    /// output becomes durable. This is cancel safe.
     pub async fn changed(&mut self) -> Result<(), HostError> {
+        let busy = self.running.is_some();
+        let results = async {
+            let running = self.running.as_mut().expect("checked");
+            (running.upper, (&mut running.results).await)
+        };
         tokio::select! {
+            completed = results, if busy => {
+                self.running = None;
+                self.completed = Some(completed);
+                Ok(())
+            }
             saved = self.saves.recv() => self.note(saved.context("nothing saves the outputs")?),
             progress = self.progress.recv(), if self.listening => match progress {
                 Some(progress) => self.absorb(progress),
@@ -529,8 +570,9 @@ impl Host {
         Ok(())
     }
 
-    /// Processes what the inputs allow. Returns whether that advanced the outputs, which become
-    /// durable later. This only waits for that if too much is not durable yet.
+    /// Takes the results that [`Host::changed`] waited for, and has the engine start on what the
+    /// inputs allow by now. Returns whether it did either. The outputs become durable later, and this
+    /// only waits for that if too much is not durable yet.
     pub async fn step(&mut self) -> Result<bool, HostError> {
         while let Ok(saved) = self.saves.try_recv() {
             self.note(saved)?;
@@ -554,6 +596,21 @@ impl Host {
 
     /// [`Host::step`] for the inputs as they are.
     async fn process(&mut self) -> Result<bool, HostError> {
+        let finished = match self.completed.take() {
+            Some((upper, results)) => {
+                self.finish(upper, results?).await?;
+                true
+            }
+            None => false,
+        };
+        Ok(self.begin()? || finished)
+    }
+
+    /// Hands the engine everything that has arrived, unless it is still busy.
+    fn begin(&mut self) -> Result<bool, HostError> {
+        if self.running.is_some() || self.completed.is_some() {
+            return Ok(false);
+        }
         let collections = meet(self.collections.values().copied());
         let log = self.log.appender.upper();
         let frontier = meet([collections, log]);
@@ -569,10 +626,30 @@ impl Host {
         for label in self.log.inputs.keys() {
             feeds.entry(label.clone()).or_default().upper = log;
         }
+        let results = self.engine.step(feeds);
         let timer = self.metrics.dataflow.start_timer();
-        let results = self.engine.step(feeds).await?;
-        timer.observe_duration();
-        for (output, changes) in results {
+        let results = mz_ore::task::spawn(|| "ddir-host-step", async move {
+            let results = results.await;
+            timer.observe_duration();
+            results
+        });
+        self.running = Some(Running {
+            upper: frontier,
+            results: results.abort_on_drop(),
+        });
+        Ok(true)
+    }
+
+    /// Makes the results of a step available, and starts to make them durable.
+    async fn finish(&mut self, frontier: Upper, results: Completed) -> Result<(), HostError> {
+        for (output, entries) in results.lookups {
+            let (_, index) = self
+                .lookups
+                .get_mut(&output)
+                .expect("known since the start");
+            index.extend(entries);
+        }
+        for (output, changes) in results.outputs {
             self.sinks[self.routes[&output]].pending.extend(changes);
         }
         self.frontier = frontier;
@@ -613,36 +690,27 @@ impl Host {
             self.saved(mask).await?;
             return Err(anyhow!("crash").into());
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The rows that each lookup finds. The outputs must have reached their times.
-    pub async fn lookup(&self, lookups: Vec<Lookup>) -> Result<Vec<Vec<Found>>, HostError> {
-        for Lookup { output, key, at } in &lookups {
-            let shape = self.lookups.get(output).ok_or_else(|| {
+    pub fn lookup(&self, lookups: &[Lookup]) -> Result<Vec<Vec<Found>>, HostError> {
+        let find = |Lookup { output, key, at }: &Lookup| {
+            let (shape, index) = self.lookups.get(output).ok_or_else(|| {
                 HostError::InvalidRead(format!(
                     "the program keeps no output {output:?} for lookups"
                 ))
             })?;
-            FeedDecoder::new(shape, &Shape::Unit)
-                .push(key, None, 1)
-                .map_err(HostError::InvalidRead)?;
+            let key = spell(key, shape).map_err(HostError::InvalidRead)?;
             if !passed(self.frontier, *at) {
                 return Err(HostError::TooNew);
             }
             if *at < self.floor {
                 return Err(HostError::TooOld(self.floor));
             }
-        }
-        let found = self.engine.lookup(lookups).await?;
-        let found = found.into_iter().map(|rows| {
-            let rows = rows.into_iter().map(|(val, diff)| (val.to_string(), diff));
-            let mut rows: Vec<_> = rows.collect();
-            consolidate(&mut rows);
-            let rows = rows.into_iter().map(|(val, diff)| Found { val, diff });
-            rows.collect()
-        });
-        Ok(found.collect())
+            Ok(index.get(&key, *at))
+        };
+        lookups.iter().map(find).collect()
     }
 
     /// The earliest time that [`Host::lookup`] can read.
@@ -651,24 +719,26 @@ impl Host {
     }
 
     /// Gives up lookups before `at`. This saves memory.
-    pub async fn trim(&mut self, at: u64) -> Result<(), HostError> {
+    pub fn trim(&mut self, at: u64) {
         if at > self.floor {
             let timer = self.metrics.trim.start_timer();
-            self.engine.trim(at).await?;
+            for (_, index) in self.lookups.values_mut() {
+                index.trim(at);
+            }
             timer.observe_duration();
             self.floor = at;
         }
-        Ok(())
     }
 
     /// Runs until the outputs are durable at `time`.
     pub async fn settle(&mut self, time: u64) -> Result<(), HostError> {
         while !passed(self.upper(), time) {
-            // Even a step that advances nothing can learn that the outputs are durable.
+            // Even a step that does nothing can learn that the outputs are durable.
             if self.step().await? || passed(self.upper(), time) {
                 continue;
             }
-            if !self.listening && reached(self.upper(), self.frontier) {
+            let idle = self.running.is_none() && !self.listening;
+            if idle && reached(self.upper(), self.frontier) {
                 return Err(anyhow!("no input can advance the program past {time}").into());
             }
             self.changed().await?;
@@ -683,7 +753,7 @@ impl Host {
             if self.process().await? {
                 continue;
             }
-            if !self.listening {
+            if self.running.is_none() && !self.listening {
                 let start = self.start;
                 return Err(anyhow!("the inputs do not reach {start}").into());
             }

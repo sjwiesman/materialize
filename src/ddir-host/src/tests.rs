@@ -236,6 +236,7 @@ async fn run(scenario: &Scenario, crash: Option<Crash>) -> Vec<Vec<(String, u64,
             _ => ((round % 3).to_string(), round.to_string()),
         };
         let event = Event {
+            at: None,
             input: label.into(),
             key: row.0,
             val: row.1,
@@ -415,6 +416,7 @@ async fn second_host_fences_first() {
     ]);
     config.outputs.insert("y".into(), y);
     let event = |key: &str| Event {
+        at: None,
         input: "x".into(),
         key: key.into(),
         val: "0".into(),
@@ -684,6 +686,7 @@ async fn run_timed(program: &str, restart: bool) -> (Vec<(String, u64, i64)>, us
                 events.push(event);
             } else {
                 let event = Event {
+                    at: None,
                     input: ["x", "y"][usize::try_from(next(2)).unwrap()].into(),
                     key: next(4).to_string(),
                     val: (1 + next(4)).to_string(),
@@ -785,7 +788,7 @@ async fn a_replay_is_not_seen() {
         key: "1".into(),
         at: 40_000,
     };
-    assert!(host.lookup(vec![lookup]).await.unwrap()[0].is_empty());
+    assert!(host.lookup(&[lookup]).unwrap()[0].is_empty());
 }
 
 /// The state holds what is still to come, and not what has been.
@@ -825,6 +828,7 @@ async fn program_is_installed_once() {
     ]);
     config.outputs.insert("y".into(), y.clone());
     let event = Event {
+        at: None,
         input: "x".into(),
         key: "1".into(),
         val: "2".into(),
@@ -901,6 +905,7 @@ async fn followed() -> (Host, changes::Reader, impl Sized) {
         ("claims", "tuple(list(97),2)", "3", 9),
     ] {
         let event = Event {
+            at: None,
             input: input.into(),
             key: key.into(),
             val: val.into(),
@@ -975,6 +980,7 @@ async fn changes_do_not_wait_until_they_are_durable() {
     let follow = || outputs.follow(changes::Side::Outputs, &names, Some(11));
     let (mut prompt, mut slow) = (follow().await.unwrap(), follow().await.unwrap());
     let claim = |id: u64| Event {
+        at: None,
         input: "claims".into(),
         key: format!("tuple(list(97),{id})"),
         val: "0".into(),
@@ -984,7 +990,7 @@ async fn changes_do_not_wait_until_they_are_durable() {
     // More steps than a slow follower can catch up with from memory.
     for id in 11..=200 {
         host.commit(vec![claim(id)], id).await.unwrap();
-        host.step().await.unwrap();
+        host.complete(id).await.unwrap();
         let cut = prompt.next().await.unwrap().unwrap();
         assert_eq!(
             (cut.upper, cut.changes["decisions"].len()),
@@ -1009,7 +1015,7 @@ async fn changes_do_not_wait_until_they_are_durable() {
 
     host.crash = Some(Crash::Behind(0));
     host.commit(vec![claim(201)], 201).await.unwrap();
-    host.step().await.unwrap();
+    host.complete(201).await.unwrap();
     let cut = prompt.next().await.unwrap().unwrap();
     assert_eq!(cut.changes["decisions"][0].time, 201);
     assert_eq!(host.upper(), Some(201), "this became durable");
@@ -1021,7 +1027,7 @@ async fn lookups_read_held_times() {
     let (mut host, _outputs, _history) = followed().await;
     let find = async |host: &Host, output: &str, key: &str, at| {
         let (output, key) = (output.into(), key.into());
-        let found = host.lookup(vec![Lookup { output, key, at }]).await?;
+        let found = host.lookup(&[Lookup { output, key, at }])?;
         Ok::<_, HostError>(
             found
                 .into_iter()
@@ -1041,7 +1047,7 @@ async fn lookups_read_held_times() {
         key: key.into(),
         at,
     });
-    let found = host.lookup(lookups.into()).await.unwrap();
+    let found = host.lookup(&lookups).unwrap();
     let vals = found.iter().map(|rows| rows.iter().map(|f| &*f.val));
     let vals: Vec<Vec<_>> = vals.map(Iterator::collect).collect();
     assert_eq!(vals, [vec!["6"], vec![], vec!["10"]]);
@@ -1055,13 +1061,159 @@ async fn lookups_read_held_times() {
         );
     }
 
-    host.trim(6).await.unwrap();
+    host.trim(6);
     // Going back is not an error, and changes nothing.
-    host.trim(3).await.unwrap();
+    host.trim(3);
     let late = find(&host, "available", "list(97)", 5).await;
     assert!(matches!(late, Err(HostError::TooOld(6))), "{late:?}");
     let found = find(&host, "available", "list(97)", 6).await.unwrap();
     assert_eq!(found, one("6"));
+}
+
+fn small_claim(id: u64, at: Option<u64>) -> Event {
+    Event {
+        at,
+        input: "claims".into(),
+        key: format!("tuple(list(97),{id})"),
+        val: "1".into(),
+        diff: 1,
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn requests_do_not_wait_for_a_step() {
+    let (mut host, _outputs, _history) = followed().await;
+    host.commit(vec![small_claim(3, None)], 20).await.unwrap();
+    assert!(host.step().await.unwrap());
+    // The host only learns of the results in `changed`, so for it the step still runs.
+    for (id, at) in [(4, 21), (5, 22)] {
+        let time = host.commit(vec![small_claim(id, None)], at).await.unwrap();
+        assert_eq!(time, at);
+        assert!(!host.step().await.unwrap(), "two steps at once");
+    }
+    let find = |at| Lookup {
+        output: "available".into(),
+        key: "list(97)".into(),
+        at,
+    };
+    assert_eq!(host.lookup(&[find(10)]).unwrap()[0][0].val, "3");
+    let early = host.lookup(&[find(20)]);
+    assert!(matches!(early, Err(HostError::TooNew)), "{early:?}");
+    host.complete(20).await.unwrap();
+    assert!(host.running.is_some(), "the later commits share a step");
+    host.commit(vec![], 23).await.unwrap();
+    host.settle(23).await.unwrap();
+    // Nothing left is no row.
+    for (at, left) in [
+        (20, vec!["3"]),
+        (21, vec!["2"]),
+        (22, vec!["1"]),
+        (23, vec![]),
+    ] {
+        let found = host.lookup(&[find(at)]).unwrap();
+        let vals: Vec<_> = found[0].iter().map(|found| &*found.val).collect();
+        assert_eq!(vals, left, "at {at}");
+    }
+}
+
+/// The histories of both outputs after these commits, with a crash before the commit of this index,
+/// while a step runs.
+async fn decided(
+    commits: Vec<(u64, Vec<Event>)>,
+    crash: Option<usize>,
+) -> Vec<Vec<(String, u64, i64)>> {
+    let client = client().await;
+    let scenario = claims();
+    let mut config = config(scenario.program, &[]);
+    config.events = BTreeMap::from([
+        ("claims".into(), Retention::Pulse),
+        ("limits".into(), Retention::Keep),
+    ]);
+    let outputs = scenario.outputs.into_iter();
+    config.outputs = outputs.map(|(name, c)| (name.into(), c)).collect();
+    let reader = CriticalReaderId::new();
+    let mut holds = vec![];
+    for output in config.outputs.values() {
+        holds.push(hold(&client, output.shard, &reader).await);
+    }
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    let last = commits.last().unwrap().0;
+    for (i, (at, events)) in commits.into_iter().enumerate() {
+        if crash == Some(i) {
+            assert!(host.running.is_some());
+            drop(host);
+            host = Host::start(&client, config.clone()).await.unwrap();
+        }
+        assert_eq!(host.commit(events, at).await.unwrap(), at);
+        host.step().await.unwrap();
+    }
+    host.settle(last).await.unwrap();
+    let mut histories = vec![];
+    for output in config.outputs.values() {
+        histories.push(history(&client, output).await);
+    }
+    histories
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn a_commit_can_have_events_at_earlier_times() {
+    let limit = |at| Event {
+        at,
+        input: "limits".into(),
+        key: "list(97)".into(),
+        val: "3".into(),
+        diff: 1,
+    };
+    let apart = decided(
+        vec![
+            (1, vec![limit(None)]),
+            (5, vec![small_claim(1, None)]),
+            (6, vec![small_claim(2, None), small_claim(3, None)]),
+            (9, vec![small_claim(4, None)]),
+            (10, vec![]),
+        ],
+        None,
+    )
+    .await;
+    assert!(apart.iter().all(|history| history.len() > 3), "{apart:?}");
+    let together = || {
+        vec![
+            (1, vec![limit(None)]),
+            (
+                6,
+                vec![
+                    small_claim(2, None),
+                    small_claim(1, Some(5)),
+                    small_claim(3, Some(6)),
+                ],
+            ),
+            (9, vec![small_claim(4, None)]),
+            (10, vec![]),
+        ]
+    };
+    assert_eq!(decided(together(), None).await, apart);
+    for crash in 1..4 {
+        assert_eq!(decided(together(), Some(crash)).await, apart, "{crash}");
+    }
+
+    let (mut host, _outputs, _history) = followed().await;
+    let late = host.commit(vec![small_claim(3, Some(21))], 20).await;
+    assert!(matches!(late, Err(HostError::InvalidEvent(_))), "{late:?}");
+    assert_eq!(host.committed().unwrap(), 10, "nothing was committed");
+    // Its own time is taken, so it gets the first one that is not.
+    host.commit(vec![small_claim(3, Some(4))], 20)
+        .await
+        .unwrap();
+    host.settle(20).await.unwrap();
+    let find = |at| Lookup {
+        output: "available".into(),
+        key: "list(97)".into(),
+        at,
+    };
+    let found = host.lookup(&[find(11), find(12)]).unwrap();
+    assert_eq!((&*found[0][0].val, &*found[1][0].val), ("3", "2"));
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -1069,6 +1221,7 @@ async fn lookups_read_held_times() {
 async fn events_can_have_consecutive_times() {
     let (mut host, outputs, _history) = followed().await;
     let claim = |id: u64| Event {
+        at: None,
         input: "claims".into(),
         key: format!("tuple(list(97),{id})"),
         val: "1".into(),
@@ -1087,7 +1240,7 @@ async fn events_can_have_consecutive_times() {
         key: "list(97)".into(),
         at: 22,
     };
-    let found = host.lookup(vec![lookup]).await;
+    let found = host.lookup(&[lookup]);
     // Every claim counted once, so every pulse ended.
     assert_eq!(found.unwrap()[0][0].val, "1");
     let kept = outputs.kept().await.unwrap();
@@ -1159,6 +1312,7 @@ async fn client_responds_at_the_time_of_a_change() {
     assert!(host.upper() <= Some(1), "time passed without the client");
 
     let claim = Event {
+        at: None,
         input: "claims".into(),
         key: "tuple(list(97),1)".into(),
         val: "4".into(),

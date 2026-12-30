@@ -102,6 +102,7 @@ impl Reader {
         let events = rows.into_iter().filter_map(|(row, diff)| {
             let (input, TextRow { key, val }) = unpack_text(&row);
             self.kept.contains(&input).then_some(Event {
+                at: None,
                 input,
                 key,
                 val,

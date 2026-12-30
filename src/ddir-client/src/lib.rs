@@ -207,6 +207,9 @@ pub struct Events {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
+    /// A time before that of the commit. Without one, the event has the time of the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     pub input: String,
     /// The key and value in the spelling that DDIR feeds use, such as `tuple(1,list(2,3))`.
     pub key: String,

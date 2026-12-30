@@ -12,25 +12,22 @@
 //! Every worker gets every command, in the same order, because most of them only complete once all
 //! workers take part. Each feeds its share of the rows and returns its share of the results.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZero;
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::anyhow;
-use corgi::Shape;
 use differential_dataflow::consolidation::consolidate_updates;
 use futures::future::try_join_all;
-use interactive::lower::lower_tree_at_width;
-use interactive::parse::pipe;
 use interactive::runtime::feed::FeedDecoder;
-use interactive::scope_ir::{InputId, Program, Source};
+use interactive::scope_ir::{InputId, Program};
 use interactive::server::{Server, host_point, output_name};
 use itertools::Itertools;
-use mz_ddir_client::Lookup;
 use mz_repr::Row;
 use timely::progress::Antichain;
 use tokio::sync::oneshot;
 
+use crate::index::Entry;
 use crate::pack_text;
 use crate::value::{ColumnShapes, RowCodec, TextRow, Value, values};
 
@@ -75,15 +72,26 @@ pub struct Feed {
     pub upper: Option<u64>,
 }
 
+/// What a step has changed.
+#[derive(Debug, Default)]
+pub struct Completed {
+    pub outputs: BTreeMap<String, Changes>,
+    /// The same as text, for the outputs that can be looked up. This has every change since the start
+    /// of the dataflow, because only all of them add up to the contents.
+    pub lookups: BTreeMap<String, Vec<Entry>>,
+}
+
 type Reply<T> = oneshot::Sender<Result<T, String>>;
+type Replies<T> = Vec<oneshot::Receiver<Result<T, String>>>;
 
 enum Command {
-    Step(BTreeMap<String, Feed>, Reply<BTreeMap<String, Changes>>),
-    Lookup(Arc<[Lookup]>, Reply<Vec<Vec<(Value, i64)>>>),
-    Trim(u64, Reply<()>),
+    Step(BTreeMap<String, Feed>, Reply<Completed>),
 }
 
 /// A handle to a running dataflow. Dropping it stops the dataflow.
+///
+/// The dataflow carries out commands in the order of the calls, whether or not somebody awaits the
+/// results.
 #[derive(Debug)]
 pub struct Engine {
     /// One for each worker. The lock covers all sends of a command, so that concurrent commands
@@ -96,20 +104,19 @@ struct Dataflow {
     program: Program,
     inputs: BTreeMap<String, ColumnShapes>,
     outputs: BTreeMap<String, Format>,
-    /// The shape of the key of each output that can be looked up.
-    lookups: BTreeMap<String, Shape>,
+    lookups: BTreeSet<String>,
     start: u64,
     first: u64,
 }
 
 impl Engine {
-    /// Installs `program` with every input open at `start`. Only `lookups` can be looked up. Steps
-    /// leave out changes before `first`, which can be wrong and need not fit the outputs' columns.
+    /// Installs `program` with every input open at `start`. Steps leave out changes of outputs
+    /// before `first`, which can be wrong and need not fit the outputs' columns.
     pub async fn start(
         program: Program,
         inputs: BTreeMap<String, ColumnShapes>,
         outputs: BTreeMap<String, Format>,
-        lookups: BTreeMap<String, Shape>,
+        lookups: BTreeSet<String>,
         (start, first): (u64, u64),
         workers: NonZero<usize>,
     ) -> Result<Self, anyhow::Error> {
@@ -157,10 +164,10 @@ impl Engine {
 
     /// Feeds inputs and returns every output change this completes. On return the outputs are
     /// complete up to the least upper of any input.
-    pub async fn step(
+    pub fn step(
         &self,
         feeds: BTreeMap<String, Feed>,
-    ) -> Result<BTreeMap<String, Changes>, anyhow::Error> {
+    ) -> impl Future<Output = Result<Completed, anyhow::Error>> + Send + use<> {
         let peers = self.workers.lock().expect("not poisoned").len();
         let mut shares = vec![BTreeMap::<String, Feed>::new(); peers];
         for (input, Feed { updates, upper }) in feeds {
@@ -172,62 +179,49 @@ impl Engine {
             }
         }
         let mut shares = shares.into_iter();
-        let results = self
-            .send(|reply| Command::Step(shares.next().expect("one for each worker"), reply))
-            .await?;
-        // An output is distributed by its key, so no two workers have changes to the same row.
-        let mut changes = BTreeMap::<String, Changes>::new();
-        for (output, rows) in results.into_iter().flatten() {
-            changes.entry(output).or_default().extend(rows);
-        }
-        Ok(changes)
-    }
-
-    /// Changes that add up to the rows that each lookup finds. The caller has checked the lookups.
-    pub async fn lookup(
-        &self,
-        lookups: Vec<Lookup>,
-    ) -> Result<Vec<Vec<(Value, i64)>>, anyhow::Error> {
-        let mut found = vec![vec![]; lookups.len()];
-        let lookups: Arc<[Lookup]> = lookups.into();
-        let shares = self.send(|reply| Command::Lookup(Arc::clone(&lookups), reply));
-        for share in shares.await? {
-            for (found, rows) in found.iter_mut().zip_eq(share) {
-                found.extend(rows);
+        let replies =
+            self.send(|reply| Command::Step(shares.next().expect("one for each worker"), reply));
+        async {
+            let results = gather(replies).await?;
+            // An output is distributed by its key, so no two workers have changes to the same row.
+            let mut all = Completed::default();
+            for Completed { outputs, lookups } in results {
+                for (output, rows) in outputs {
+                    all.outputs.entry(output).or_default().extend(rows);
+                }
+                for (output, rows) in lookups {
+                    all.lookups.entry(output).or_default().extend(rows);
+                }
             }
+            Ok(all)
         }
-        Ok(found)
     }
 
-    /// Lets go of what only a lookup before `at` needs. This must not go back in time.
-    pub async fn trim(&self, at: u64) -> Result<(), anyhow::Error> {
-        self.send(|reply| Command::Trim(at, reply)).await?;
-        Ok(())
+    /// Sends a command to every worker, and returns where their results will come.
+    fn send<T>(&self, mut command: impl FnMut(Reply<T>) -> Command) -> Replies<T> {
+        let workers = self.workers.lock().expect("not poisoned");
+        let send = |worker: &mpsc::Sender<Command>| {
+            let (reply, result) = oneshot::channel();
+            // If the worker has stopped, this drops the reply, and the result says so.
+            let _ = worker.send(command(reply));
+            result
+        };
+        workers.iter().map(send).collect()
     }
+}
 
-    /// Sends a command to every worker and returns their results in order.
-    ///
-    /// The first error returns at once, because the other workers may wait for the one that failed
-    /// and never reply. After a failed step the dataflow is unusable.
-    async fn send<T>(
-        &self,
-        mut command: impl FnMut(Reply<T>) -> Command,
-    ) -> Result<Vec<T>, anyhow::Error> {
-        let stopped = || anyhow!("the dataflow stopped");
-        let mut results = vec![];
-        {
-            let workers = self.workers.lock().expect("not poisoned");
-            for worker in &*workers {
-                let (reply, result) = oneshot::channel();
-                worker.send(command(reply)).map_err(|_| stopped())?;
-                results.push(result);
-            }
-        }
-        try_join_all(results.into_iter().map(|result| async move {
+/// The results of all workers, in order.
+///
+/// The first error returns at once, because the other workers may wait for the one that failed
+/// and never reply. After a failed step the dataflow is unusable.
+async fn gather<T>(replies: Replies<T>) -> Result<Vec<T>, anyhow::Error> {
+    let stopped = || anyhow!("the dataflow stopped");
+    try_join_all(
+        replies.into_iter().map(|result| async move {
             result.await.map_err(|_| stopped())?.map_err(|e| anyhow!(e))
-        }))
-        .await
-    }
+        }),
+    )
+    .await
 }
 
 fn run(
@@ -238,11 +232,10 @@ fn run(
 ) {
     let Dataflow {
         program,
-        inputs,
         outputs,
         lookups,
         start,
-        first,
+        ..
     } = dataflow;
     let mut server = Server::new();
     server.set_export_taps(true);
@@ -250,10 +243,7 @@ fn run(
         host_point([*start]).and_then(|start| server.install_at(worker, PROGRAM, program, start));
     let failed = installed.is_err();
     if !failed {
-        for output in outputs
-            .keys()
-            .filter(|output| !lookups.contains_key(*output))
-        {
+        for output in outputs.keys().chain(lookups) {
             // Only its changes are read and never its contents, so the index need not stay in
             // memory.
             server
@@ -261,12 +251,6 @@ fn run(
                 .expect("just installed");
         }
     }
-    let program = |(output, key): (&String, &Shape)| {
-        let program = lookup_program(output, key)?;
-        Ok((output.clone(), (key.clone(), program)))
-    };
-    let programs: Result<BTreeMap<_, _>, String> = lookups.iter().map(program).collect();
-    let programs = programs.expect("only names and shapes vary");
     if ready.send(installed).is_err() || failed {
         return;
     }
@@ -274,18 +258,8 @@ fn run(
         // A reply fails if nobody waits for it any more.
         match command {
             Command::Step(feeds, reply) => {
-                let result = apply(worker, &mut server, inputs, outputs, *first, feeds);
+                let result = apply(worker, &mut server, dataflow, feeds);
                 let _ = reply.send(result);
-            }
-            Command::Lookup(lookups, reply) => {
-                let _ = reply.send(lookup(worker, &mut server, &programs, &lookups));
-            }
-            Command::Trim(at, reply) => {
-                let trim = |output| {
-                    let at = host_point([at])?;
-                    server.trim(&output_name(PROGRAM, output), Some(&at))
-                };
-                let _ = reply.send(lookups.keys().map(String::as_str).try_for_each(trim));
             }
         }
     }
@@ -295,78 +269,18 @@ fn run(
         .expect("installed without importers");
 }
 
-/// Finds the rows of many keys in one dataflow. DDIR's own keyed read builds a dataflow for each key.
-///
-/// `asked` maps a key to the place of its lookup. [`lookup_program`] replaces the shapes, which the
-/// syntax requires.
-const LOOKUP: &str = "
-input stored : (int, int);
-input asked : (int, int);
-output found = asked | join(stored, (_, (place, val)) -> (place, val));
-";
-
-fn lookup_program(output: &str, key: &Shape) -> Result<Program, String> {
-    let stored = output_name(PROGRAM, output);
-    let mut program = lower_tree_at_width(pipe::parse(LOOKUP), [("stored", &*stored)], 1)?;
-    for import in &mut program.root.imports {
-        import.shape = match import.from {
-            Source::Input(_) => Some(Shape::Prod(vec![key.clone(), Shape::Int])),
-            _ => None,
-        };
-    }
-    Ok(program)
-}
-
-fn lookup(
-    worker: &mut timely::worker::Worker,
-    server: &mut Server,
-    programs: &BTreeMap<String, (Shape, Program)>,
-    lookups: &[Lookup],
-) -> Result<Vec<Vec<(Value, i64)>>, String> {
-    const NAME: &str = "lookup";
-    let asked = InputId::parse("asked");
-    let trace = output_name(NAME, "found");
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (place, Lookup { output, key, at }) in lookups.iter().enumerate() {
-        groups.entry((output, *at)).or_default().push((place, key));
-    }
-    let mut found = vec![vec![]; lookups.len()];
-    for ((output, at), keys) in groups {
-        let (shape, program) = &programs[output];
-        server.install_at(worker, NAME, program, host_point([at])?)?;
-        if worker.index() == 0 {
-            let mut rows = FeedDecoder::new(shape, &Shape::Int);
-            for (place, key) in keys {
-                rows.push(key, Some(&place.to_string()), 1)?;
-            }
-            server.feed_columns(NAME, &asked, rows.finish(), at)?;
-        }
-        server.seal(NAME, &asked, &Antichain::new())?;
-        // The output is complete at a time once it has reached the next one.
-        server.wait_for(worker, &trace, &host_point([at + 1])?)?;
-        for ((place, val), time, diff) in take(server, &trace) {
-            let Value::Int(place) = place else {
-                unreachable!("places are integers");
-            };
-            // The stored rows can have changed since.
-            if time <= at {
-                let place = usize::try_from(place).expect("a place in a list");
-                found[place].push((val, diff));
-            }
-        }
-        server.drop_program(worker, NAME)?;
-    }
-    Ok(found)
-}
-
 fn apply(
     worker: &mut timely::worker::Worker,
     server: &mut Server,
-    inputs: &BTreeMap<String, ColumnShapes>,
-    outputs: &BTreeMap<String, Format>,
-    first: u64,
+    Dataflow {
+        inputs,
+        outputs,
+        lookups,
+        first,
+        ..
+    }: &Dataflow,
     feeds: BTreeMap<String, Feed>,
-) -> Result<BTreeMap<String, Changes>, String> {
+) -> Result<Completed, String> {
     for (input, feed) in feeds {
         let id = InputId::parse(&input);
         if !feed.updates.is_empty() {
@@ -387,10 +301,24 @@ fn apply(
     }
     server.spin(worker);
 
-    let mut results = BTreeMap::new();
-    for (output, format) in outputs {
-        let changes = take(server, &output_name(PROGRAM, output)).into_iter();
-        let changes = changes.filter(|(_, time, _)| *time >= first);
+    let mut results = Completed::default();
+    let names: BTreeSet<_> = outputs.keys().chain(lookups).collect();
+    for output in names {
+        let changes = take(server, &output_name(PROGRAM, output));
+        if lookups.contains(output) {
+            let entries = changes.iter().map(|((key, val), time, diff)| Entry {
+                key: key.to_string().into(),
+                val: val.to_string(),
+                time: *time,
+                diff: *diff,
+            });
+            results.lookups.insert(output.clone(), entries.collect());
+        }
+        let Some(format) = outputs.get(output) else {
+            continue;
+        };
+        let changes = changes.into_iter();
+        let changes = changes.filter(|(_, time, _)| time >= first);
         let changes = changes.map(|((key, val), time, diff)| {
             let row = format.pack(key, val);
             let row = row.map_err(|e| format!("output {output}: {e:#}"))?;
@@ -398,7 +326,7 @@ fn apply(
         });
         let mut changes = changes.collect::<Result<_, String>>()?;
         consolidate_updates(&mut changes);
-        results.insert(output.clone(), changes);
+        results.outputs.insert(output.clone(), changes);
     }
     Ok(results)
 }
