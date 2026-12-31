@@ -37,6 +37,32 @@ final class Queries {
             | join(wanted, ((o, n), ((k, s, v), _)) -> ((o, n, k), (s, v)));
           """;
 
+  static final String TIMER_INDEX =
+      "input index : ((List(int), List(int), List(int)), List(int)); ";
+  static final String BUCKETS =
+      TIMER_INDEX + "output found = index | map((k, _) -> (k, ())) | distinct;";
+  static final String TIMERS =
+      TIMER_INDEX
+          + """
+          input wanted : ((List(int), List(int), List(int)), ());
+          output found = wanted | join(index, (k, (_, s)) -> (k, s));
+          """;
+
+  private Map<StateRows.Label, NavigableSet<Long>> directory;
+
+  NavigableSet<Long> buckets(String uid, String label) {
+    if (directory == null) {
+      directory = new HashMap<>();
+      for (var row : read(BUCKETS, List.of())) {
+        var key = row.key();
+        directory
+            .computeIfAbsent(new StateRows.Label(key.uid(), key.name()), k -> new TreeSet<>())
+            .add(java.nio.ByteBuffer.wrap(key.bytes()).getLong());
+      }
+    }
+    return directory.getOrDefault(new StateRows.Label(uid, label), new TreeSet<>());
+  }
+
   private final Host host;
   long at;
   private Exception failure;
@@ -55,6 +81,7 @@ final class Queries {
     String index =
         switch (program) {
           case META -> "flink_meta";
+          case TIMERS, BUCKETS -> "flink_timer";
           case ENTRY -> "flink_entry";
           default -> "flink_state";
         };
@@ -67,7 +94,7 @@ final class Queries {
             at);
     try {
       var rows = new ArrayList<Row>();
-      for (var row : host.query(query)) rows.add(parse(row, program.equals(ENTRY)));
+      for (var row : host.query(query)) rows.add(parse(row, program));
       return rows;
     } catch (Exception e) {
       if (failure == null) failure = e;
@@ -75,9 +102,31 @@ final class Queries {
     }
   }
 
-  record Key(String uid, String name, String key) {
+  record Prefix(String uid, String name, String text) {
+    Prefix(String uid, String name) {
+      this(uid, name, "tuple(" + Ddir.string(uid) + "," + Ddir.string(name));
+    }
+  }
+
+  record Key(Prefix label, Bytes key) {
+    Key(String uid, String name, Bytes key) {
+      this(new Prefix(uid, name), key);
+    }
+
+    String uid() {
+      return label.uid;
+    }
+
+    String name() {
+      return label.name;
+    }
+
     String prefix() {
-      return "tuple(" + Ddir.string(uid) + "," + Ddir.string(name);
+      return label.text;
+    }
+
+    byte[] bytes() {
+      return key.data;
     }
 
     String fields() {
@@ -88,23 +137,20 @@ final class Queries {
       return fields() + ")";
     }
 
-    String entry(String sub) {
-      return fields() + "," + Ddir.bytes(unhex(sub)) + ")";
-    }
-
-    byte[] bytes() {
-      return unhex(key);
+    String entry(Bytes sub) {
+      return fields() + "," + Ddir.bytes(sub.data) + ")";
     }
   }
 
-  record Row(Key key, String sub, byte[] value) {
+  record Row(Key key, Bytes sub, byte[] value) {
     Host.Event event(String input, int diff) {
-      String pair = "tuple(" + Ddir.bytes(unhex(sub)) + "," + Ddir.bytes(value) + ")";
+      String pair = "tuple(" + Ddir.bytes(sub.data) + "," + Ddir.bytes(value) + ")";
       return new Host.Event(input, key.tuple(), pair, diff);
     }
   }
 
-  static Row parse(Host.Found row, boolean entry) {
+  static Row parse(Host.Found row, String program) {
+    boolean entry = program.equals(ENTRY);
     if (row.diff() != 1)
       throw new IllegalStateException("Invalid state multiplicity " + row.diff());
     Ddir k = new Ddir(row.key()), v = new Ddir(row.val());
@@ -113,14 +159,22 @@ final class Queries {
     k.expect(",");
     String name = k.string();
     k.expect(",");
-    var key = new Key(uid, name, hex(k.bytes()));
-    String sub;
+    var key = new Key(uid, name, new Bytes(k.bytes()));
+    if (program.equals(TIMERS) || program.equals(BUCKETS)) {
+      k.expect(")");
+      k.end();
+      var value = program.equals(TIMERS) ? v.bytes() : new byte[0];
+      if (program.equals(BUCKETS)) v.expect("tuple()");
+      v.end();
+      return new Row(key, Bytes.EMPTY, value);
+    }
+    Bytes sub;
     if (entry) {
       k.expect(",");
-      sub = hex(k.bytes());
+      sub = new Bytes(k.bytes());
     } else {
       v.expect("tuple(");
-      sub = hex(v.bytes());
+      sub = new Bytes(v.bytes());
       v.expect(",");
     }
     k.expect(")");
@@ -129,13 +183,5 @@ final class Queries {
     if (!entry) v.expect(")");
     v.end();
     return new Row(key, sub, value);
-  }
-
-  static String hex(byte[] bytes) {
-    return HexFormat.of().formatHex(bytes);
-  }
-
-  static byte[] unhex(String hex) {
-    return HexFormat.of().parseHex(hex);
   }
 }

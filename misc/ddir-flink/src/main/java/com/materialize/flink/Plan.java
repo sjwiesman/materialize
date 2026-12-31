@@ -29,8 +29,10 @@ final class Plan {
       """
       input state : ((List(int), List(int), List(int)), (List(int), List(int)));
       input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
-      output flink_state = state + meta;
-      output flink_entry = state | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+      input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
+      output flink_state = state + meta + timer;
+      output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
+      output flink_entry = state + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
       output flink_meta = meta;
       """;
 
@@ -75,7 +77,15 @@ final class Plan {
     this.graph = graph;
     order = graph.getStreamNodesSortedTopologicallyFromSources();
     Set<String> tables =
-        new HashSet<>(List.of("state", "meta", "flink_state", "flink_meta", "flink_entry"));
+        new HashSet<>(
+            List.of(
+                "state",
+                "meta",
+                "timer",
+                "flink_timer",
+                "flink_state",
+                "flink_meta",
+                "flink_entry"));
     for (var n : order) {
       if (n.getParallelism() != 1)
         throw new IllegalArgumentException("Set parallelism to one for " + n);
@@ -90,6 +100,7 @@ final class Plan {
             || source.name.contains(",")
             || inputs.put(source.name, n.getId()) != null
             || source.name.equals("state")
+            || source.name.equals("timer")
             || source.name.equals("meta"))
           throw new IllegalArgumentException("Invalid or duplicate source " + source.name);
         sources.put(n.getId(), source);
@@ -109,6 +120,8 @@ final class Plan {
         String uid = n.getTransformationUID();
         Object udf =
             f instanceof UdfStreamOperatorFactory<?> factory ? factory.getUserFunction() : null;
+        while (udf instanceof org.apache.flink.api.common.functions.WrappingFunction<?> wrapped
+            && !(udf instanceof CheckpointListener)) udf = wrapped.getWrappedFunction();
         if (udf instanceof CheckpointListener)
           throw new IllegalArgumentException(
               "External checkpoint listeners are unsupported on " + n);
@@ -133,6 +146,7 @@ final class Plan {
     Map<String, Object> columns = new TreeMap<>();
     events.put("state", "keep");
     events.put("meta", "keep");
+    events.put("timer", "keep");
     outputs.put(
         "flink_state",
         List.of(
@@ -152,7 +166,7 @@ final class Plan {
         "clock",
         "events",
         "queries",
-        List.of("flink_state", "flink_entry", "flink_meta"),
+        List.of("flink_state", "flink_entry", "flink_meta", "flink_timer"),
         "inputs",
         columns,
         "events",

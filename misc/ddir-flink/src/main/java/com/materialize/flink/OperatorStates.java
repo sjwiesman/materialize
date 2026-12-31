@@ -17,6 +17,7 @@ import org.apache.flink.runtime.state.metainfo.StateMetaInfoSnapshot;
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class OperatorStates {
   private final String uid;
+  private final Map<String, Set<Object>> touched = new HashMap<>();
   private final Set<String> used = new HashSet<>();
   private Map<String, PartitionableListState> lists = Map.of();
   private Map<String, HeapBroadcastState> broadcasts = Map.of();
@@ -50,7 +51,7 @@ final class OperatorStates {
           broadcasts.put(name, map);
           for (var row : old.entries(uid, "broadcast:" + name).entrySet())
             map.put(
-                StateCache.decode(info.getKeySerializer(), Queries.unhex(row.getKey()), false),
+                StateCache.decode(info.getKeySerializer(), row.getKey().data, false),
                 StateCache.decode(info.getValueSerializer(), row.getValue(), false));
         }
         default -> {}
@@ -83,7 +84,18 @@ final class OperatorStates {
                   getClass().getClassLoader(),
                   new Class<?>[] {method.getReturnType()},
                   (p2, m, a) -> {
-                    used.add(label);
+                    if (prefix.equals("list:")) used.add(label);
+                    else
+                      switch (m.getName()) {
+                        case "contains", "isEmpty" -> {}
+                        case "get", "put", "remove" ->
+                            touched.computeIfAbsent(label, k -> new LinkedHashSet<>()).add(a[0]);
+                        case "putAll" ->
+                            touched
+                                .computeIfAbsent(label, k -> new LinkedHashSet<>())
+                                .addAll(((Map) a[0]).keySet());
+                        default -> used.add(label);
+                      }
                     return invoke(state, m, a);
                   });
             });
@@ -116,7 +128,20 @@ final class OperatorStates {
       var meta = map.getStateMetaInfo();
       String label = "broadcast:" + meta.getName();
       rows.serializer(uid, label, meta.snapshot());
-      if (!used.remove(label)) continue;
+      var keys = touched.remove(label);
+      if (!used.remove(label)) {
+        if (keys != null)
+          for (var key : keys) {
+            rows.patch(
+                uid,
+                label,
+                StateCache.encode(meta.getKeySerializer(), key, false),
+                map.contains(key)
+                    ? StateCache.encode(meta.getValueSerializer(), map.get(key), false)
+                    : null);
+          }
+        continue;
+      }
       rows.data.put(new StateRows.Label(uid, label), new TreeMap<>());
       for (Object item : map.entries()) {
         var entry = (Map.Entry) item;

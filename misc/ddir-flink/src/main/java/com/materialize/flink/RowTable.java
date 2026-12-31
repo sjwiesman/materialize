@@ -20,7 +20,7 @@ import org.apache.flink.runtime.state.heap.*;
 
 final class RowTable extends StateTable<Object, Object, Object> {
   private final StateCache cache;
-  private final String uid, label;
+  private final Prefix prefix;
   private Set<Key> active = new LinkedHashSet<>();
   private Map<Integer, List<Bucket>> groups;
   private int nextGroup;
@@ -35,11 +35,12 @@ final class RowTable extends StateTable<Object, Object, Object> {
       String uid,
       boolean fresh) {
     super(context, info, serializer);
-    this.uid = uid;
+
     this.cache = cache;
     this.fresh = fresh;
     committed = !fresh;
-    label = "keyed:" + info.getName();
+    prefix = new Prefix(uid, "keyed:" + info.getName());
+    if (fresh) cache.fresh(prefix);
   }
 
   protected RowMap createStateMap() {
@@ -50,25 +51,29 @@ final class RowTable extends StateTable<Object, Object, Object> {
     throw new UnsupportedOperationException("Use a DDIR commit");
   }
 
-  Key address(String key) {
-    return new Key(uid, label, key);
+  Key address(Bytes key) {
+    return new Key(prefix, key);
   }
 
   boolean fullyCached() {
-    return fresh && !cache.hasEvicted(uid, label);
+    return fresh && !cache.hasEvicted(prefix);
+  }
+
+  boolean mightExist(Key key) {
+    return !fresh || !cache.absent(key);
   }
 
   Bucket bucket(Object key) {
-    var id = address(hex(encode(keySerializer, key, false)));
+    var id = address(new Bytes(encode(keySerializer, key, false)));
     if (active.add(id)) groups = null;
-    return cache.bucket(id, fullyCached());
+    return cache.bucket(id, !mightExist(id));
   }
 
   List<Bucket> scan(int group) {
     if (groups == null) {
       groups = new HashMap<>();
       if (committed) {
-        var rows = cache.queries.read(SCAN, List.of(address("").prefix() + ")"));
+        var rows = cache.queries.read(SCAN, List.of(address(Bytes.EMPTY).prefix() + ")"));
         for (var row : rows) {
           active.add(row.key());
           cache.bucket(row.key(), true).load(row);

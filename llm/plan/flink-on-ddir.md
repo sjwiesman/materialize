@@ -26,28 +26,31 @@ The manifest that the worker installs with `PUT /program` (409 means that other 
 ```
 input state : ((List(int), List(int), List(int)), (List(int), List(int)));
 input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
-output flink_state = state + meta;
-output flink_entry = state | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
+output flink_state = state + meta + timer;
+output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
+output flink_entry = state + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
 output flink_meta = meta;
 ```
 
-`events: {state: keep, meta: keep, <sink>: append...}`, `clock: events`,
-`queries: [flink_state, flink_entry, flink_meta]` and
+`events: {state: keep, meta: keep, timer: keep, <sink>: append...}`, `clock: events`,
+`queries: [flink_state, flink_entry, flink_timer, flink_meta]` and
 `outputs: {<schema>: {flink_state: [[operator,text],[name,text],[key,bytea],[subkey,bytea],[value,bytea]], <sink>: [...]}}`.
 The state table lets SQL look at a job's state. The queries only keep arrangements in memory.
 
 A row of `state` is a value of keyed state. The key is the serialized Flink key. The subkey is the
 serialized namespace, followed by the serialized user key for a `MapState`, so each map entry has its
-own row. `meta` has all else: the job's position, serializers, watermarks, generators, timers, operator
-and broadcast state. Timers have the key they fire for in their rows and no order: Flink promises none
-between equal deadlines.
+own row. `meta` has all else: the job's position, serializers, watermarks, generators, operator and
+broadcast state. A row of `timer` has the key it fires for, the timer and the second it is due. Timers
+have no order, since Flink promises none between equal deadlines.
 
 Start of the worker:
 1. `PUT /program`, then poll `GET /status` until it is `running` with an `upper` U. The last commit is
    L = U-1. If that is out of date, the first commit fails and the worker starts again.
-2. `POST /query` reads `flink_meta` at L. This and nothing else is loaded at the start.
+2. `POST /query` reads `flink_meta` at L, and `flink_timer` for the seconds that have
+   timers. This and nothing else is loaded at the start.
 3. If it has a row for the job, resume with `GET /changes?inputs=a,b&from=L+1`. Otherwise this
-   job is new: follow without `from`, whose first line has the contents. A 410 on resuming is fatal. It
+   job is new: follow with `parts=true`, which has the contents first. A 410 on resuming is fatal. It
    must never lead to a fresh start.
 
 Step, for each line `{upper, changes}`: run the operators, then `POST /events` with
@@ -55,7 +58,7 @@ Step, for each line `{upper, changes}`: run the operators, then `POST /events` w
 value and 1 for the new one), timers, watermarks, the job row and the sinks' rows. The commit is
 atomic, and L becomes `upper-1`.
 
-**A commit's time is the input position.** Materialize keeps the inputs readable from just before the
+**A commit's time is the input position,** except in the chunks of a first snapshot, see below. Materialize keeps the inputs readable from just before the
 least upper of the runtime's outputs. A commit that is later than the input it reflects would let that
 input be compacted away before the worker has read it. So there is no commit that only fences, and a
 line whose `upper-1` is not later than L (possible for a new job only) waits for the next line. The
@@ -95,32 +98,46 @@ Several lines that wait can share a commit.
 Text of values: `7`, `1.5`, `list(104,105)` for text and bytes, `tuple(a,b)`, `inject(0,tuple())` for
 NULL and `inject(1,x)` for a value of a nullable column. A boolean is 0 or 1.
 
+## Large snapshots, timers and grouped commits
+
+- **The first snapshot is split.** The worker reads it in parts, sorts it on local disk and commits at
+  most 64 chunks, the first at the snapshot's time T and each next one a millisecond later. The order
+  is the same each time T is read, so the job row only has to say how many rows are done. T stays
+  readable because the job's commits stay within 100 ms of it. Watermarks, timers and the clock wait
+  for the last chunk, or rows would be late that are not late in one step. Readers can see the outputs
+  fill up while this runs.
+- **A later change is not split,** however large. What it covers can start longer ago than the
+  runtime keeps readable once a part of it is committed.
+- **Timers are in the runtime,** indexed by the second they are due. The worker knows which seconds
+  have timers and loads those that are due. Setting a timer again asks the runtime whether it exists,
+  unless the worker still knows.
+- **Broadcast and operator state** stay in the worker's memory, as in Flink. A step writes only the
+  entries that changed.
+- **Changes that wait are committed together,** up to 64 steps. Each step keeps its own time, clock and
+  timers, and reads go through what the earlier ones changed.
+- **A filter answers for keys that a new job has never stored.** It only holds for state that this
+  process has written from the start, so a restarted worker asks the runtime.
+
 ## Performance
 
-Time of a step of `WindowSums`, cache of 256 MiB (and none), 4 host workers, local disk and Postgres:
+Time of a step of `WindowSums`, 4 host workers, local disk and Postgres, on a shared machine:
 
-| Step | 30,000 ids of state | 1,061,000 ids |
+| Step | Cache of 256 MiB | No cache |
 |---|---|---|
-| 1 new id | 4.5 ms (8.0) | 4.5 ms (8.0) |
-| 500 new ids | 28 ms (33) | 29 ms (34) |
+| 1 new id | 5.6 ms | 7.1 ms |
+| 500 new ids | 26 ms | 34 ms |
+| 200,000 new ids | 1.9 to 2.0 s, 0.9 s of it the commit | |
 
-A restarted worker reads 58 rows in either case. A step of 200,000 new rows takes 3.0 s, 1.8 s of which
-is the commit.
+The first snapshot, in a runtime of its own:
 
-What to do next, by what it saves. Where a number is measured, it comes from the codecs alone:
+| Rows | Time | Worker's peak memory | Host's peak memory |
+|---|---|---|---|
+| 600,000, in one step | 11 s | 2.6 GiB | 2.4 GiB |
+| 600,000, in chunks | 12 s | 0.8 GiB | 1.4 GiB |
+| 3,650,000, in chunks | 58 s | 1.1 GiB | 2.4 GiB |
 
-1. Decode events in batches in `Host::commit`. A decoder for each row takes 985 ms for 200,000 appended
-   rows, and one for 512 rows takes 107 ms, with the same result. This helps every client of the host.
-2. Encode the operator and state name of a row once, and build the text without a string for each byte.
-   This saves about 60 ms and 400 MB of garbage for the same step.
-3. Commit input lines that wait together in one request. Each keeps its own step, clock and timers, with
-   `Event.at` for its time. Prefetch for all stages whose keys are known in one query.
-4. Remember which keys of a new state do not exist, with a Bloom filter once the cache has evicted some.
-   A deduplication mostly asks for keys that are not there.
-5. A smaller cache entry. An id with one boolean takes 373 bytes, for hex text and a tree map each.
-
-The first snapshot is one step, however large, and is in memory on both sides. Splitting it needs a way
-to append parts to the log that only count once the last one is there.
+The host's memory grows with the state, which it indexes. The commit is what is left to improve: JSON
+in both directions, and one DDIR integer for each byte.
 
 ## Parallelism above one (not built)
 
@@ -154,8 +171,8 @@ the job as soon as there is a second `keyBy`, so it is not a general answer.
 
 ## Left to do
 
-- Timers are all in the worker's memory, and loaded at the start. Operator and broadcast state are too,
-  and are rewritten as a whole by a step that uses them.
+- One very large change, or very many timers due at once, still has to fit in the worker's memory.
+- A new layout of the state needs a new runtime.
 - A resumed read can fetch old rows that persist filters out, if compaction has merged everything up
   to the read's start into one batch. It did not happen with 2M rows of history.
 - A byte takes one DDIR integer, and events are JSON text.

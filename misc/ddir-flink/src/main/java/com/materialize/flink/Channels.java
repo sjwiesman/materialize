@@ -40,7 +40,10 @@ final class Channels implements Output<StreamRecord<Object>> {
     }
   }
 
+  boolean holding;
+
   public void emitWatermark(Watermark mark) {
+    if (holding) return;
     try {
       for (var link : links) link.target.watermark(mark);
     } catch (Exception e) {

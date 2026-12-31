@@ -18,20 +18,20 @@ import org.apache.flink.api.common.typeutils.base.MapSerializer;
 
 final class EntryMap extends AbstractMap<Object, Object> {
   private final Bucket bucket;
-  private final String namespace;
+  private final Bytes namespace;
   private final MapSerializer<?, ?> serializer;
 
-  EntryMap(Bucket bucket, String namespace, MapSerializer<?, ?> serializer) {
+  EntryMap(Bucket bucket, Bytes namespace, MapSerializer<?, ?> serializer) {
     this.bucket = bucket;
     this.namespace = namespace;
     this.serializer = serializer;
   }
 
   private Cell cell(Object key) {
-    return entry(namespace + hex(encode(serializer.getKeySerializer(), key, false)));
+    return entry(namespace.append(encode(serializer.getKeySerializer(), key, false)));
   }
 
-  private Cell entry(String sub) {
+  private Cell entry(Bytes sub) {
     return bucket.cell(sub, serializer.getValueSerializer(), true);
   }
 
@@ -52,21 +52,21 @@ final class EntryMap extends AbstractMap<Object, Object> {
   }
 
   public boolean isEmpty() {
-    if (bucket.namespace(namespace).stream().anyMatch(c -> c.present)) return false;
+    if (bucket.namespace(namespace).anyMatch(c -> c.present)) return false;
     bucket.fill();
-    return bucket.namespace(namespace).stream().noneMatch(c -> c.present);
+    return bucket.namespace(namespace).noneMatch(c -> c.present);
   }
 
   public Set<Entry<Object, Object>> entrySet() {
     return new AbstractSet<>() {
       public int size() {
         bucket.fill();
-        return (int) bucket.namespace(namespace).stream().filter(c -> c.present).count();
+        return (int) bucket.namespace(namespace).filter(c -> c.present).count();
       }
 
       public Iterator<Entry<Object, Object>> iterator() {
         bucket.fill();
-        var it = bucket.namespace(namespace).stream().filter(c -> c.present).toList().iterator();
+        var it = bucket.namespace(namespace).filter(c -> c.present).toList().iterator();
         return new Iterator<>() {
           Cell current;
 
@@ -77,11 +77,7 @@ final class EntryMap extends AbstractMap<Object, Object> {
           public Entry<Object, Object> next() {
             Cell c = entry(it.next().sub);
             current = c;
-            Object key =
-                decode(
-                    serializer.getKeySerializer(),
-                    unhex(c.sub.substring(namespace.length())),
-                    false);
+            Object key = decode(serializer.getKeySerializer(), c.sub.after(namespace), false);
             return new SimpleEntry<>(key, c.value) {
               public Object setValue(Object value) {
                 super.setValue(value);

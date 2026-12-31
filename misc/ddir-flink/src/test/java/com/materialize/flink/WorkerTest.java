@@ -287,6 +287,7 @@ public class WorkerTest {
     host.add(1000, 1, 500);
     host.add(2000, 2, 100);
     Worker.run(plan, new Worker.Options("public", "job", false, false), host);
+    assertEquals(0, host.snapshots);
     assertEquals(1, host.output.size());
     assertThrows(IllegalStateException.class, () -> host.commit(1000, 3000, List.of()));
     host.since = 2100;

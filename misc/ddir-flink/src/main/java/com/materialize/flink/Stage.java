@@ -36,10 +36,12 @@ final class Stage implements AutoCloseable {
   private final List<ThrowingRunnable<Exception>> queue = new ArrayList<>();
   private final List<Object> keys = new ArrayList<>();
   private final long[] queuedMarks;
+  private final Channels output;
 
   Stage(StreamNode node, LocalTask task, Channels output, StateRows old, StateCache cache)
       throws Exception {
     this.node = node;
+    this.output = output;
     uid = node.getTransformationUID();
     marks = new long[node.getInEdges().size()];
     Arrays.fill(marks, Long.MIN_VALUE);
@@ -113,7 +115,7 @@ final class Stage implements AutoCloseable {
     else ((TwoInputStreamOperator) operator).processWatermark2(next);
   }
 
-  Channels.Target channel(int index) {
+  Channels.Target channel(int index, Set<Stage> ready) {
     int port = port(index);
     TypeSerializer serializer = node.getTypeSerializersIn()[port - 1];
     ThrowingConsumer<StreamRecord<Object>, Exception> process =
@@ -128,33 +130,49 @@ final class Stage implements AutoCloseable {
     return new Channels.Target() {
       public void record(StreamRecord<?> record) throws Exception {
         StreamRecord copy = ((StreamRecord) record).copy(serializer.copy(record.getValue()));
-        if (selector != null) keys.add(selector.getKey(copy.getValue()));
+        if (selector != null) {
+          keys.add(selector.getKey(copy.getValue()));
+          ready.add(Stage.this);
+        }
         queue.add(() -> process.accept(copy));
       }
 
       public void watermark(Watermark mark) throws Exception {
+        ready.add(Stage.this);
         queuedMarks[index] = Math.max(queuedMarks[index], mark.getTimestamp());
         queue.add(() -> advance(index, mark));
       }
     };
   }
 
-  void prefetchTimers(long time) {
-    var due = new ArrayList<Object>();
-    backend.due(false, time, due);
-    backend.prefetch(due);
+  // The generator's saved maximum also survives a crash before the last chunk.
+  void hold(boolean hold) {
+    if (generator == null) return;
+    output.holding = hold;
+    if (!hold && generator.emitted() > Long.MIN_VALUE)
+      output.emitWatermark(new Watermark(generator.emitted()));
   }
 
-  void run(LocalTask task, long time) throws Exception {
+  void prefetchTimers(long time, Set<Queries.Key> wanted) {
+    var due = new ArrayList<Object>();
+    backend.due(false, time, due, operator);
+    backend.prefetch(due, wanted);
+  }
+
+  void prefetch(Set<Queries.Key> wanted) {
     long watermark = Arrays.stream(queuedMarks).min().orElseThrow();
-    if (watermark > Arrays.stream(marks).min().orElseThrow()) backend.due(true, watermark, keys);
-    backend.prefetch(keys);
+    if (watermark > Arrays.stream(marks).min().orElseThrow())
+      backend.due(true, watermark, keys, operator);
+    backend.prefetch(keys, wanted);
     keys.clear();
+  }
+
+  void run(LocalTask task, long time, boolean tick, boolean prepare) throws Exception {
     for (var input : queue) input.run();
     queue.clear();
-    task.clock.advance(time);
+    if (tick) task.clock.advance(task.clock.absoluteTimeMillis());
     task.drain();
-    operator.prepareSnapshotPreBarrier(time);
+    if (prepare) operator.prepareSnapshotPreBarrier(time);
   }
 
   void save(long time, StateRows rows) throws Exception {
@@ -170,6 +188,14 @@ final class Stage implements AutoCloseable {
     rows.put(uid, "watermarks", buf.array());
     if (generator != null) generator.save(rows);
     backend.save(rows);
+  }
+
+  void committed() {
+    backend.committed();
+  }
+
+  void saveTimers(List<Host.Event> events) {
+    backend.saveTimers(events);
   }
 
   public void close() throws Exception {

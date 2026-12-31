@@ -32,11 +32,9 @@ final class RowBackend implements StateBackend {
   private byte[] keySchema;
   private TypeSerializer keySerializer;
   private final StateCache cache;
-  private final List<Runnable> pendingTimers = new ArrayList<>();
 
   void finishRestore() {
-    pendingTimers.forEach(Runnable::run);
-    pendingTimers.clear();
+
     old = null;
   }
 
@@ -121,15 +119,7 @@ final class RowBackend implements StateBackend {
           var info = new RegisteredPriorityQueueStateBackendMetaInfo(meta);
           TypeSerializer element = info.getElementSerializer();
           var queue = (TimerQueue) backend.create(name, element, true);
-          for (var row : entries("timer:" + name)) {
-            var timer =
-                (HeapPriorityQueueElement)
-                    StateCache.decode(element, Queries.unhex(row.getKey()), false);
-            // A timer registered behind a watermark must not fire when we restore that watermark.
-            if (name.startsWith("_timer_state/event_"))
-              pendingTimers.add(() -> queue.restore(timer));
-            else queue.restore(timer);
-          }
+          queue.restore(cache.queries.buckets(uid, "timer:" + name));
         }
         default -> {}
       }
@@ -144,28 +134,38 @@ final class RowBackend implements StateBackend {
     return operators.restore(backend, old, metadata());
   }
 
-  private Set<Map.Entry<String, byte[]>> entries(String name) {
+  private Set<Map.Entry<Bytes, byte[]>> entries(String name) {
     return old.entries(uid, name).entrySet();
   }
 
-  void due(boolean event, long time, Collection<Object> keys) {
+  void due(boolean event, long time, Collection<Object> keys, Object operator) {
     timers.forEach(
         (name, wrapper) -> {
           if (event == name.startsWith("_timer_state/event_"))
-            ((TimerQueue<?>) wrapper.getPriorityQueue()).due(1, time, keys);
+            ((TimerQueue<?>) wrapper.getPriorityQueue())
+                .due(
+                    time,
+                    keys,
+                    cache.queries,
+                    uid,
+                    "timer:" + name,
+                    wrapper.getMetaInfo().getElementSerializer(),
+                    event ? null : operator);
         });
   }
 
-  void prefetch(Collection<Object> keys) {
+  void prefetch(Collection<Object> keys, Set<Queries.Key> wanted) {
     if (keys.isEmpty() || tables.isEmpty()) return;
     var remote = tables.values().stream().filter(t -> !t.fullyCached()).toList();
     if (remote.isEmpty()) return;
-    Set<Queries.Key> wanted = new LinkedHashSet<>();
+
     for (Object key : keys) {
-      String bytes = Queries.hex(StateCache.encode(keySerializer, key, false));
-      for (var table : remote) wanted.add(table.address(bytes));
+      Bytes bytes = new Bytes(StateCache.encode(keySerializer, key, false));
+      for (var table : remote) {
+        var id = table.address(bytes);
+        if (table.mightExist(id)) wanted.add(id);
+      }
     }
-    cache.prefetch(wanted);
   }
 
   private List<StateMetaInfoSnapshot> metadata() throws IOException {
@@ -184,15 +184,30 @@ final class RowBackend implements StateBackend {
       var meta = table.getMetaInfo();
       String label = "keyed:" + meta.getName();
       rows.serializer(uid, label, meta.snapshot());
-      table.finish();
     }
     for (var wrapper : timers.values()) {
       var meta = wrapper.getMetaInfo();
       String label = "timer:" + meta.getName();
       rows.serializer(uid, label, meta.snapshot());
-      ((TimerQueue<?>) wrapper.getPriorityQueue())
-          .save(uid, label, keySerializer, meta.getElementSerializer(), rows.events);
     }
     operators.save(rows);
+  }
+
+  void committed() {
+    tables.values().forEach(RowTable::finish);
+    timers.values().forEach(w -> ((TimerQueue<?>) w.getPriorityQueue()).committed());
+  }
+
+  void saveTimers(List<Host.Event> events) {
+    timers.forEach(
+        (name, wrapper) ->
+            ((TimerQueue<?>) wrapper.getPriorityQueue())
+                .save(
+                    uid,
+                    "timer:" + name,
+                    keySerializer,
+                    wrapper.getMetaInfo().getElementSerializer(),
+                    cache.queries,
+                    events));
   }
 }

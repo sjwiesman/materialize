@@ -126,6 +126,7 @@ public class ModelTest {
     for (int attempt = 0; host.last < steps; attempt++) {
       assertTrue(attempt < 200);
       host.limit = 1 + rng.nextInt(6);
+      host.group = rng.nextBoolean();
       host.failure = FakeHost.Failure.values()[rng.nextInt(3)];
       long mb =
           switch (rng.nextInt(3)) {

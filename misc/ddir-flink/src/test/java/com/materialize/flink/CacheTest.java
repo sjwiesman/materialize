@@ -64,7 +64,7 @@ public class CacheTest {
     assertEquals(0, host.keyedRows);
     int metadata = host.rows;
     host.resetCounts();
-    host.add(2, 99999, 1);
+    host.add(3, 99999, 1);
     Worker.run(plan, ZERO, host);
     assertEquals(2, host.queries);
     assertEquals(1, host.keys);
@@ -267,7 +267,7 @@ public class CacheTest {
     Worker.run(plan, ZERO, host);
     assertEquals(9, host.keys);
     assertEquals(9, host.keyedRows);
-    assertEquals(2, host.queries);
+    assertEquals(4, host.queries);
     assertEquals(9, host.output.size());
     host.empty(500);
     Worker.run(plan, ZERO, host);
@@ -279,9 +279,9 @@ public class CacheTest {
   public void lruByBytesAndNegativeHits() {
     var host = new FakeHost();
     var cache = new StateCache(new Queries(host, 0), 500);
-    var a = new Queries.Key("op", "v", "01");
-    var b = new Queries.Key("op", "v", "02");
-    var c = new Queries.Key("op", "v", "03");
+    var a = new Queries.Key("op", "v", new Bytes(new byte[] {1}));
+    var b = new Queries.Key("op", "v", new Bytes(new byte[] {2}));
+    var c = new Queries.Key("op", "v", new Bytes(new byte[] {3}));
     cache.prefetch(List.of(a, b));
     cache.prefetch(List.of(a, c));
     cache.prefetch(List.of(b, a, c));
@@ -328,7 +328,7 @@ public class CacheTest {
     var cache = new StateCache(new Queries(host, 0), 0);
     var keys = new ArrayList<Queries.Key>();
     for (int i = 0; i < 5000; i++)
-      keys.add(new Queries.Key("op", "v", Queries.hex(StateRows.number(i))));
+      keys.add(new Queries.Key("op", "v", new Bytes(StateRows.number(i))));
     cache.prefetch(keys);
     assertEquals(3, host.queries);
     assertEquals(5000, host.keys);

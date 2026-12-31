@@ -24,9 +24,12 @@ final class Ddir {
   }
 
   static String bytes(byte[] bytes) {
-    StringJoiner out = new StringJoiner(",", "list(", ")");
-    for (byte b : bytes) out.add(Integer.toString(b & 255));
-    return out.toString();
+    var out = new StringBuilder(6 + bytes.length * 4).append("list(");
+    for (int i = 0; i < bytes.length; i++) {
+      if (i > 0) out.append(',');
+      out.append(bytes[i] & 255);
+    }
+    return out.append(')').toString();
   }
 
   static String string(String s) {

@@ -9,7 +9,7 @@
 
 package com.materialize.flink;
 
-import java.nio.ByteBuffer;
+import java.io.IOException;
 import java.util.*;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
@@ -33,22 +33,28 @@ final class Worker implements AutoCloseable {
   private final LocalTask task;
   private final Map<Integer, Channels> outputs = new HashMap<>();
   private final Map<Integer, Stage> stages = new LinkedHashMap<>();
+  private final Set<Stage> ready = new LinkedHashSet<>();
   private final List<Host.Event> events = new ArrayList<>();
+  private long groupBytes;
   private final StateRows state;
   private final StateCache cache;
 
   static void run(Plan plan, Options options, Host host) throws Exception {
+    run(plan, options, host, 50000);
+  }
+
+  static void run(Plan plan, Options options, Host host, int chunkSize) throws Exception {
     long last = host.start(plan.manifest(options.schema));
     var queries = new Queries(host, last);
     try {
-      execute(plan, options, host, queries);
+      execute(plan, options, host, queries, chunkSize);
     } catch (Exception e) {
       queries.check();
       throw e;
     }
   }
 
-  private static void execute(Plan plan, Options options, Host host, Queries queries)
+  private static void execute(Plan plan, Options options, Host host, Queries queries, int chunkSize)
       throws Exception {
     var state = StateRows.read(queries);
     boolean resume = state.get("", options.job) != null;
@@ -57,37 +63,110 @@ final class Worker implements AutoCloseable {
     for (var key : state.data.keySet())
       if (!key.uid().isEmpty() && !plan.operators.contains(key.uid()) && !options.allowRemoved)
         throw new IllegalStateException("State for removed operator " + key.uid());
-    try (var worker = new Worker(plan, options, state, queries)) {
+    Progress saved = Progress.read(state.get("", options.job), queries.at);
+    boolean parts = resume ? saved.partial() : options.existing;
+    Long from = parts ? null : Math.addExact(resume ? saved.input() : host.now(), 1);
+    try (var worker = new Worker(plan, options, state, queries, saved)) {
       worker.open();
       try (var cursor =
-          host.follow(plan.inputs.keySet(), resume ? Math.addExact(queries.at, 1) : null)) {
-        boolean skip = !resume && !options.existing;
-        List<Input> pending = new ArrayList<>();
-        Host.Cut cut;
-        while ((cut = cursor.next()) != null) {
-          if (cut.upper() == null)
-            throw new IllegalStateException("Finished inputs have no finite commit position");
-          if (!skip) worker.decode(cut, pending);
-          skip = false;
-          long time = cut.upper() - 1;
-          // A bootstrap snapshot can precede installation. Keep it until a commit can advance.
-          if (time <= queries.at) continue;
-          worker.step(host, time, pending);
-          pending.clear();
-        }
+          host.follow(plan.inputs.keySet(), from, parts && resume ? saved.input() : null)) {
+        var pending = new ArrayList<Input>();
+        if (parts) worker.snapshot(host, cursor, saved, chunkSize, pending);
+        worker.live(host, cursor, pending);
       }
     }
   }
 
-  private Worker(Plan plan, Options options, StateRows state, Queries queries) throws Exception {
+  private void snapshot(
+      Host host, Host.Cursor cursor, Progress saved, int minimum, List<Input> pending)
+      throws Exception {
+    try (var rows = new Snapshot(plan, minimum)) {
+      rows.read(cursor);
+      if (saved != null && (saved.input() != rows.time || saved.total() != rows.total))
+        throw new IllegalStateException("Snapshot changed on resume");
+      long size = saved != null ? saved.size() : Math.max(minimum, 1 + (rows.total - 1) / 64);
+      long done = saved != null ? saved.done() : 0;
+      if (saved == null && rows.time <= cache.queries.at) {
+        if (rows.total > size)
+          throw new HttpHost.Retry(new IOException("Waiting for a snapshot after installation"));
+        pending.addAll(rows.take(rows.total, false));
+        return;
+      }
+      long commit = saved == null ? rows.time : Math.incrementExact(cache.queries.at);
+      long chunks = Math.max(1, 1 + (rows.total - done - 1) / size);
+      if (chunks > 64 || Math.addExact(commit, chunks - 1) - rows.time > 100)
+        throw new IllegalStateException("Snapshot beyond retention margin");
+      rows.take(done, true);
+      do {
+        long count = Math.min(size, rows.total - done);
+        var inputs = rows.take(count, false);
+        done += count;
+        var position =
+            new Progress(
+                rows.time,
+                commit,
+                done,
+                size,
+                rows.total,
+                done == rows.total ? rows.time : task.clock.absoluteTimeMillis());
+        step(position, inputs);
+        commit(host, commit);
+        commit++;
+      } while (done < rows.total);
+    }
+  }
+
+  private void live(Host host, Host.Cursor cursor, List<Input> pending) throws Exception {
+    Host.Cut cut;
+    long rows = 0;
+    int steps = 0;
+    long previous = cache.queries.at;
+    while ((cut = cursor.next()) != null) {
+      if (cut.upper() == null)
+        throw new IllegalStateException("Finished inputs have no finite commit position");
+      cut.changes()
+          .forEach(
+              (name, changes) -> {
+                for (var change : changes) {
+                  var input = Input.decode(plan, change.time(), name, change.key(), change.diff());
+                  if (change.diff() < 0) {
+                    if (!plan.sources.get(plan.inputs.get(name)).deletes)
+                      throw new IllegalStateException(
+                          "Retraction on " + name + " without withDeletes()");
+                    input.row().setKind(RowKind.DELETE);
+                  }
+                  pending.add(input);
+                }
+              });
+      long time = cut.upper() - 1;
+      // The first live cuts can fall within the commit times used by the snapshot.
+      if (time > previous) {
+        pending.sort(Input.ORDER);
+        step(Progress.complete(time), pending);
+        for (var input : pending) rows = Math.addExact(rows, Math.abs(input.diff()));
+        pending.clear();
+        previous = time;
+        steps++;
+      }
+      if (steps > 0
+          && (steps >= 64 || rows >= 50000 || groupBytes >= 8L * 1024 * 1024 || !cursor.ready())) {
+        commit(host, previous);
+        steps = 0;
+        rows = 0;
+      }
+    }
+  }
+
+  private Worker(Plan plan, Options options, StateRows state, Queries queries, Progress saved)
+      throws Exception {
     this.plan = plan;
     this.options = options;
     this.state = state;
     long last = queries.at;
     cache = new StateCache(queries, Math.multiplyExact(options.cacheMb, 1048576L));
-    byte[] saved = state.get("", options.job);
-    long clock = saved == null ? last : ByteBuffer.wrap(saved).getLong();
-    if (clock != last) throw new IllegalStateException("Job position does not match log");
+
+    long clock = saved == null ? last : saved.clock();
+
     task =
         new LocalTask(
             plan.graph, new StepClock(clock), saved == null ? Optional.empty() : Optional.of(last));
@@ -114,7 +193,7 @@ final class Worker implements AutoCloseable {
             e);
       }
     }
-    state.data.keySet().removeIf(k -> !k.uid().isEmpty() && k.name().startsWith("timer:"));
+
     // Wire only after restoring each operator's input watermarks.
     for (var node : plan.order) {
       int id = node.getId();
@@ -123,7 +202,7 @@ final class Worker implements AutoCloseable {
         var sink = plan.sinks.get(id);
         Channels.Target target =
             sink == null
-                ? stages.get(id).channel(i)
+                ? stages.get(id).channel(i, ready)
                 : new Channels.Target() {
                   public void record(StreamRecord<?> r) {
                     events.add(Ddir.event(sink, (Row) r.getValue()));
@@ -136,61 +215,69 @@ final class Worker implements AutoCloseable {
     }
   }
 
-  private record Input(long time, String name, Row row, Object order, String key, long diff) {}
-
-  private void decode(Host.Cut cut, List<Input> pending) {
-    cut.changes()
-        .forEach(
-            (name, changes) -> {
-              var source = plan.sources.get(plan.inputs.get(name));
-              for (var change : changes) {
-                Row row = new Ddir(change.key()).row(source.columns);
-                if (change.diff() < 0) {
-                  if (!source.deletes)
-                    throw new IllegalStateException(
-                        "Retraction on " + name + " without withDeletes()");
-                  row.setKind(RowKind.DELETE);
-                }
-                Object order = source.order < 0 ? null : row.getField(source.order);
-                pending.add(
-                    new Input(change.time(), name, row, order, change.key(), change.diff()));
-              }
-            });
-  }
-
-  @SuppressWarnings({"rawtypes", "unchecked"})
-  private static int compareOrder(Object x, Object y) {
-    if (x instanceof byte[] a && y instanceof byte[] b) return Arrays.compareUnsigned(a, b);
-    return ((Comparable) x).compareTo(y);
-  }
-
-  private void step(Host host, long time, List<Input> pending) throws Exception {
-    pending.sort(
-        Comparator.comparingLong(Input::time)
-            .thenComparing(Input::name)
-            .thenComparing(Input::order, Comparator.nullsFirst(Worker::compareOrder))
-            .thenComparing(Input::key));
+  private void step(Progress position, List<Input> pending) throws Exception {
+    int first = events.size();
+    long time = position.commit();
     for (var input : pending) {
-      var out = outputs.get(plan.inputs.get(input.name));
-      long copies = input.diff < 0 ? Math.negateExact(input.diff) : input.diff;
-      for (long i = 0; i < copies; i++) out.collect(new StreamRecord<>(input.row));
+      var out = outputs.get(plan.inputs.get(input.name()));
+      long copies = input.diff() < 0 ? Math.negateExact(input.diff()) : input.diff();
+      for (long i = 0; i < copies; i++) out.collect(new StreamRecord<>(input.row()));
     }
-    for (var stage : stages.values()) stage.prefetchTimers(time);
-    task.clock.advance(time);
-    task.drain();
-    for (var stage : stages.values()) {
-      stage.run(task, time);
-      task.drain();
+    boolean split = position.total() > position.size();
+    if (split) {
+      for (var stage : stages.values()) stage.hold(true);
+      runStages(time, false, position.partial());
+      if (!position.partial()) {
+        for (var stage : stages.values()) stage.hold(false);
+      }
+    }
+    if (!position.partial()) {
+      advance(position.clock());
+      runStages(time, true, true);
     }
     StateRows next = new StateRows();
-    next.put("", options.job, StateRows.number(time));
+    next.put("", options.job, position.bytes());
     for (var stage : stages.values()) stage.save(time, next);
     state.update(next, events);
     cache.queries.check();
     cache.save(events);
+    for (var stage : stages.values()) stage.saveTimers(events);
+    for (int i = first; i < events.size(); i++) {
+      var event = events.get(i);
+      groupBytes += 96L + event.key().length() + event.val().length();
+      events.set(i, event.timed(time));
+    }
+  }
+
+  private void advance(long time) throws Exception {
+    var wanted = new LinkedHashSet<Queries.Key>();
+    for (var stage : stages.values()) stage.prefetchTimers(time, wanted);
+    prefetch(wanted);
+    task.clock.advance(time);
+    task.drain();
+  }
+
+  private void prefetch(Set<Queries.Key> wanted) {
+    for (var stage : ready) stage.prefetch(wanted);
+    ready.clear();
+    cache.prefetch(wanted);
+  }
+
+  private void runStages(long time, boolean tick, boolean prepare) throws Exception {
+    for (var stage : stages.values()) {
+      if (!ready.isEmpty()) prefetch(new LinkedHashSet<>());
+      stage.run(task, time, tick, prepare);
+      task.drain();
+    }
+  }
+
+  private void commit(Host host, long time) throws Exception {
+    cache.queries.check();
     long committed = host.commit(cache.queries.at, time, events);
     if (committed != time)
       throw new IllegalStateException("Expected commit at " + time + " but got " + committed);
+    for (var stage : stages.values()) stage.committed();
+    groupBytes = 0;
     cache.committed(time);
     events.clear();
   }

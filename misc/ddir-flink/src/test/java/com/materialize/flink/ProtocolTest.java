@@ -38,9 +38,12 @@ public class ProtocolTest {
     assertEquals(41, cut.changes().get("events").get(0).time());
     assertEquals("keep", manifest.at("/events/meta").asText());
     assertEquals("subkey", manifest.at("/outputs/derived/flink_state/3/0").asText());
-    assertEquals(3, manifest.get("queries").size());
+    assertEquals(4, manifest.get("queries").size());
     var event =
-        new Queries.Row(new Queries.Key("uid", "v", "ff"), "01", new byte[] {0, 2})
+        new Queries.Row(
+                new Queries.Key("uid", "v", new Bytes(new byte[] {-1})),
+                new Bytes(new byte[] {1}),
+                new byte[] {0, 2})
             .event("state", 1);
     assertEquals("tuple(list(117,105,100),list(118),list(255))", event.key());
     assertEquals("tuple(list(1),list(0,2))", event.val());
@@ -53,7 +56,7 @@ public class ProtocolTest {
                     "outputs",
                     Map.of("found", List.of(List.of(event.key(), event.val(), event.diff()))))));
     assertThrows(IllegalStateException.class, () -> HttpHost.decode(answer, 42));
-    var row = Queries.parse(HttpHost.decode(answer, 41).get(0), false);
+    var row = Queries.parse(HttpHost.decode(answer, 41).get(0), Queries.KEY);
     assertEquals(event, row.event("state", 1));
   }
 

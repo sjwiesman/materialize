@@ -21,8 +21,8 @@ import org.apache.flink.runtime.state.metainfo.StateMetaInfoSnapshot;
 final class StateRows {
   record Label(String uid, String name) {}
 
-  final Map<Label, Map<String, byte[]>> data = new LinkedHashMap<>();
-  final List<Host.Event> events = new ArrayList<>();
+  final Map<Label, Map<Bytes, byte[]>> data = new LinkedHashMap<>();
+  private final Set<Label> partial = new HashSet<>();
 
   static StateRows read(Queries queries) {
     var rows = new StateRows();
@@ -30,19 +30,25 @@ final class StateRows {
       var k = row.key();
       var entries =
           rows.data.computeIfAbsent(new Label(k.uid(), k.name()), unused -> new TreeMap<>());
-      String id = k.name().startsWith("timer:") ? row.sub() : k.key();
+      Bytes id = k.key();
       if (entries.putIfAbsent(id, row.value()) != null)
         throw new IllegalStateException("Duplicate metadata " + k);
     }
     return rows;
   }
 
-  Map<String, byte[]> entries(String uid, String name) {
+  Map<Bytes, byte[]> entries(String uid, String name) {
     return data.getOrDefault(new Label(uid, name), Map.of());
   }
 
   void put(String uid, String name, byte[] key, byte[] value) {
-    data.computeIfAbsent(new Label(uid, name), unused -> new TreeMap<>()).put(hex(key), value);
+    data.computeIfAbsent(new Label(uid, name), unused -> new TreeMap<>())
+        .put(new Bytes(key), value);
+  }
+
+  void patch(String uid, String name, byte[] key, byte[] value) {
+    partial.add(new Label(uid, name));
+    put(uid, name, key, value);
   }
 
   void put(String uid, String name, byte[] value) {
@@ -50,7 +56,7 @@ final class StateRows {
   }
 
   byte[] get(String uid, String name) {
-    return entries(uid, name).get("");
+    return entries(uid, name).get(Bytes.EMPTY);
   }
 
   void serializer(String uid, String label, StateMetaInfoSnapshot meta) throws IOException {
@@ -64,25 +70,26 @@ final class StateRows {
         out.getCopyOfBuffer());
   }
 
-  private void replace(
-      String uid, String name, Map<String, byte[]> next, List<Host.Event> changes) {
-    var old = entries(uid, name);
-    old.forEach(
-        (key, v) -> {
-          if (!Arrays.equals(next.get(key), v))
-            changes.add(new Row(new Key(uid, name, key), "", v).event("meta", -1));
-        });
-    next.forEach(
-        (key, v) -> {
-          if (!Arrays.equals(old.get(key), v))
-            changes.add(new Row(new Key(uid, name, key), "", v).event("meta", 1));
-        });
-    data.put(new Label(uid, name), next);
-  }
-
   void update(StateRows next, List<Host.Event> changes) {
-    next.data.forEach((label, values) -> replace(label.uid, label.name, values, changes));
-    changes.addAll(next.events);
+    next.data.forEach(
+        (label, values) -> {
+          var old = data.computeIfAbsent(label, k -> new TreeMap<>());
+          if (!next.partial.contains(label)) {
+            for (var key : old.keySet()) if (!values.containsKey(key)) values.put(key, null);
+          }
+          values.forEach(
+              (key, value) -> {
+                byte[] before = old.get(key);
+                if (Arrays.equals(before, value)) return;
+                var id = new Key(label.uid, label.name, key);
+                if (before != null) changes.add(new Row(id, Bytes.EMPTY, before).event("meta", -1));
+                if (value == null) old.remove(key);
+                else {
+                  changes.add(new Row(id, Bytes.EMPTY, value).event("meta", 1));
+                  old.put(key, value);
+                }
+              });
+        });
   }
 
   static byte[] number(long n) {

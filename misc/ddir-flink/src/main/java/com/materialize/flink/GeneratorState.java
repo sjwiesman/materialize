@@ -63,6 +63,10 @@ final class GeneratorState {
     return FlinkInternals.get(operator, "watermarkGenerator");
   }
 
+  long emitted() {
+    return FlinkInternals.get(FlinkInternals.get(operator, "wmOutput"), "currentWatermark");
+  }
+
   void save(StateRows rows) throws Exception {
     Object generator = generator();
     rows.put(uid, "deadline", StateRows.number(clock.deadline(operator)));
@@ -73,10 +77,6 @@ final class GeneratorState {
         !(generator instanceof Serializable)
             ? StateRows.number(FlinkInternals.get(generator, "maxTimestamp"))
             : InstantiationUtil.serializeObject(generator));
-    rows.put(
-        uid,
-        "emitted",
-        StateRows.number(
-            FlinkInternals.get(FlinkInternals.get(operator, "wmOutput"), "currentWatermark")));
+    rows.put(uid, "emitted", StateRows.number(emitted()));
   }
 }

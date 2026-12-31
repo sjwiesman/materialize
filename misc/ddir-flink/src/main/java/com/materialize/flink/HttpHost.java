@@ -16,6 +16,7 @@ import java.net.*;
 import java.net.http.*;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.*;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.*;
 
 final class HttpHost implements Host {
@@ -60,15 +61,20 @@ final class HttpHost implements Host {
 
   private String call(String method, String path, Object body) throws Exception {
     var content =
-        body == null
-            ? HttpRequest.BodyPublishers.noBody()
-            : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body));
+        body instanceof CommitBody commit
+            ? HttpRequest.BodyPublishers.ofByteArrays(commit)
+            : body == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body));
     var response =
         send(
             request(path).timeout(Duration.ofMinutes(2)).method(method, content).build(),
             HttpResponse.BodyHandlers.ofString(UTF_8));
     if (response.statusCode() == 409 && path.equals("/events"))
       throw new Retry(new IOException("Another worker committed first"));
+    if (response.statusCode() == 409 && path.equals("/program"))
+      throw new IllegalStateException(
+          "Incompatible manifest. This worker requires the timer index and a fresh runtime");
     check(response.statusCode(), response.body());
     return response.body();
   }
@@ -125,12 +131,20 @@ final class HttpHost implements Host {
     return rows;
   }
 
-  public Cursor follow(Set<String> inputs, Long from) throws Exception {
+  public long now() throws Exception {
+    return responseTree(call("GET", "/now", null)).required("now").longValue();
+  }
+
+  public Cursor follow(Set<String> inputs, Long from, Long at) throws Exception {
     String path =
         "/changes?inputs="
             + URLEncoder.encode(String.join(",", inputs), UTF_8)
-            + (from == null ? "" : "&from=" + from);
+            + (from != null ? "&from=" + from : "&parts=true" + (at == null ? "" : "&at=" + at));
     var response = send(request(path).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+    if (response.statusCode() == 425) {
+      response.body().close();
+      throw new Retry(new IOException("Snapshot not complete"));
+    }
     if (response.statusCode() != 200) {
       try (var body = response.body()) {
         check(response.statusCode(), new String(body.readAllBytes(), UTF_8));
@@ -138,7 +152,25 @@ final class HttpHost implements Host {
     }
     var reader = new BufferedReader(new InputStreamReader(response.body(), UTF_8));
     return new Cursor() {
-      public Cut next() throws IOException {
+      private final ExecutorService readerThread = Executors.newSingleThreadExecutor();
+      private Future<Cut> pending = readerThread.submit(this::read);
+
+      public boolean ready() {
+        return pending.isDone();
+      }
+
+      public Cut next() throws Exception {
+        try {
+          Cut cut = pending.get();
+          pending = readerThread.submit(this::read);
+          return cut;
+        } catch (ExecutionException e) {
+          if (e.getCause() instanceof Exception cause) throw cause;
+          throw e;
+        }
+      }
+
+      private Cut read() throws IOException {
         String line;
         try {
           line = reader.readLine();
@@ -155,13 +187,14 @@ final class HttpHost implements Host {
       }
 
       public void close() throws IOException {
-        reader.close();
+        readerThread.shutdownNow();
+        response.body().close();
       }
     };
   }
 
   public long commit(long after, long at, List<Event> events) throws Exception {
-    var body = Map.of("after", after, "at", at, "events", events);
+    var body = new CommitBody(json, after, at, events);
     String response = call("POST", "/events", body);
     try {
       var result = json.readTree(response);

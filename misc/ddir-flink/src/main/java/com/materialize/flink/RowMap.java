@@ -34,8 +34,8 @@ final class RowMap extends StateMap<Object, Object, Object> {
     return table.getMetaInfo().getStateType() == StateDescriptor.Type.MAP;
   }
 
-  private String prefix(Object ns) {
-    return hex(encode(table.getNamespaceSerializer(), ns, false));
+  private Bytes prefix(Object ns) {
+    return new Bytes(encode(table.getNamespaceSerializer(), ns, false));
   }
 
   private Cell cell(Object key, Object ns) {
@@ -103,9 +103,9 @@ final class RowMap extends StateMap<Object, Object, Object> {
     for (var bucket : table.scan(group)) {
       Object key = decode(table.getKeySerializer(), bucket.key.bytes(), false);
       Set<Object> seen = new HashSet<>();
-      for (var cell : bucket.rows.values()) {
+      for (var cell : bucket.cells()) {
         if (!cell.present) continue;
-        Object ns = decode(table.getNamespaceSerializer(), unhex(cell.sub), false);
+        Object ns = decode(table.getNamespaceSerializer(), cell.sub.data, false);
         if (seen.add(ns)) result.add(new Item(key, ns, get(key, ns)));
       }
     }

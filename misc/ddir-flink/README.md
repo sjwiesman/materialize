@@ -50,42 +50,89 @@ stages in topological order. Each stage consumes copied records and watermarks
 in arrival order and takes the minimum watermark across its input channels.
 Key selectors must be pure because prefetch also calls them.
 
-## Recovery and limits
+## Program and recovery
 
-The default first read includes existing rows. `--new-only` skips that snapshot.
-Each advancing input cut sets processing time and TTL time to `upper - 1`.
-Each commit includes the job position, state changes, timers, watermarks and
-sink writes. A lost reply or competing commit causes a fresh start from the
-host's durable position. Before the first commit a restart can select a newer
-snapshot. A 410 on the input stream is fatal.
+Use a fresh runtime. The permanent manifest requires three Keep inputs.
+Older manifests and job rows cannot be upgraded in place.
 
-Recovery reads only `flink_meta` at the last durable time. This includes
-serializers, timers, operator and broadcast state, and watermark progress.
-The worker prefetches keyed rows for records and due timers at that same
-position until the next commit. It compares touched values with their original
-bytes to catch in-place changes. A query returning 425 waits up to two minutes.
+```
+input state : ((List(int), List(int), List(int)), (List(int), List(int)));
+input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
+input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
+output flink_state = state + meta + timer;
+output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
+output flink_entry = state + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+output flink_meta = meta;
+```
+
+The runtime indexes all four outputs. Inspect state in SQL through
+`flink_state(operator, name, key, subkey, value)`. A map entry has its
+own row. Timer rows store the serialized timer as the subkey and its
+one-second bucket as the value. Each job sink is an Append output.
+
+Each advancing live cut runs with its own clock, timers and watermarks.
+Processing time and TTL use `upper - 1`. Already waiting cuts can share
+one atomic commit. Events retain each step's time. The worker reads at
+the previous commit, including local changes over that base, until the
+host acknowledges the last step. A lost reply or competing commit drops
+the in-memory execution and recovers from durable progress. A 410 on
+the input stream is fatal. State queries retry 425 for up to two minutes.
 A 410 or 429 on a query restarts the worker.
 
-Inspect state in `flink_state(operator, name, key, subkey, value)`. Each map
-entry has its own row. Prefetch stops at 257 rows per state and key. Larger
-groups use point reads for missing entries. Iteration, clear and checking an
-uncertain empty map can load the whole group. `applyToKeyedState` and
-`getKeys` scan the requested state. TTL expires on access. Incremental
-background cleanup is disabled.
+Keep `--job` and the installed manifest stable. Incompatible serializers
+and migrations fail recovery. `--allow-removed` leaves missing operators'
+state and metadata in the host. Reusing their UIDs restores that state.
 
-`--cache-mb` sets an approximate shared keyed-state budget in MiB (default
-256). Least recently used groups are evicted after each successful commit.
-Zero evicts them all. Allow memory for the current step, queued records, timers
-and other metadata in addition to this budget.
+## Initial snapshot and disk use
 
-Keep `--job` and the installed manifest stable. Use a fresh runtime for a
-different state layout. Incompatible serializers and migrations fail recovery.
-`--allow-removed` leaves missing operators' state and metadata in the host.
-Reusing their UIDs will restore that state.
+By default the worker reads existing rows with `parts=true`. It sorts
+50,000-row runs under `java.io.tmpdir`, merges them and consolidates equal
+rows before counting multiplicities. Allow roughly twice the snapshot's
+encoded key and input-name size plus record framing on local disk. Files
+are disposable and opened with delete-on-close. Recovery rebuilds them.
+`--new-only` requires the host's timestamp oracle and starts after
+`GET /now` without fetching existing rows.
 
-Use deterministic functions. A replay with different cut boundaries may change
-processing-time and periodic watermark behavior. Only DDIR sink writes participate
-in the commit. External effects, arbitrary user fields, idle channels, source
-throttling, bounded inputs, asynchronous I/O and custom operators are outside
-the prototype. See [Plan](src/main/java/com/materialize/flink/Plan.java) for
-accepted operators.
+A snapshot at T commits in chunks of `max(50000, ceil(rows / 64))` records.
+Chunks become visible separately at T, T+1 and so on. Processing time
+stays frozen and watermarks and timers wait until the last chunk of a
+split snapshot. The job row records T, the commit time, records consumed,
+chunk size, total and clock. After a crash the worker requests the same T,
+checks the total and skips the committed prefix. Keep the input ordering
+and job code fixed throughout bootstrap. Before the first commit a retry
+can choose a newer snapshot.
+
+The host must keep T readable through the last chunk, at most T+63.
+The worker checks a 100 ms retention margin. Live input resumes at T+1
+and accumulates until its cut can advance beyond the last commit.
+
+## Limits
+
+* A live cut stays whole. A cut can span more time than the host retains
+  behind a commit. Reading it again after a partial commit could lose
+  the beginning. The reader can also have one more cut in flight.
+* Groups flush at 64 steps, 50,000 input records or about 8 MiB of event
+  data, checked between steps. Allow space for a whole step, its queues
+  and its changed state. Snapshot chunk size grows above 3.2 million rows.
+* `--cache-mb` sets an approximate shared keyed-state budget in MiB
+  (default 256). Eviction follows successful commits. Zero evicts all
+  buckets. A separate 2 MiB Bloom filter can reject misses after eviction
+  for states created in this execution. Recovered states always consult
+  the host on a miss.
+* Prefetch stops at 257 rows per state and key. Larger groups use point
+  reads for missing entries. Iteration, clear and checking an uncertain
+  empty map can load a whole group. `applyToKeyedState` and `getKeys` scan
+  the requested state. TTL expires on access. Incremental cleanup is disabled.
+* Recovery reads metadata and the distinct timer buckets. Operator lists
+  and broadcast maps stay in memory. The timer heap loads buckets through
+  the current processing time or input watermark, including the rest of
+  that second. A dense bucket or a large time jump can load many timers.
+  An emptied future bucket may stay in the directory until due or restart.
+* Use deterministic functions and keep mutable state in Flink. Split
+  snapshots can differ from a single step for processing time, per-event
+  watermarks and interleaving between input branches. Live cut boundaries
+  can change on replay. Only DDIR writes participate in the commit.
+  Checkpoint listeners are rejected because a lost commit reply can
+  prevent notification. External effects, idle channels, source throttling,
+  bounded inputs, async I/O and custom operators are outside the prototype.
+  See [Plan](src/main/java/com/materialize/flink/Plan.java) for supported operators.

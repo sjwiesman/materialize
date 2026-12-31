@@ -19,8 +19,11 @@ import org.apache.flink.core.memory.*;
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class StateCache {
   private final LinkedHashMap<Key, Bucket> cache = new LinkedHashMap<>(16, .75f, true);
-  private final Set<StateRows.Label> evicted = new HashSet<>();
+  private final Set<Prefix> fresh = new HashSet<>();
+  private final Set<Prefix> evicted = new HashSet<>();
+  private Evictions filter;
   private final List<Cell> touched = new ArrayList<>();
+  private final Set<Cell> removed = new HashSet<>();
   final Queries queries;
   private final long capacity;
   private long bytes;
@@ -30,8 +33,16 @@ final class StateCache {
     this.capacity = capacity;
   }
 
-  boolean hasEvicted(String uid, String name) {
-    return evicted.contains(new StateRows.Label(uid, name));
+  void fresh(Prefix prefix) {
+    fresh.add(prefix);
+  }
+
+  boolean absent(Key key) {
+    return filter == null || filter.absent(key);
+  }
+
+  boolean hasEvicted(Prefix prefix) {
+    return evicted.contains(prefix);
   }
 
   void prefetch(Collection<Key> keys) {
@@ -43,7 +54,7 @@ final class StateCache {
       for (var row : queries.read(PREFETCH, batch.stream().map(Key::tuple).toList())) {
         Bucket b = cache.get(row.key());
         b.load(row);
-        if (b.rows.size() == 257) b.complete = false;
+        if (b.cells().size() == 257) b.complete = false;
       }
     }
   }
@@ -69,12 +80,22 @@ final class StateCache {
   }
 
   void committed(long time) {
+    // Retain tombstones until reads at the old position can no longer refill them.
+    for (var cell : removed)
+      if (!cell.present) {
+        cell.bucket.remove(cell.sub);
+        cell.bucket.adjust(-128L - cell.sub.data.length);
+      }
+    removed.clear();
     queries.at = time;
     var it = cache.values().iterator();
     while (bytes > capacity && it.hasNext()) {
       var bucket = it.next();
-      if (!bucket.rows.isEmpty())
-        evicted.add(new StateRows.Label(bucket.key.uid(), bucket.key.name()));
+      if (fresh.contains(bucket.key.label()) && !bucket.cells().isEmpty()) {
+        evicted.add(bucket.key.label());
+        if (filter == null) filter = new Evictions();
+        filter.add(bucket.key);
+      }
       bytes -= bucket.weight;
       it.remove();
     }
@@ -82,13 +103,49 @@ final class StateCache {
 
   final class Bucket {
     final Key key;
-    final NavigableMap<String, Cell> rows = new TreeMap<>();
+    private Cell single;
+    private NavigableMap<Bytes, Cell> rows;
+
+    Collection<Cell> cells() {
+      if (rows != null) return rows.values();
+      return single == null ? List.of() : List.of(single);
+    }
+
+    Cell find(Bytes sub) {
+      if (rows != null) return rows.get(sub);
+      return single != null && single.sub.equals(sub) ? single : null;
+    }
+
+    void insert(Cell cell) {
+      if (rows == null) {
+        if (single == null) {
+          single = cell;
+          return;
+        }
+        rows = new TreeMap<>();
+        rows.put(single.sub, single);
+        single = null;
+      }
+      rows.put(cell.sub, cell);
+    }
+
+    void remove(Bytes sub) {
+      if (rows == null) single = null;
+      else {
+        rows.remove(sub);
+        if (rows.size() == 1) {
+          single = rows.firstEntry().getValue();
+          rows = null;
+        }
+      }
+    }
+
     boolean complete = true;
     long weight;
 
     Bucket(Key key) {
       this.key = key;
-      weight = 192L + key.key().length();
+      weight = 192L + key.bytes().length;
     }
 
     void adjust(long amount) {
@@ -98,7 +155,7 @@ final class StateCache {
 
     void load(Row row) {
       // A full read can follow edits to individual entries, including deletions.
-      if (!rows.containsKey(row.sub())) new Cell(this, row.sub(), row.value());
+      if (find(row.sub()) == null) new Cell(this, row.sub(), row.value());
     }
 
     void fill() {
@@ -107,8 +164,8 @@ final class StateCache {
       complete = true;
     }
 
-    Cell cell(String sub, TypeSerializer serializer, boolean nullable) {
-      var c = rows.get(sub);
+    Cell cell(Bytes sub, TypeSerializer serializer, boolean nullable) {
+      var c = find(sub);
       if (c == null) {
         byte[] before = null;
         if (!complete) {
@@ -127,27 +184,28 @@ final class StateCache {
       return c;
     }
 
-    Collection<Cell> namespace(String prefix) {
-      return rows.subMap(prefix, true, prefix + Character.MAX_VALUE, false).values();
+    java.util.stream.Stream<Cell> namespace(Bytes prefix) {
+      if (rows == null) return cells().stream().filter(c -> c.sub.startsWith(prefix));
+      return rows.tailMap(prefix, true).values().stream().takeWhile(c -> c.sub.startsWith(prefix));
     }
   }
 
   final class Cell {
     final Bucket bucket;
-    final String sub;
+    final Bytes sub;
     private byte[] before;
     private TypeSerializer serializer;
     private boolean nullable;
     boolean present;
     Object value;
 
-    Cell(Bucket bucket, String sub, byte[] before) {
+    Cell(Bucket bucket, Bytes sub, byte[] before) {
       this.bucket = bucket;
       this.sub = sub;
       this.before = before;
       present = before != null;
-      bucket.rows.put(sub, this);
-      bucket.adjust(128L + sub.length() + (present ? before.length : 0));
+      bucket.insert(this);
+      bucket.adjust(128L + sub.data.length + (present ? before.length : 0));
     }
 
     Object set(Object next, boolean exists) {
@@ -166,8 +224,7 @@ final class StateCache {
       if (before != null) bucket.adjust(-before.length);
       if (next != null) bucket.adjust(next.length);
       else {
-        bucket.rows.remove(sub);
-        bucket.adjust(-128L - sub.length());
+        removed.add(this);
       }
       before = next;
       value = null;
