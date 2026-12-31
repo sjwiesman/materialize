@@ -30,12 +30,12 @@ use axum::{Json, Router};
 use futures::StreamExt;
 use mz_build_info::{BuildInfo, build_info};
 use mz_ddir_client::{
-    Answer, Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, InputDesc, Lookup, Manifest,
-    Query, Status,
+    Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, InputDesc, Lookup, Manifest, Query,
+    Status,
 };
 use mz_ddir_host::changes::{Reader, Side};
 use mz_ddir_host::metrics::Metrics;
-use mz_ddir_host::{Config, Host, HostError, Live, check, describe, install, installed};
+use mz_ddir_host::{Asker, Config, Host, HostError, Live, check, describe, install, installed};
 use mz_dyncfg::{ConfigUpdates, ConfigVal};
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::CliConfig;
@@ -99,7 +99,6 @@ enum Request {
         Vec<Lookup>,
         oneshot::Sender<Result<Vec<Vec<Found>>, Failure>>,
     ),
-    Query(Query, oneshot::Sender<Result<Answer, Failure>>),
     Hold(Hold, oneshot::Sender<Result<(), Failure>>),
 }
 
@@ -109,6 +108,8 @@ struct Server {
     status: Arc<Mutex<Status>>,
     /// Set once the program runs.
     reader: Arc<OnceLock<Reader>>,
+    /// The same, for queries.
+    asker: Arc<OnceLock<Asker>>,
     /// Set once a program is installed.
     program: Arc<OnceLock<Manifest>>,
     inputs: Arc<BTreeMap<String, InputDesc>>,
@@ -232,7 +233,8 @@ fn router(server: Server, token: String) -> Router {
             "/query",
             post(
                 async |State(server): State<Server>, Json(query): Json<Query>| {
-                    let answer = server.send(|tx| Request::Query(query, tx)).await?;
+                    let asker = server.asker.get().ok_or_else(starting)?;
+                    let answer = asker.query(query).await.map_err(failure)?;
                     Ok::<_, Failure>(Json(answer))
                 },
             ),
@@ -350,9 +352,6 @@ fn refuse(request: Request, installed: &Manifest) {
         Request::Lookup(_, tx) => {
             let _ = tx.send(Err(starting()));
         }
-        Request::Query(_, tx) => {
-            let _ = tx.send(Err(starting()));
-        }
         Request::Hold(_, tx) => {
             let _ = tx.send(Err(starting()));
         }
@@ -461,6 +460,7 @@ async fn main() -> Result<(), anyhow::Error> {
         requests,
         status: Arc::new(Mutex::new(Status::NeedsProgram)),
         reader: Arc::new(OnceLock::new()),
+        asker: Arc::new(OnceLock::new()),
         program: Arc::new(OnceLock::new()),
         inputs: Arc::new(inputs),
         oracle,
@@ -555,6 +555,7 @@ async fn run(
     host.step().await?;
     // Before this, the outputs may have no contents to start a stream from.
     let mut reader = Some(reader);
+    let _ = server.asker.set(host.asker());
     let mut held = (host.floor(), Instant::now() + HOLD_DURATION);
     let mut ticks = tokio::time::interval(tick);
     // The commits whose clients wait for the outputs.
@@ -614,17 +615,6 @@ async fn run(
                 }
                 Request::Lookup(lookups, tx) => {
                     let _ = tx.send(host.lookup(&lookups).map_err(failure));
-                    continue;
-                }
-                Request::Query(query, mut tx) => {
-                    let answer = host.query(query);
-                    mz_ore::task::spawn(|| "ddir-host-query", async move {
-                        tokio::select! {
-                            // The client is gone.
-                            () = tx.closed() => (),
-                            answer = answer => drop(tx.send(answer.map_err(failure))),
-                        }
-                    });
                     continue;
                 }
                 Request::Hold(Hold { at }, tx) => {

@@ -162,6 +162,31 @@ pub struct Engine {
     _asking: AbortOnDropHandle<()>,
 }
 
+/// Runs programs over the outputs that the engine keeps for that. It does not wait for commits.
+#[derive(Clone, Debug)]
+pub struct Asker(async_mpsc::Sender<Question>);
+
+impl Asker {
+    /// Runs a program once, after the steps that were asked for before this call.
+    pub fn query(
+        &self,
+        query: Query,
+    ) -> impl Future<Output = Result<Answer, HostError>> + Send + use<> {
+        let questions = self.0.clone();
+        async move {
+            // Parsing here keeps it off the threads that everything waits for.
+            let prepared = prepare(query).map_err(HostError::InvalidRead)?;
+            let stopped = || HostError::Other(anyhow!("the dataflow stopped"));
+            let (reply, answer) = oneshot::channel();
+            questions.try_send((prepared, reply)).map_err(|e| match e {
+                TrySendError::Full(_) => HostError::Busy,
+                TrySendError::Closed(_) => stopped(),
+            })?;
+            answer.await.map_err(|_| stopped())?
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Workers(Mutex<Vec<mpsc::Sender<Command>>>);
 
@@ -241,23 +266,8 @@ impl Engine {
         self.workers.tell(|| Command::Trim(at));
     }
 
-    /// Runs a program once, after the steps that were asked for before this call.
-    pub fn query(
-        &self,
-        query: Query,
-    ) -> impl Future<Output = Result<Answer, HostError>> + Send + use<> {
-        let questions = self.questions.clone();
-        async move {
-            // Parsing here keeps it off the threads that everything waits for.
-            let prepared = prepare(query).map_err(HostError::InvalidRead)?;
-            let stopped = || HostError::Other(anyhow!("the dataflow stopped"));
-            let (reply, answer) = oneshot::channel();
-            questions.try_send((prepared, reply)).map_err(|e| match e {
-                TrySendError::Full(_) => HostError::Busy,
-                TrySendError::Closed(_) => stopped(),
-            })?;
-            answer.await.map_err(|_| stopped())?
-        }
+    pub fn asker(&self) -> Asker {
+        Asker(self.questions.clone())
     }
 
     /// Feeds inputs and returns every output change this completes. On return the outputs are

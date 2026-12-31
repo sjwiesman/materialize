@@ -47,8 +47,7 @@ use corgi::Shape;
 use futures::StreamExt;
 use itertools::Itertools;
 use mz_ddir_client::{
-    Answer, Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output,
-    Query, Retention,
+    Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output, Retention,
 };
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
@@ -56,6 +55,7 @@ use mz_persist_client::{PersistClient, ShardId};
 use mz_repr::{Datum, Row};
 use tokio::sync::mpsc;
 
+pub use crate::engine::Asker;
 use crate::engine::{Changes, Completed, Engine, Feed, Format, Update};
 use crate::index::Index;
 pub use crate::live::Live;
@@ -791,13 +791,8 @@ impl Host {
         lookups.iter().map(find).collect()
     }
 
-    /// Runs a program over the outputs that the engine keeps for that. Whoever awaits the answer need
-    /// not have this host any more.
-    pub fn query(
-        &self,
-        query: Query,
-    ) -> impl Future<Output = Result<Answer, HostError>> + Send + use<> {
-        self.engine.query(query)
+    pub fn asker(&self) -> Asker {
+        self.engine.asker()
     }
 
     /// The earliest time that [`Host::lookup`] and [`Host::query`] can read.

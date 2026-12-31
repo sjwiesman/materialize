@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use differential_dataflow::consolidation::consolidate_updates;
 use futures::future::join_all;
-use mz_ddir_client::{Lookup, Query};
+use mz_ddir_client::{Answer, Lookup, Query};
 use mz_ore::metrics::MetricsRegistry;
 use mz_persist_client::Diagnostics;
 use mz_persist_client::PersistLocation;
@@ -1452,7 +1452,7 @@ fn named(name: &str, at: Option<u64>) -> Query {
 async fn queries_read_held_times() {
     let (client, config, mut host) = places().await;
     let ask = async |host: &Host, name, at| {
-        let answer = host.query(named(name, at)).await?;
+        let answer = host.asker().query(named(name, at)).await?;
         Ok::<_, HostError>((answer.at, answer.outputs["found"].len()))
     };
     assert_eq!(ask(&host, "a", Some(4)).await.unwrap(), (4, 1));
@@ -1496,7 +1496,10 @@ async fn bad_queries_leave_the_good_ones_alone() {
     ];
     // These run together.
     let asked = bad.into_iter().enumerate().map(|(i, bad)| {
-        let (bad, good) = (host.query(bad), host.query(named("b", None)));
+        let (bad, good) = (
+            host.asker().query(bad),
+            host.asker().query(named("b", None)),
+        );
         async move {
             let (bad, good) = futures::join!(bad, good);
             assert!(
@@ -1636,10 +1639,10 @@ async fn numbers_that_are_not_literals_stay_apart() {
         let queries = ["1", "2", "9"].map(query);
         let mut alone = vec![];
         for query in &queries {
-            alone.push(host.query(query.clone()).await.unwrap());
+            alone.push(host.asker().query(query.clone()).await.unwrap());
         }
         let asked = queries.iter().cycle().take(5 * queries.len());
-        let together = join_all(asked.map(|query| host.query(query.clone()))).await;
+        let together = join_all(asked.map(|query| host.asker().query(query.clone()))).await;
         for (i, answer) in together.into_iter().enumerate() {
             assert_eq!(answer.unwrap(), alone[i % queries.len()], "{program}");
         }
@@ -1674,13 +1677,13 @@ async fn queries_have_the_same_answers_together_as_alone() {
     };
     let mut alone = vec![];
     for query in &queries {
-        alone.push(sorted(host.query(query.clone()).await.unwrap()));
+        alone.push(sorted(host.asker().query(query.clone()).await.unwrap()));
     }
     assert_eq!(alone[0].outputs["mixed"].len(), 0);
     assert_eq!(alone[7].outputs["mixed"].len(), 1);
     // The first one starts before the rest have come, so repeat them.
     let asked = queries.iter().cycle().take(5 * queries.len());
-    let together = join_all(asked.map(|query| host.query(query.clone()))).await;
+    let together = join_all(asked.map(|query| host.asker().query(query.clone()))).await;
     for (i, answer) in together.into_iter().enumerate() {
         let i = i % queries.len();
         assert_eq!(sorted(answer.unwrap()), alone[i], "query {i}");
