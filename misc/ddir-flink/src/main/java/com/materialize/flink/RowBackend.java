@@ -1,0 +1,198 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file at the root of this repository.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+package com.materialize.flink;
+
+import static org.apache.flink.runtime.state.metainfo.StateMetaInfoSnapshotReadersWriters.*;
+
+import java.io.IOException;
+import java.lang.reflect.Proxy;
+import java.util.*;
+import org.apache.flink.api.common.typeutils.*;
+import org.apache.flink.core.memory.*;
+import org.apache.flink.runtime.state.*;
+import org.apache.flink.runtime.state.hashmap.HashMapStateBackend;
+import org.apache.flink.runtime.state.heap.*;
+import org.apache.flink.runtime.state.metainfo.*;
+
+@SuppressWarnings({"rawtypes", "unchecked"})
+final class RowBackend implements StateBackend {
+  private final String uid;
+  private StateRows old;
+  private final HashMapStateBackend heap = new HashMapStateBackend();
+  private Map<String, RowTable> tables = Map.of();
+  private Map<String, HeapPriorityQueueSnapshotRestoreWrapper> timers = Map.of();
+  private final OperatorStates operators;
+  private byte[] keySchema;
+  private TypeSerializer keySerializer;
+  private final StateCache cache;
+  private final List<Runnable> pendingTimers = new ArrayList<>();
+
+  void finishRestore() {
+    pendingTimers.forEach(Runnable::run);
+    pendingTimers.clear();
+    old = null;
+  }
+
+  boolean hasOperatorState() {
+    return operators.registered();
+  }
+
+  RowBackend(String uid, StateRows old, StateCache cache) {
+    this.cache = cache;
+    this.uid = uid;
+    operators = new OperatorStates(uid);
+    this.old = old;
+  }
+
+  @Override
+  public <K> CheckpointableKeyedStateBackend<K> createKeyedStateBackend(
+      KeyedStateBackendParameters<K> p) throws Exception {
+    var backend = heap.createKeyedStateBackend(p);
+    var serializer = p.getKeySerializer();
+    var out = new DataOutputSerializer(64);
+    TypeSerializerSnapshot.writeVersionedSnapshot(out, serializer.snapshotConfiguration());
+    keySchema = out.getCopyOfBuffer();
+    byte[] previous = old.get(uid, "key serializer");
+    if (previous != null) {
+      TypeSerializerSnapshot<K> snapshot =
+          TypeSerializerSnapshot.readVersionedSnapshot(
+              new DataInputDeserializer(previous), getClass().getClassLoader());
+      if (!serializer
+          .snapshotConfiguration()
+          .resolveSchemaCompatibility(snapshot)
+          .isCompatibleAsIs())
+        throw new IllegalStateException("Incompatible key serializer for " + uid);
+    }
+    keySerializer = serializer;
+    tables = FlinkInternals.get(backend, "registeredKVStates");
+    // StateTableFactory is package-private and is called even for lazily registered state.
+    var factory = FlinkInternals.field(backend, "stateTableFactory");
+    factory.set(
+        backend,
+        Proxy.newProxyInstance(
+            getClass().getClassLoader(),
+            new Class<?>[] {factory.getType()},
+            (proxy, method, args) ->
+                new RowTable(
+                    (InternalKeyContext) backend.getKeyContext(),
+                    (RegisteredKeyValueStateBackendMetaInfo) args[1],
+                    (TypeSerializer) serializer,
+                    cache,
+                    uid,
+                    true)));
+    Object manager = FlinkInternals.get(backend, "priorityQueuesManager");
+    FlinkInternals.field(manager, "priorityQueueSetFactory")
+        .set(manager, new TimerQueue.Factory(backend.getKeyContext()));
+    timers = FlinkInternals.get(manager, "registeredPQStates");
+    for (var meta : metadata()) {
+      String name = meta.getName();
+      switch (meta.getBackendStateType()) {
+        case KEY_VALUE -> {
+          var info =
+              new RegisteredKeyValueStateBackendMetaInfo<Object, Object>(meta) {
+                @Override
+                public TypeSerializerSchemaCompatibility<Object> updateStateSerializer(
+                    TypeSerializer<Object> next) {
+                  var result = super.updateStateSerializer(next);
+                  if (result.isCompatibleAfterMigration())
+                    throw new IllegalStateException(
+                        "State serializer migration required for " + uid + "/" + name);
+                  return result;
+                }
+              };
+          tables.put(
+              name,
+              new RowTable(
+                  (InternalKeyContext) backend.getKeyContext(),
+                  (RegisteredKeyValueStateBackendMetaInfo) info,
+                  (TypeSerializer) serializer,
+                  cache,
+                  uid,
+                  false));
+        }
+        case PRIORITY_QUEUE -> {
+          var info = new RegisteredPriorityQueueStateBackendMetaInfo(meta);
+          TypeSerializer element = info.getElementSerializer();
+          var queue = (TimerQueue) backend.create(name, element, true);
+          for (var row : entries("timer:" + name)) {
+            var timer =
+                (HeapPriorityQueueElement)
+                    StateCache.decode(element, Queries.unhex(row.getKey()), false);
+            // A timer registered behind a watermark must not fire when we restore that watermark.
+            if (name.startsWith("_timer_state/event_"))
+              pendingTimers.add(() -> queue.restore(timer));
+            else queue.restore(timer);
+          }
+        }
+        default -> {}
+      }
+    }
+    return backend;
+  }
+
+  @Override
+  public OperatorStateBackend createOperatorStateBackend(OperatorStateBackendParameters p)
+      throws Exception {
+    var backend = heap.createOperatorStateBackend(p);
+    return operators.restore(backend, old, metadata());
+  }
+
+  private Set<Map.Entry<String, byte[]>> entries(String name) {
+    return old.entries(uid, name).entrySet();
+  }
+
+  void due(boolean event, long time, Collection<Object> keys) {
+    timers.forEach(
+        (name, wrapper) -> {
+          if (event == name.startsWith("_timer_state/event_"))
+            ((TimerQueue<?>) wrapper.getPriorityQueue()).due(1, time, keys);
+        });
+  }
+
+  void prefetch(Collection<Object> keys) {
+    if (keys.isEmpty() || tables.isEmpty()) return;
+    var remote = tables.values().stream().filter(t -> !t.fullyCached()).toList();
+    if (remote.isEmpty()) return;
+    Set<Queries.Key> wanted = new LinkedHashSet<>();
+    for (Object key : keys) {
+      String bytes = Queries.hex(StateCache.encode(keySerializer, key, false));
+      for (var table : remote) wanted.add(table.address(bytes));
+    }
+    cache.prefetch(wanted);
+  }
+
+  private List<StateMetaInfoSnapshot> metadata() throws IOException {
+    List<StateMetaInfoSnapshot> result = new ArrayList<>();
+    for (var entry : entries("serializer")) {
+      var in = new DataInputDeserializer(entry.getValue());
+      result.add(
+          getReader(in.readInt()).readStateMetaInfoSnapshot(in, getClass().getClassLoader()));
+    }
+    return result;
+  }
+
+  void save(StateRows rows) throws Exception {
+    if (keySchema != null) rows.put(uid, "key serializer", keySchema);
+    for (var table : tables.values()) {
+      var meta = table.getMetaInfo();
+      String label = "keyed:" + meta.getName();
+      rows.serializer(uid, label, meta.snapshot());
+      table.finish();
+    }
+    for (var wrapper : timers.values()) {
+      var meta = wrapper.getMetaInfo();
+      String label = "timer:" + meta.getName();
+      rows.serializer(uid, label, meta.snapshot());
+      ((TimerQueue<?>) wrapper.getPriorityQueue())
+          .save(uid, label, keySerializer, meta.getElementSerializer(), rows.events);
+    }
+    operators.save(rows);
+  }
+}

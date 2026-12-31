@@ -1,0 +1,130 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file at the root of this repository.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+package com.materialize.flink;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import java.io.ByteArrayOutputStream;
+import java.util.*;
+import org.apache.flink.types.*;
+
+final class Ddir {
+  private final String text;
+  private int pos;
+
+  Ddir(String text) {
+    this.text = text;
+  }
+
+  static String bytes(byte[] bytes) {
+    StringJoiner out = new StringJoiner(",", "list(", ")");
+    for (byte b : bytes) out.add(Integer.toString(b & 255));
+    return out.toString();
+  }
+
+  static String string(String s) {
+    return bytes(s.getBytes(UTF_8));
+  }
+
+  static Host.Event event(MzSink sink, Row row) {
+    if (row.getArity() != sink.columns.size())
+      throw new IllegalArgumentException("Wrong arity for " + sink.name);
+    StringJoiner out = new StringJoiner(",", "tuple(", ")");
+    for (int i = 0; i < row.getArity(); i++) {
+      Column column = sink.columns.get(i);
+      Object value =
+          row.getFieldNames(false) == null ? row.getField(i) : row.getField(column.name());
+      if (value == null) {
+        out.add("inject(0,tuple())");
+        continue;
+      }
+      String encoded =
+          switch (column.type()) {
+            case "text" -> string((String) value);
+            case "bytea" -> bytes((byte[]) value);
+            case "boolean" -> (boolean) value ? "1" : "0";
+            case "integer" -> ((Integer) value).toString();
+            case "bigint" -> ((Long) value).toString();
+            case "double precision" -> ((Double) value).toString().replace("Infinity", "inf");
+            default -> throw new IllegalArgumentException(column.type());
+          };
+      out.add("inject(1," + encoded + ")");
+    }
+    long diff =
+        switch (row.getKind()) {
+          case DELETE, UPDATE_BEFORE -> -1;
+          default -> 1;
+        };
+    return new Host.Event(sink.name, out.toString(), "tuple()", diff);
+  }
+
+  private boolean take(String token) {
+    if (!text.startsWith(token, pos)) return false;
+    pos += token.length();
+    return true;
+  }
+
+  void expect(String token) {
+    if (!take(token)) throw new IllegalArgumentException("Expected " + token + " at " + pos);
+  }
+
+  void end() {
+    if (pos != text.length()) throw new IllegalArgumentException("Trailing data at " + pos);
+  }
+
+  private String number() {
+    int start = pos;
+    while (pos < text.length() && ",)".indexOf(text.charAt(pos)) < 0) pos++;
+    return text.substring(start, pos);
+  }
+
+  byte[] bytes() {
+    expect("list(");
+    var out = new ByteArrayOutputStream();
+    if (!take(")")) {
+      do {
+        int b = Integer.parseInt(number());
+        if (b < 0 || b > 255) throw new IllegalArgumentException("Invalid byte " + b);
+        out.write(b);
+      } while (take(","));
+      expect(")");
+    }
+    return out.toByteArray();
+  }
+
+  String string() {
+    return new String(bytes(), UTF_8);
+  }
+
+  Row row(List<Column> columns) {
+    expect("tuple(");
+    Row row = new Row(columns.size());
+    for (int i = 0; i < columns.size(); i++) {
+      if (i > 0) expect(",");
+      if (take("inject(0,tuple())")) continue;
+      boolean some = take("inject(1,");
+      Object v =
+          switch (columns.get(i).type()) {
+            case "text" -> string();
+            case "bytea" -> bytes();
+            case "integer" -> Integer.valueOf(number());
+            case "bigint" -> Long.valueOf(number());
+            case "boolean" -> Integer.parseInt(number()) != 0;
+            case "double precision" -> Double.valueOf(number().replace("inf", "Infinity"));
+            default -> throw new IllegalArgumentException("Unknown column type");
+          };
+      if (some) expect(")");
+      row.setField(i, v);
+    }
+    expect(")");
+    end();
+    return row;
+  }
+}

@@ -1,0 +1,197 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file at the root of this repository.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+package com.materialize.flink;
+
+import static com.materialize.flink.Queries.*;
+
+import java.io.*;
+import java.util.*;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
+import org.apache.flink.core.memory.*;
+
+@SuppressWarnings({"rawtypes", "unchecked"})
+final class StateCache {
+  private final LinkedHashMap<Key, Bucket> cache = new LinkedHashMap<>(16, .75f, true);
+  private final Set<StateRows.Label> evicted = new HashSet<>();
+  private final List<Cell> touched = new ArrayList<>();
+  final Queries queries;
+  private final long capacity;
+  private long bytes;
+
+  StateCache(Queries queries, long capacity) {
+    this.queries = queries;
+    this.capacity = capacity;
+  }
+
+  boolean hasEvicted(String uid, String name) {
+    return evicted.contains(new StateRows.Label(uid, name));
+  }
+
+  void prefetch(Collection<Key> keys) {
+    var missing = new ArrayList<Key>();
+    for (var key : keys) if (cache.get(key) == null) missing.add(key);
+    for (int i = 0; i < missing.size(); i += 2048) {
+      var batch = missing.subList(i, Math.min(i + 2048, missing.size()));
+      for (var key : batch) bucket(key, true);
+      for (var row : queries.read(PREFETCH, batch.stream().map(Key::tuple).toList())) {
+        Bucket b = cache.get(row.key());
+        b.load(row);
+        if (b.rows.size() == 257) b.complete = false;
+      }
+    }
+  }
+
+  Bucket bucket(Key key, boolean empty) {
+    var bucket = cache.get(key);
+    if (bucket == null) {
+      bucket = new Bucket(key);
+      cache.put(key, bucket);
+      bytes += bucket.weight;
+      if (!empty) {
+        var rows = queries.read(PREFETCH, List.of(key.tuple()));
+        rows.forEach(bucket::load);
+        bucket.complete = rows.size() < 257;
+      }
+    }
+    return bucket;
+  }
+
+  void save(List<Host.Event> events) {
+    for (Cell cell : touched) cell.save(events);
+    touched.clear();
+  }
+
+  void committed(long time) {
+    queries.at = time;
+    var it = cache.values().iterator();
+    while (bytes > capacity && it.hasNext()) {
+      var bucket = it.next();
+      if (!bucket.rows.isEmpty())
+        evicted.add(new StateRows.Label(bucket.key.uid(), bucket.key.name()));
+      bytes -= bucket.weight;
+      it.remove();
+    }
+  }
+
+  final class Bucket {
+    final Key key;
+    final NavigableMap<String, Cell> rows = new TreeMap<>();
+    boolean complete = true;
+    long weight;
+
+    Bucket(Key key) {
+      this.key = key;
+      weight = 192L + key.key().length();
+    }
+
+    void adjust(long amount) {
+      weight += amount;
+      bytes += amount;
+    }
+
+    void load(Row row) {
+      // A full read can follow edits to individual entries, including deletions.
+      if (!rows.containsKey(row.sub())) new Cell(this, row.sub(), row.value());
+    }
+
+    void fill() {
+      if (complete) return;
+      queries.read(KEY, List.of(key.tuple())).forEach(this::load);
+      complete = true;
+    }
+
+    Cell cell(String sub, TypeSerializer serializer, boolean nullable) {
+      var c = rows.get(sub);
+      if (c == null) {
+        byte[] before = null;
+        if (!complete) {
+          var found = queries.read(ENTRY, List.of(key.entry(sub)));
+          if (found.size() > 1) throw new IllegalStateException("Duplicate entry under " + key);
+          if (!found.isEmpty()) before = found.get(0).value();
+        }
+        c = new Cell(this, sub, before);
+      }
+      if (c.serializer == null) {
+        touched.add(c);
+        c.serializer = serializer;
+        c.nullable = nullable;
+        if (c.present) c.value = decode(serializer, c.before, nullable);
+      }
+      return c;
+    }
+
+    Collection<Cell> namespace(String prefix) {
+      return rows.subMap(prefix, true, prefix + Character.MAX_VALUE, false).values();
+    }
+  }
+
+  final class Cell {
+    final Bucket bucket;
+    final String sub;
+    private byte[] before;
+    private TypeSerializer serializer;
+    private boolean nullable;
+    boolean present;
+    Object value;
+
+    Cell(Bucket bucket, String sub, byte[] before) {
+      this.bucket = bucket;
+      this.sub = sub;
+      this.before = before;
+      present = before != null;
+      bucket.rows.put(sub, this);
+      bucket.adjust(128L + sub.length() + (present ? before.length : 0));
+    }
+
+    Object set(Object next, boolean exists) {
+      Object old = value;
+      present = exists;
+      value = next;
+      return old;
+    }
+
+    void save(List<Host.Event> events) {
+      byte[] next = present ? encode(serializer, value, nullable) : null;
+      if (!Arrays.equals(before, next)) {
+        if (before != null) events.add(new Row(bucket.key, sub, before).event("state", -1));
+        if (next != null) events.add(new Row(bucket.key, sub, next).event("state", 1));
+      }
+      if (before != null) bucket.adjust(-before.length);
+      if (next != null) bucket.adjust(next.length);
+      else {
+        bucket.rows.remove(sub);
+        bucket.adjust(-128L - sub.length());
+      }
+      before = next;
+      value = null;
+      serializer = null;
+    }
+  }
+
+  static byte[] encode(TypeSerializer serializer, Object value, boolean nullable) {
+    try {
+      var out = new DataOutputSerializer(32);
+      if (nullable) out.writeBoolean(value == null);
+      if (!nullable || value != null) serializer.serialize(value, out);
+      return out.getCopyOfBuffer();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  static Object decode(TypeSerializer serializer, byte[] bytes, boolean nullable) {
+    try {
+      var in = new DataInputDeserializer(bytes);
+      return nullable && in.readBoolean() ? null : serializer.deserialize(in);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+}
