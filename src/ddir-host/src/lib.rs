@@ -40,6 +40,7 @@ pub mod value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZero;
 use std::sync::Arc;
+use std::thread;
 
 use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
@@ -158,6 +159,8 @@ pub struct Host {
     lookups: BTreeMap<String, (Shape, Index)>,
     /// The earliest time that can be looked up.
     floor: u64,
+    /// How many threads decode events.
+    threads: usize,
     /// Updates and uppers that the engine has not seen.
     pending: BTreeMap<String, Feed>,
     collections: BTreeMap<String, Upper>,
@@ -388,14 +391,18 @@ impl Host {
                 Ok((label.clone(), (*retention, shapes)))
             })
             .collect::<Result<BTreeMap<_, _>, anyhow::Error>>()?;
+        let threads = config.workers.get();
         for (label, updates) in appended {
             let (_, shapes) = &inputs[&label];
             let mut updates = pulsed(updates, appender.upper());
             // Followers of the live results expect everything from `first` on.
             updates.retain(|(_, time, _)| *time >= first);
-            let packed = pack_append(&updates, shapes, &appends[&label])
+            let codec = &appends[&label];
+            let packed = in_batches(&updates, threads, |rows| pack_append(rows, shapes, codec))
                 .map_err(|e| anyhow!("the log has an invalid row for {label}: {e}"))?;
-            sinks[routes[&label]].pending.extend(packed);
+            sinks[routes[&label]]
+                .pending
+                .extend(packed.into_iter().flatten());
         }
         let pulses = pulses.into_iter().filter(|(_, diff)| *diff != 0);
         let log = Log {
@@ -456,6 +463,7 @@ impl Host {
             frontier: Some(start),
             lookups,
             floor: start,
+            threads,
             pending,
             collections: collections
                 .into_keys()
@@ -532,12 +540,15 @@ impl Host {
                 .ok_or_else(|| invalid(format!("no event input {input:?}")))?;
             if let Some(codec) = self.appends.get(&input) {
                 let sink = self.routes[&input];
-                let packed = pack_append(&rows, shapes, codec).map_err(invalid)?;
-                appended.extend(packed.into_iter().map(|update| (sink, update)));
+                let packed =
+                    in_batches(&rows, self.threads, |rows| pack_append(rows, shapes, codec));
+                let packed = packed.map_err(invalid)?.into_iter().flatten();
+                appended.extend(packed.map(|update| (sink, update)));
             } else {
-                for batch in rows.chunks(DECODE_BATCH) {
-                    value::check(batch.iter().map(|(row, _, _)| row), shapes).map_err(invalid)?;
-                }
+                in_batches(&rows, self.threads, |rows| {
+                    value::check(rows.iter().map(|(row, _, _)| row), shapes)
+                })
+                .map_err(invalid)?;
             }
             for (row, own, diff) in rows {
                 if matches!(retention, Retention::Pulse | Retention::Append) {
@@ -1101,20 +1112,48 @@ fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(TextRow, u64, i64)> {
     changes
 }
 
+/// Applies `f` to batches of rows that are small enough for one decoder, on several threads. Returns
+/// the results in order, or some error.
+fn in_batches<R: Send>(
+    rows: &[(TextRow, u64, i64)],
+    threads: usize,
+    f: impl Fn(&[(TextRow, u64, i64)]) -> Result<R, String> + Sync,
+) -> Result<Vec<R>, String> {
+    let work = |rows: &[_]| {
+        rows.chunks(DECODE_BATCH)
+            .map(&f)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let share = rows.len().div_ceil(threads).next_multiple_of(DECODE_BATCH);
+    if share >= rows.len() {
+        return work(rows);
+    }
+    thread::scope(|scope| {
+        let threads: Vec<_> = rows
+            .chunks(share)
+            .map(|rows| scope.spawn(|| work(rows)))
+            .collect();
+        let results = threads.into_iter().map(|t| t.join().expect("no panics"));
+        Ok(results
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect())
+    })
+}
+
 fn pack_append(
     updates: &[(TextRow, u64, i64)],
     shapes: &ColumnShapes,
     codec: &RowCodec,
 ) -> Result<Vec<(Row, u64, i64)>, String> {
-    let mut packed = Vec::with_capacity(updates.len());
-    for batch in updates.chunks(DECODE_BATCH) {
-        let rows = value::parse(batch.iter().map(|(row, _, _)| row), shapes)?;
-        for ((key, val), (_, time, diff)) in rows.into_iter().zip_eq(batch) {
-            let row = codec.decode(key, val).map_err(|e| format!("{e:#}"))?;
-            packed.push((row, *time, *diff));
-        }
-    }
-    Ok(packed)
+    let rows = value::parse(updates.iter().map(|(row, _, _)| row), shapes)?;
+    let rows = rows.into_iter().zip_eq(updates);
+    let rows = rows.map(|((key, val), (_, time, diff))| {
+        let row = codec.decode(key, val).map_err(|e| format!("{e:#}"))?;
+        Ok((row, *time, *diff))
+    });
+    rows.collect()
 }
 
 /// Feeds the saved contents from `begin` through `end` to the inputs that take them. Returns when

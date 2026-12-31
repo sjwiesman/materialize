@@ -36,7 +36,7 @@ use mz_ddir_client::{
 use mz_ddir_host::changes::{Reader, Side};
 use mz_ddir_host::metrics::Metrics;
 use mz_ddir_host::{Config, Host, HostError, Live, check, describe, install, installed};
-use mz_dyncfg::ConfigUpdates;
+use mz_dyncfg::{ConfigUpdates, ConfigVal};
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::CliConfig;
 use mz_ore::metrics::MetricsRegistry;
@@ -55,6 +55,9 @@ use mz_storage_types::sources::Timeline;
 use mz_timestamp_oracle::{TimestampOracle, TimestampOracleConfig};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
+
+/// Persist stores writes below this size inline.
+const INLINE_WRITE_BYTES: usize = 64 * 1024;
 
 /// How much history to keep without a hold, in milliseconds. Clients ask for the latest time first
 /// and read at it a moment later.
@@ -407,8 +410,13 @@ async fn main() -> Result<(), anyhow::Error> {
     let secrets = mz_secrets_loader::load(args.secrets).await?;
     let mut config = read_config(&*secrets, args.config_secret).await?;
     let persist_cfg = PersistConfig::new_default_configs(&BUILD_INFO, SYSTEM_TIME.clone());
-    // The PubSub client only connects once the configs have been synced. Hosts keep the defaults.
-    persist_cfg.apply_from(&ConfigUpdates::default());
+    let mut updates = ConfigUpdates::default();
+    // A commit waits for its events to be durable, and a small write is faster in the consensus store
+    // than as a blob of its own.
+    let inline = ConfigVal::Usize(INLINE_WRITE_BYTES);
+    updates.add_dynamic("persist_inline_writes_single_max_bytes", inline);
+    // The PubSub client only connects once the configs have been synced.
+    persist_cfg.apply_from(&updates);
     let persist = PersistClientCache::new(
         persist_cfg,
         &metrics_registry,

@@ -1897,6 +1897,7 @@ async fn events_are_decoded_in_batches() {
     ]);
     config.lookups.insert("kept".into());
     config.outputs = BTreeMap::from([("words".into(), words.clone())]);
+    config.workers = 3.try_into().unwrap();
     let mut host = Host::start(&client, config).await.unwrap();
     let event = |input: &str, key: String, val: &str| Event {
         at: None,
