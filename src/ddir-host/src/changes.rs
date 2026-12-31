@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use differential_dataflow::consolidation::consolidate_updates;
-use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use mz_ddir_client::{Change, Collection, Cut, Event, Kept, Manifest, Retention};
 use mz_persist_client::PersistClient;
 use mz_persist_types::ShardId;
@@ -42,6 +42,9 @@ pub struct Reader {
     /// The inputs whose events stay.
     kept: BTreeSet<String>,
 }
+
+/// How many rows of the contents a part has.
+const PART: usize = 10_000;
 
 /// What a stream follows. It cannot mix both, because a client that chooses the time of events would
 /// wait for the outputs before it sends what they wait for.
@@ -127,6 +130,18 @@ impl Reader {
         names: &[String],
         from: Option<u64>,
     ) -> Result<BoxStream<'static, Result<Cut, HostError>>, HostError> {
+        let collections = self.named(side, names)?;
+        match side {
+            Side::Inputs => Ok(self.stored(&collections, from).await?.1),
+            Side::Outputs => {
+                let (steps, upper) = self.live.follow();
+                let (start, stored) = self.stored(&collections, from).await?;
+                Ok(self.clone().live(collections, stored, start, steps, upper))
+            }
+        }
+    }
+
+    fn named(&self, side: Side, names: &[String]) -> Result<Named, HostError> {
         let all = match side {
             Side::Inputs => &self.inputs,
             Side::Outputs => &self.outputs,
@@ -141,13 +156,66 @@ impl Reader {
         if collections.is_empty() {
             return Err(HostError::InvalidRead("nothing to follow".into()));
         }
-        match side {
-            Side::Inputs => Ok(self.stored(&collections, from).await?.1),
-            Side::Outputs => {
-                let (steps, upper) = self.live.follow();
-                let (start, stored) = self.stored(&collections, from).await?;
-                Ok(self.clone().live(collections, stored, start, steps, upper))
-            }
+        Ok(collections)
+    }
+
+    /// Streams the contents of some inputs at `at` in parts, and then their changes.
+    ///
+    /// Each part has rows at that time and says that only what is before it is complete. A cut without
+    /// changes follows the last one. The order of the rows can be different each time. Without `at`,
+    /// this is the latest time that is complete for all of them.
+    pub async fn parts(
+        &self,
+        names: &[String],
+        at: Option<u64>,
+    ) -> Result<BoxStream<'static, Result<Cut, HostError>>, HostError> {
+        let collections = self.named(Side::Inputs, names)?;
+        let latest = self.latest(&collections).await?;
+        let at = at.unwrap_or(latest);
+        if at > latest {
+            return Err(HostError::TooNew);
+        }
+        let mut contents = vec![];
+        for (name, (collection, codec)) in &collections {
+            let rows = shard::contents(&self.client, collection, at).await?;
+            let (name, codec) = (name.clone(), codec.clone());
+            let parts = rows.map(move |rows| {
+                let rows = rows?;
+                let parts = rows.chunks(PART).map(|rows| {
+                    let changes = BTreeMap::from([(name.clone(), encode(&codec, rows.iter())?)]);
+                    Ok(Cut {
+                        upper: Some(at),
+                        changes,
+                    })
+                });
+                parts.collect::<Result<Vec<_>, HostError>>()
+            });
+            contents.push(parts);
+        }
+        // This has to hold the changes back before the contents are read, which can take long.
+        let later = match at.checked_add(1) {
+            Some(from) => self.stored(&collections, Some(from)).await?.1,
+            None => stream::empty().boxed(),
+        };
+        let parts = stream::iter(contents).flatten();
+        let parts = parts.map_ok(|parts| stream::iter(parts.into_iter().map(Ok)));
+        let end = Cut {
+            upper: at.checked_add(1),
+            changes: BTreeMap::new(),
+        };
+        let end = stream::iter([Ok(end)]);
+        Ok(parts.try_flatten().chain(end).chain(later).boxed())
+    }
+
+    /// The latest time that is complete for all of these.
+    async fn latest(&self, collections: &Named) -> Result<u64, HostError> {
+        let mut uppers = vec![];
+        for (_, (collection, _)) in collections {
+            uppers.push(shard::complete(&self.client, collection).await?);
+        }
+        match meet(uppers) {
+            Some(0) => Err(HostError::TooNew),
+            upper => Ok(upper.map_or(u64::MAX, |upper| upper - 1)),
         }
     }
 
@@ -162,16 +230,7 @@ impl Reader {
         let (start, contents) = match from {
             Some(0) => (0, true),
             Some(from) => (from - 1, false),
-            None => {
-                let mut uppers = vec![];
-                for (_, (collection, _)) in collections {
-                    uppers.push(shard::complete(&self.client, collection).await?);
-                }
-                match meet(uppers) {
-                    Some(0) => return Err(HostError::TooNew),
-                    upper => (upper.map_or(u64::MAX, |upper| upper - 1), true),
-                }
-            }
+            None => (self.latest(collections).await?, true),
         };
 
         let mut batches = vec![];

@@ -44,7 +44,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
 use futures::StreamExt;
-use interactive::runtime::feed::FeedDecoder;
+use itertools::Itertools;
 use mz_ddir_client::{
     Answer, Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output,
     Query, Retention,
@@ -390,14 +390,12 @@ impl Host {
             .collect::<Result<BTreeMap<_, _>, anyhow::Error>>()?;
         for (label, updates) in appended {
             let (_, shapes) = &inputs[&label];
-            for (row, time, diff) in pulsed(updates, appender.upper()) {
-                // Followers of the live results expect everything from `first` on.
-                if time >= first {
-                    let row = pack_append(&row, shapes, &appends[&label])
-                        .map_err(|e| anyhow!("the log has an invalid row for {label}: {e}"))?;
-                    sinks[routes[&label]].pending.push((row, time, diff));
-                }
-            }
+            let mut updates = pulsed(updates, appender.upper());
+            // Followers of the live results expect everything from `first` on.
+            updates.retain(|(_, time, _)| *time >= first);
+            let packed = pack_append(&updates, shapes, &appends[&label])
+                .map_err(|e| anyhow!("the log has an invalid row for {label}: {e}"))?;
+            sinks[routes[&label]].pending.extend(packed);
         }
         let pulses = pulses.into_iter().filter(|(_, diff)| *diff != 0);
         let log = Log {
@@ -508,47 +506,52 @@ impl Host {
         let time = at.max(upper).max(self.start);
 
         // The log is replayed at each restart, so a row that the program cannot read must stay out.
-        let mut updates = vec![];
-        let mut pulses = vec![];
-        let mut appended = vec![];
-        for Event {
-            at,
-            input,
-            key,
-            val,
-            diff,
-        } in events
-        {
-            if at.is_some_and(|at| at > time) {
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
+        for event in events {
+            if event.at.is_some_and(|at| at > time) {
                 return Err(invalid(format!(
                     "an event is later than its commit at {time}"
                 )));
             }
-            let own = at.map_or(time, |at| at.max(upper).max(self.start));
-            let row = TextRow { key, val };
+            let own = event.at.map_or(time, |at| at.max(upper).max(self.start));
+            let row = TextRow {
+                key: event.key,
+                val: event.val,
+            };
+            rows.entry(event.input)
+                .or_default()
+                .push((row, own, event.diff));
+        }
+        let mut updates = vec![];
+        let mut pulses = vec![];
+        let mut appended = vec![];
+        for (input, rows) in rows {
             let (retention, shapes) = log
                 .inputs
                 .get(&input)
                 .ok_or_else(|| invalid(format!("no event input {input:?}")))?;
             if let Some(codec) = self.appends.get(&input) {
-                let row = pack_append(&row, shapes, codec).map_err(invalid)?;
-                appended.push((self.routes[&input], (row, own, diff)));
+                let sink = self.routes[&input];
+                let packed = pack_append(&rows, shapes, codec).map_err(invalid)?;
+                appended.extend(packed.into_iter().map(|update| (sink, update)));
             } else {
-                FeedDecoder::new(&shapes.0, &shapes.1)
-                    .push(&row.key, Some(&row.val), diff)
-                    .map_err(invalid)?;
-            }
-            if matches!(retention, Retention::Pulse | Retention::Append) {
-                if own < time {
-                    let (time, diff) = (own + 1, -diff);
-                    let row = row.clone();
-                    updates.push((input.clone(), Update { row, time, diff }));
-                } else {
-                    pulses.push((input.clone(), row.clone(), diff));
+                for batch in rows.chunks(DECODE_BATCH) {
+                    value::check(batch.iter().map(|(row, _, _)| row), shapes).map_err(invalid)?;
                 }
             }
-            let time = own;
-            updates.push((input, Update { row, time, diff }));
+            for (row, own, diff) in rows {
+                if matches!(retention, Retention::Pulse | Retention::Append) {
+                    if own < time {
+                        let row = row.clone();
+                        let (time, diff) = (own + 1, -diff);
+                        updates.push((input.clone(), Update { row, time, diff }));
+                    } else {
+                        pulses.push((input.clone(), row.clone(), diff));
+                    }
+                }
+                let time = own;
+                updates.push((input.clone(), Update { row, time, diff }));
+            }
         }
         #[cfg(test)]
         if matches!(self.crash, Some(Crash::BeforeLog)) {
@@ -1002,6 +1005,10 @@ fn check_inputs(
 /// be less than the milliseconds that Materialize's default compaction window keeps readable.
 const MAX_LOOKBACK: u64 = 100;
 
+/// How many events a decoder reads at a time. One decoder for each event takes nine times as long,
+/// and larger batches gain little and need more memory.
+const DECODE_BATCH: usize = 512;
+
 /// The input name of the log's manifest, which no program can use for an input.
 const MANIFEST: &str = "";
 
@@ -1094,9 +1101,20 @@ fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(TextRow, u64, i64)> {
     changes
 }
 
-fn pack_append(row: &TextRow, shapes: &ColumnShapes, codec: &RowCodec) -> Result<Row, String> {
-    let (key, val) = value::parse(row, shapes)?;
-    codec.decode(key, val).map_err(|e| format!("{e:#}"))
+fn pack_append(
+    updates: &[(TextRow, u64, i64)],
+    shapes: &ColumnShapes,
+    codec: &RowCodec,
+) -> Result<Vec<(Row, u64, i64)>, String> {
+    let mut packed = Vec::with_capacity(updates.len());
+    for batch in updates.chunks(DECODE_BATCH) {
+        let rows = value::parse(batch.iter().map(|(row, _, _)| row), shapes)?;
+        for ((key, val), (_, time, diff)) in rows.into_iter().zip_eq(batch) {
+            let row = codec.decode(key, val).map_err(|e| format!("{e:#}"))?;
+            packed.push((row, *time, *diff));
+        }
+    }
+    Ok(packed)
 }
 
 /// Feeds the saved contents from `begin` through `end` to the inputs that take them. Returns when

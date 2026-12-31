@@ -167,6 +167,41 @@ pub async fn follow(
     Ok(stream::iter(first).chain(later).boxed())
 }
 
+/// Streams the rows of a collection at `as_of`, a time that it has passed, without having all of them
+/// in memory. Fails with [`HostError::TooOld`] if the shard is compacted past it.
+pub async fn contents(
+    client: &PersistClient,
+    collection: &Collection,
+    as_of: u64,
+) -> Result<BoxStream<'static, Result<Vec<(Row, u64, i64)>, HostError>>, HostError> {
+    let too_old =
+        |since: Since<Timestamp>| HostError::TooOld(from_antichain(&since.0).unwrap_or(u64::MAX));
+    let mut reader = reader(client, collection).await?;
+    let at = Timestamp::new(as_of);
+    let cursor = match collection.txns {
+        Some(id) => {
+            let mut cache: TxnsCache<Timestamp, TxnsCodecRow> =
+                TxnsCache::open(client, id, Some(collection.shard)).await;
+            let _ = cache.update_gt(&at).await;
+            let snapshot = cache.data_snapshot(collection.shard, at);
+            snapshot.snapshot_cursor(&mut reader, |_| true).await
+        }
+        None => {
+            let at = Antichain::from_elem(at);
+            reader.snapshot_cursor(at, |_| true).await
+        }
+    };
+    // The reader keeps the cursor's parts from being deleted, so it has to stay.
+    let state = (cursor.map_err(too_old)?, reader);
+    let parts = stream::unfold(state, move |(mut cursor, reader)| async move {
+        let rows = cursor.next().await?;
+        let rows = rows.map(|((data, ()), _, diff)| Ok((row(data)?, as_of, diff)));
+        let rows = rows.collect::<Result<Vec<_>, HostError>>();
+        Some((rows, (cursor, reader)))
+    });
+    Ok(parts.boxed())
+}
+
 struct Follower {
     shard: ShardId,
     listen: Listen<SourceData, (), Timestamp, StorageDiff>,

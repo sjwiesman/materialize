@@ -1847,6 +1847,101 @@ async fn undeclared_collections_are_streams() {
     follow = reader.follow(changes::Side::Inputs, &names, Some(2));
     let cut = follow.await.unwrap().next().await.unwrap().unwrap();
     assert_eq!(keys(&cut), [(second, 3)]);
+
+    // One row leaves and many come before the contents are read, and one more comes after them.
+    let mut rows = vec![(row(1, Datum::Null), 5, -1)];
+    rows.extend((3..25_003).map(|id| (row(id, Datum::Null), 6, 1)));
+    rows.push((row(0, Datum::Null), 8, 1));
+    writer.append(rows, Some(9)).await.unwrap();
+    for _ in 0..2 {
+        let mut parts = reader.parts(&names, Some(7)).await.unwrap();
+        let (mut contents, mut count) = (vec![], 0);
+        let end = loop {
+            let cut = parts.next().await.unwrap().unwrap();
+            if cut.upper != Some(7) {
+                break cut;
+            }
+            contents.extend(keys(&cut));
+            count += 1;
+        };
+        assert!(count > 2, "{count}");
+        assert_eq!((end.upper, keys(&end)), (Some(8), vec![]));
+        let ids = contents.iter().map(|(key, time)| {
+            assert_eq!(*time, 7);
+            let id = key.trim_start_matches("tuple(").split(',').next();
+            id.unwrap().parse::<u64>().unwrap()
+        });
+        assert_eq!(ids.collect::<BTreeSet<_>>(), (2..25_003).collect());
+        assert_eq!(contents.len(), 25_001);
+        let later = parts.next().await.unwrap().unwrap();
+        let added = "tuple(0,inject(0,tuple()))".to_string();
+        assert_eq!((later.upper, keys(&later)), (Some(9), vec![(added, 8)]));
+    }
+    let early = reader.parts(&names, Some(9)).await;
+    assert!(matches!(early.map(drop), Err(HostError::TooNew)));
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn events_are_decoded_in_batches() {
+    let client = client().await;
+    let words = collection(&[
+        ("word", SqlScalarType::String, true),
+        ("n", SqlScalarType::Int64, true),
+    ]);
+    let mut config = config(KEPT, &[]);
+    config.clock = Clock::Events;
+    config.events = BTreeMap::from([
+        ("state".into(), Retention::Keep),
+        ("words".into(), Retention::Append),
+    ]);
+    config.lookups.insert("kept".into());
+    config.outputs = BTreeMap::from([("words".into(), words.clone())]);
+    let mut host = Host::start(&client, config).await.unwrap();
+    let event = |input: &str, key: String, val: &str| Event {
+        at: None,
+        input: input.into(),
+        key,
+        val: val.into(),
+        diff: 1,
+    };
+    let word = |n: usize| {
+        let word = if n % 3 == 0 {
+            "inject(0,tuple())".to_string()
+        } else {
+            format!("inject(1,list({}))", 97 + n % 3)
+        };
+        event("words", format!("tuple({word},inject(1,{n}))"), "tuple()")
+    };
+    let state = |n: usize| event("state", format!("list({n})"), "1");
+    let events: Vec<_> = (0..1300).flat_map(|n| [word(n), state(n)]).collect();
+    for (i, bad) in [(1400, word(1)), (1401, state(1))] {
+        let mut events = events.clone();
+        events[i] = Event {
+            key: "7".into(),
+            ..bad
+        };
+        let refused = host.commit(events, 1).await;
+        assert!(matches!(refused, Err(HostError::InvalidEvent(_))));
+    }
+    assert_eq!(host.commit(events, 1).await.unwrap(), 1);
+    host.settle(1).await.unwrap();
+    drop(host);
+    let mut rows = history(&client, &words).await;
+    rows.sort();
+    let mut expected: Vec<_> = (0..1300i64)
+        .map(|n| {
+            let word = ["", "b", "c"][usize::try_from(n % 3).unwrap()];
+            let word = if n % 3 == 0 {
+                Datum::Null
+            } else {
+                Datum::String(word)
+            };
+            (Row::pack_slice(&[word, Datum::Int64(n)]).to_string(), 1, 1)
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(rows, expected);
 }
 
 #[mz_ore::test]

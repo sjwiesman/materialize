@@ -23,6 +23,11 @@
 //!   can only be after a minute. A line can come before SQL can read its changes, but no restart takes
 //!   them back. `inputs=a,b` instead streams what the program's collections hold,
 //!   which the outputs may not reflect yet.
+//! * `GET /changes?inputs=a,b&parts=true&at=time` starts with the contents at a time, over as many
+//!   lines as that takes. Those have this time as their `upper`, and their order can differ from one
+//!   request to the next. A line without changes follows them, whose `upper` is later. Without `at`,
+//!   the time is the latest that is complete. Fails with 410 if it is no longer available, and with
+//!   425 if it is not complete. It stays available while no commit is more than 100 ms later.
 //! * `GET /now` returns `{"now": time}`, a time no earlier than that of any write to Materialize that
 //!   finished before the request. A stream of inputs that is complete through it has those writes.
 //! * `POST /lookup` takes a list of [`Lookup`] and returns a list of [`Found`] for each. Fails with 410

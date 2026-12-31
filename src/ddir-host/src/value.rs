@@ -117,13 +117,35 @@ pub fn spell(key: &str, shape: &Shape) -> Result<String, String> {
     Ok(values(rows.keys.root())[0].to_string())
 }
 
-/// Reads a row back from text, if it fits the shapes.
-pub fn parse(row: &TextRow, (key, val): &ColumnShapes) -> Result<(Value, Value), String> {
-    let mut rows = FeedDecoder::new(key, val);
-    rows.push(&row.key, Some(&row.val), 1)?;
-    let rows = rows.finish();
-    let only = |field| values(field).pop().expect("one row");
-    Ok((only(rows.keys.root()), only(rows.vals.root())))
+fn decoder<'a>(
+    rows: impl IntoIterator<Item = &'a TextRow>,
+    (key, val): &ColumnShapes,
+) -> Result<FeedDecoder, String> {
+    let mut decoder = FeedDecoder::new(key, val);
+    for row in rows {
+        decoder.push(&row.key, Some(&row.val), 1)?;
+    }
+    Ok(decoder)
+}
+
+/// Fails unless all of these rows fit the shapes.
+pub fn check<'a>(
+    rows: impl IntoIterator<Item = &'a TextRow>,
+    shapes: &ColumnShapes,
+) -> Result<(), String> {
+    decoder(rows, shapes).map(drop)
+}
+
+/// Reads rows back from text, in order, if all of them fit the shapes.
+pub fn parse<'a>(
+    rows: impl IntoIterator<Item = &'a TextRow>,
+    shapes: &ColumnShapes,
+) -> Result<Vec<(Value, Value)>, String> {
+    let rows = decoder(rows, shapes)?.finish();
+    Ok(values(rows.keys.root())
+        .into_iter()
+        .zip_eq(values(rows.vals.root()))
+        .collect())
 }
 
 /// Reads every row of a DDIR column.

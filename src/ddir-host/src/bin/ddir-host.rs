@@ -269,6 +269,11 @@ struct Follow {
     /// The same for inputs.
     inputs: Option<String>,
     from: Option<u64>,
+    /// Whether the contents come in parts.
+    #[serde(default)]
+    parts: bool,
+    /// The time of those contents.
+    at: Option<u64>,
 }
 
 async fn follow(
@@ -277,6 +282,8 @@ async fn follow(
         outputs,
         inputs,
         from,
+        parts,
+        at,
     }: Follow,
 ) -> Result<Body, Failure> {
     let (side, names) = match (outputs, inputs) {
@@ -289,7 +296,15 @@ async fn follow(
     };
     let names: Vec<_> = names.split(',').map(String::from).collect();
     let source = server.reader.get().ok_or_else(starting)?;
-    let cuts = source.follow(side, &names, from).await.map_err(failure)?;
+    let cuts = match (side, parts, from, at) {
+        (Side::Inputs, true, None, at) => source.parts(&names, at).await,
+        (_, false, from, None) => source.follow(side, &names, from).await,
+        _ => {
+            let error = "parts are for the contents of inputs at a time".to_string();
+            return Err((StatusCode::UNPROCESSABLE_ENTITY, error));
+        }
+    };
+    let cuts = cuts.map_err(failure)?;
     let lines = cuts.map(|cut| {
         let mut line = serde_json::to_vec(&cut?).map_err(anyhow::Error::from)?;
         line.push(b'\n');
