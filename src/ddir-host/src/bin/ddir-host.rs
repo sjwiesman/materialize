@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Query as Params, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -30,11 +30,12 @@ use axum::{Json, Router};
 use futures::StreamExt;
 use mz_build_info::{BuildInfo, build_info};
 use mz_ddir_client::{
-    Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, Lookup, Manifest, Status,
+    Answer, Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, InputDesc, Lookup, Manifest,
+    Query, Status,
 };
 use mz_ddir_host::changes::{Reader, Side};
 use mz_ddir_host::metrics::Metrics;
-use mz_ddir_host::{Config, Host, HostError, Live, check, install, installed};
+use mz_ddir_host::{Config, Host, HostError, Live, check, describe, install, installed};
 use mz_dyncfg::ConfigUpdates;
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::CliConfig;
@@ -54,6 +55,10 @@ use mz_storage_types::sources::Timeline;
 use mz_timestamp_oracle::{TimestampOracle, TimestampOracleConfig};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
+
+/// How much history to keep without a hold, in milliseconds. Clients ask for the latest time first
+/// and read at it a moment later.
+const RECENT: u64 = 5_000;
 
 const BUILD_INFO: BuildInfo = build_info!();
 
@@ -91,6 +96,7 @@ enum Request {
         Vec<Lookup>,
         oneshot::Sender<Result<Vec<Vec<Found>>, Failure>>,
     ),
+    Query(Query, oneshot::Sender<Result<Answer, Failure>>),
     Hold(Hold, oneshot::Sender<Result<(), Failure>>),
 }
 
@@ -100,6 +106,9 @@ struct Server {
     status: Arc<Mutex<Status>>,
     /// Set once the program runs.
     reader: Arc<OnceLock<Reader>>,
+    /// Set once a program is installed.
+    program: Arc<OnceLock<Manifest>>,
+    inputs: Arc<BTreeMap<String, InputDesc>>,
     oracle: Option<Arc<dyn TimestampOracle<Timestamp> + Send + Sync>>,
 }
 
@@ -173,7 +182,12 @@ fn router(server: Server, token: String) -> Router {
                 async |State(server): State<Server>, Json(manifest): Json<Manifest>| {
                     server.send(|tx| Request::Install(manifest, tx)).await
                 },
-            ),
+            )
+            .get(async |State(server): State<Server>| {
+                let missing = || (StatusCode::NOT_FOUND, "no program is installed".to_string());
+                let manifest = server.program.get().ok_or_else(missing)?;
+                Ok::<_, Failure>(Json(manifest.clone()))
+            }),
         )
         .route(
             "/events",
@@ -212,6 +226,19 @@ fn router(server: Server, token: String) -> Router {
             ),
         )
         .route(
+            "/query",
+            post(
+                async |State(server): State<Server>, Json(query): Json<Query>| {
+                    let answer = server.send(|tx| Request::Query(query, tx)).await?;
+                    Ok::<_, Failure>(Json(answer))
+                },
+            ),
+        )
+        .route(
+            "/inputs",
+            get(async |State(server): State<Server>| Json(BTreeMap::clone(&server.inputs))),
+        )
+        .route(
             "/hold",
             post(
                 async |State(server): State<Server>, Json(hold): Json<Hold>| {
@@ -222,7 +249,7 @@ fn router(server: Server, token: String) -> Router {
         .route(
             "/changes",
             get(
-                async |State(server): State<Server>, Query(query): Query<Follow>| {
+                async |State(server): State<Server>, Params(query): Params<Follow>| {
                     follow(&server, query).await
                 },
             ),
@@ -281,6 +308,7 @@ fn failure(error: HostError) -> Failure {
         HostError::InvalidEvent(_) | HostError::InvalidRead(_) => StatusCode::UNPROCESSABLE_ENTITY,
         HostError::TooOld(_) => StatusCode::GONE,
         HostError::TooNew => StatusCode::TOO_EARLY,
+        HostError::Busy => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (code, error.to_string())
@@ -302,6 +330,9 @@ fn refuse(request: Request, installed: &Manifest) {
             let _ = tx.send(Err(starting()));
         }
         Request::Lookup(_, tx) => {
+            let _ = tx.send(Err(starting()));
+        }
+        Request::Query(_, tx) => {
             let _ = tx.send(Err(starting()));
         }
         Request::Hold(_, tx) => {
@@ -399,11 +430,16 @@ async fn main() -> Result<(), anyhow::Error> {
         None => None,
     };
     let manifest = installed(&client, config.log).await?;
+    let inputs = config.inputs.iter();
+    let inputs = inputs.map(|(name, input)| (name.clone(), describe(input)));
+    let inputs = inputs.collect();
     let (requests, mut rx) = mpsc::channel(16);
     let server = Server {
         requests,
         status: Arc::new(Mutex::new(Status::NeedsProgram)),
         reader: Arc::new(OnceLock::new()),
+        program: Arc::new(OnceLock::new()),
+        inputs: Arc::new(inputs),
         oracle,
     };
     let listener = Incoming(Listener::bind(args.listen_addr).await?);
@@ -420,11 +456,17 @@ async fn main() -> Result<(), anyhow::Error> {
         Some(manifest) => serde_json::from_str(&manifest)?,
         None => obtain(&client, &config, &mut rx).await?,
     };
+    let _ = server.program.set(manifest.clone());
     let outputs = loop {
         if let Some(outputs) = config.outputs.take() {
             break outputs;
         }
-        server.set_status(Status::NeedsOutputs(check(&manifest, &config.inputs)?));
+        let needed = check(&manifest, &config.inputs)?;
+        if needed.is_empty() {
+            // Materialize has nothing to create, so the config would never change.
+            break BTreeMap::new();
+        }
+        server.set_status(Status::NeedsOutputs(needed));
         let mut retry = std::pin::pin!(tokio::time::sleep(Duration::from_secs(1)));
         loop {
             tokio::select! {
@@ -451,6 +493,7 @@ async fn main() -> Result<(), anyhow::Error> {
         events: manifest.events.clone(),
         outputs,
         lookups: manifest.lookups.clone(),
+        queries: manifest.queries.clone(),
         log: config.log,
         state: config.state,
         slack: 0,
@@ -550,6 +593,17 @@ async fn run(
                     let _ = tx.send(host.lookup(&lookups).map_err(failure));
                     continue;
                 }
+                Request::Query(query, mut tx) => {
+                    let answer = host.query(query);
+                    mz_ore::task::spawn(|| "ddir-host-query", async move {
+                        tokio::select! {
+                            // The client is gone.
+                            () = tx.closed() => (),
+                            answer = answer => drop(tx.send(answer.map_err(failure))),
+                        }
+                    });
+                    continue;
+                }
                 Request::Hold(Hold { at }, tx) => {
                     let result = if at < host.floor() {
                         Err(failure(HostError::TooOld(host.floor())))
@@ -566,12 +620,12 @@ async fn run(
         }
         host.step().await?;
 
-        // What nobody holds only needs to stay until the next time is complete.
         let (at, expiry) = held;
         let latest = host
             .upper()
             .map_or_else(|| host.floor(), |upper| upper.saturating_sub(1));
-        let floor = if Instant::now() < expiry { at } else { latest };
+        let recent = latest.saturating_sub(RECENT);
+        let floor = if Instant::now() < expiry { at } else { recent };
         host.trim(floor.min(latest));
     }
 }

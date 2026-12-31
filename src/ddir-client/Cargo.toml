@@ -15,7 +15,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-mz-ore = { path = "../ore", default-features = false, features = ["async"] }
+mz-ore = { path = "../ore", default-features = false, features = ["async", "network"] }
 mz-persist-types = { path = "../persist-types" }
 mz-repr = { path = "../repr" }
 serde.workspace = true

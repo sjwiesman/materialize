@@ -27,6 +27,10 @@
 //!   finished before the request. A stream of inputs that is complete through it has those writes.
 //! * `POST /lookup` takes a list of [`Lookup`] and returns a list of [`Found`] for each. Fails with 410
 //!   if some time is no longer available, and with 425 if the outputs have not reached it.
+//! * `POST /query` takes a [`Query`] and returns an [`Answer`]. Nothing about it is durable. Fails with
+//!   410 if the time is no longer available, and with 425 if the program has not reached it.
+//! * `GET /program` returns the installed [`Manifest`], or fails with 404.
+//! * `GET /inputs` returns an [`InputDesc`] for each collection that the program may read, by name.
 //! * `POST /hold` takes a [`Hold`]. Fails with 410 if the time is no longer available.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,6 +152,10 @@ pub struct Manifest {
     /// `outputs` as well are not stored anywhere.
     #[serde(default)]
     pub lookups: BTreeSet<String>,
+    /// The outputs whose indexes stay in the dataflow, for a [`Query`] to read. Those that are not in
+    /// `outputs` as well are not stored anywhere.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub queries: BTreeSet<String>,
     #[serde(default)]
     pub clock: Clock,
 }
@@ -236,7 +244,50 @@ pub struct Lookup {
     pub at: u64,
 }
 
-/// Keeps every time from `at` on available to a [`Lookup`], for [`HOLD_DURATION`] or until the next
+/// Asks for the outputs of a program that runs once, over indexes that the installed program keeps.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    /// The DDIR text.
+    pub program: String,
+    /// Which of [`Manifest::queries`] each input reads, by the input's label.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    /// The rows of every other input, by label. Each has a key and a value in the spelling of
+    /// [`Event`].
+    #[serde(default)]
+    pub params: BTreeMap<String, Vec<(String, String)>>,
+    /// The time to read at. Without one, this is the latest that is complete.
+    #[serde(default)]
+    pub at: Option<u64>,
+}
+
+/// The contents of a [`Query`]'s outputs at a time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    pub at: u64,
+    /// The rows of each output as key, value and number of copies, in no particular order.
+    pub outputs: BTreeMap<String, Vec<(String, String, i64)>>,
+}
+
+/// The columns of a collection that a program may read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InputDesc {
+    pub columns: Vec<InputColumn>,
+    /// Sets of columns, by position, whose values together appear in at most one row.
+    pub keys: Vec<Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InputColumn {
+    pub name: String,
+    /// The SQL type without its modifiers. That of an array or list ends in `[]`.
+    #[serde(rename = "type")]
+    pub typ: String,
+    pub nullable: bool,
+}
+
+/// Keeps every time from `at` on available to a [`Lookup`] or [`Query`], for [`HOLD_DURATION`] or until the next
 /// request like it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

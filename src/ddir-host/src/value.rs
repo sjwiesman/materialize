@@ -200,6 +200,42 @@ pub fn scalar_type(name: &str) -> Option<SqlScalarType> {
     })
 }
 
+/// The name of an SQL type without its modifiers, and with `[]` after that of each element.
+pub fn type_name(typ: &SqlScalarType) -> String {
+    use SqlScalarType::*;
+    let name = match typ {
+        Array(element) => return format!("{}[]", type_name(element)),
+        List { element_type, .. } => return format!("{}[]", type_name(element_type)),
+        Bool => "boolean",
+        Int16 => "smallint",
+        Int32 => "integer",
+        Int64 => "bigint",
+        UInt16 => "uint2",
+        UInt32 => "uint4",
+        UInt64 => "uint8",
+        Float32 => "real",
+        Float64 => "double precision",
+        Numeric { .. } => "numeric",
+        String => "text",
+        Char { .. } => "character",
+        VarChar { .. } => "character varying",
+        Uuid => "uuid",
+        Bytes => "bytea",
+        Jsonb => "jsonb",
+        Record { .. } => "record",
+        Map { .. } => "map",
+        Date => "date",
+        Time => "time",
+        Timestamp { .. } => "timestamp",
+        TimestampTz { .. } => "timestamp with time zone",
+        Interval => "interval",
+        MzTimestamp => "mz_timestamp",
+        // Names and the like, which are text to everybody else.
+        _ => "other",
+    };
+    name.into()
+}
+
 /// Describes a relation with these column names and SQL types, whose rows have the given shapes.
 pub fn relation_desc(
     columns: &[(String, String)],

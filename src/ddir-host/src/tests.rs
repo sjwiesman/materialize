@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use differential_dataflow::consolidation::consolidate_updates;
 use futures::future::join_all;
-use mz_ddir_client::Lookup;
+use mz_ddir_client::{Lookup, Query};
 use mz_ore::metrics::MetricsRegistry;
 use mz_persist_client::Diagnostics;
 use mz_persist_client::PersistLocation;
@@ -81,6 +81,7 @@ fn config(program: &str, collections: &[(&str, &Collection)]) -> Config {
         events: BTreeMap::new(),
         outputs: BTreeMap::new(),
         lookups: BTreeSet::new(),
+        queries: BTreeSet::new(),
         log: ShardId::new(),
         state: ShardId::new(),
         slack: 0,
@@ -1409,4 +1410,279 @@ async fn tables_are_read_through_their_transactions() {
         (format!(r#"("ann", "{json}")"#), round * 10, 1)
     });
     assert_eq!(rows, expected.collect::<Vec<_>>());
+}
+
+const PLACES: &str =
+    "input places : (int, List(int)); output by_name = places | map((id, name) -> (name, id));";
+
+/// A host whose collection has id 1 as `a` from time 0 and as `b` from time 5, through time 9.
+async fn places() -> (PersistClient, Config, Host) {
+    let client = client().await;
+    let places = collection(&[
+        ("id", SqlScalarType::Int64, false),
+        ("name", SqlScalarType::String, false),
+    ]);
+    let mut config = config(PLACES, &[("places", &places)]);
+    config.queries.insert("by_name".into());
+    let place = |name| Row::pack_slice(&[Datum::Int64(1), Datum::String(name)]);
+    let mut writer = shard::appender(&client, &places).await.unwrap();
+    let updates = vec![(place("a"), 0, 1), (place("a"), 5, -1), (place("b"), 5, 1)];
+    writer.append(updates, Some(10)).await.unwrap();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    host.settle(9).await.unwrap();
+    (client, config, host)
+}
+
+/// Finds the ids with a name.
+fn named(name: &str, at: Option<u64>) -> Query {
+    let program = "input index : (List(int), int); input wanted : (List(int), ());
+        output found = wanted | join(index, (_, (_, id)) -> (id, ()));";
+    let bytes: Vec<_> = name.bytes().map(|b| b.to_string()).collect();
+    let key = format!("list({})", bytes.join(","));
+    Query {
+        program: program.into(),
+        inputs: BTreeMap::from([("index".into(), "by_name".into())]),
+        params: BTreeMap::from([("wanted".into(), vec![(key, "tuple()".into())])]),
+        at,
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn queries_read_held_times() {
+    let (client, config, mut host) = places().await;
+    let ask = async |host: &Host, name, at| {
+        let answer = host.query(named(name, at)).await?;
+        Ok::<_, HostError>((answer.at, answer.outputs["found"].len()))
+    };
+    assert_eq!(ask(&host, "a", Some(4)).await.unwrap(), (4, 1));
+    assert_eq!(ask(&host, "a", Some(5)).await.unwrap(), (5, 0));
+    assert_eq!(ask(&host, "b", None).await.unwrap(), (9, 1));
+    let early = ask(&host, "a", Some(10)).await;
+    assert!(matches!(early, Err(HostError::TooNew)), "{early:?}");
+    host.trim(6);
+    let late = ask(&host, "a", Some(5)).await;
+    assert!(matches!(late, Err(HostError::TooOld(6))), "{late:?}");
+    assert_eq!(ask(&host, "b", Some(6)).await.unwrap(), (6, 1));
+
+    // The index is computed again from the inputs.
+    drop(host);
+    let mut host = Host::start(&client, config).await.unwrap();
+    host.settle(9).await.unwrap();
+    assert_eq!(ask(&host, "b", None).await.unwrap(), (9, 1));
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn bad_queries_leave_the_good_ones_alone() {
+    let (_client, _config, host) = places().await;
+    let with = |change: fn(&mut Query)| {
+        let mut query = named("b", None);
+        change(&mut query);
+        query
+    };
+    let bad = [
+        with(|q| q.program = "output (".into()),
+        with(|q| q.program = q.program.replace("(List(int), int)", "(int, int)")),
+        with(|q| q.program = "output x = nothing;".into()),
+        with(|q| {
+            q.program
+                .insert_str(0, "l: loop { var x : ((), ()); set x = x; } ")
+        }),
+        with(|q| drop(q.inputs.insert("index".into(), "nope".into()))),
+        with(|q| q.inputs.clear()),
+        with(|q| drop(q.params.insert("nope".into(), vec![]))),
+        with(|q| q.params.get_mut("wanted").unwrap()[0].0 = "7".into()),
+    ];
+    // These run together.
+    let asked = bad.into_iter().enumerate().map(|(i, bad)| {
+        let (bad, good) = (host.query(bad), host.query(named("b", None)));
+        async move {
+            let (bad, good) = futures::join!(bad, good);
+            assert!(
+                matches!(bad, Err(HostError::InvalidRead(_))),
+                "{i}: {bad:?}"
+            );
+            assert_eq!(
+                good.unwrap().outputs["found"],
+                [("1".into(), "tuple()".into(), 1)]
+            );
+        }
+    });
+    join_all(asked).await;
+}
+
+/// Uses every operator that a query may have, on shared rows and on those of a query.
+const EVERYTHING: &str = "input index : (List(int), int); input wanted : (List(int), int);
+    input limit : ((), int);
+    let hits = wanted | join(index, (name, (n, id)) -> (id, (n, name)));
+    let all = index | map((name, id) -> (id, name)) | filter((id, _) -> (id, 1) ge);
+    let sum = hits | map((id, (n, _)) -> (id, n)) | scale | count;
+    let least = all | map((id, _) -> ((), id)) | min;
+    output best = hits | map((id, (n, _)) -> ((), (n, id)))
+        | reduce(limit 2, (_, vals) -> vals map ((v, _) -> (v, 1)));
+    output both = (hits | map((id, _) -> (id, ()))) + (all | map((id, _) -> (id, ()))) | negate;
+    output joined = hits | filter((_, (n, _)) -> (n, 0) gt) | join(sum, (id, ((n, _), _)) -> (id, n));
+    output mixed = all | join(sum, (id, (name, n)) -> (id, (name, n)));
+    output each = (hits | map((id, _) -> (id, id)))
+        | flatmap((id, n) -> (0, n) range map (x -> (x, 1)));
+    output brought = wanted;
+    output first = least;
+    output limited = limit | join(least, (_, (a, b)) -> (a, b));";
+
+fn everything(wanted: &[(&str, i64)]) -> Query {
+    let rows = wanted.iter().map(|(k, n)| (k.to_string(), n.to_string()));
+    Query {
+        program: EVERYTHING.into(),
+        inputs: BTreeMap::from([("index".into(), "by_name".into())]),
+        params: BTreeMap::from([
+            ("wanted".into(), rows.collect()),
+            ("limit".into(), vec![("tuple()".into(), "4".into())]),
+        ]),
+        at: None,
+    }
+}
+
+/// Replaces a part of the program.
+fn with(mut query: Query, from: &str, to: &str) -> Query {
+    assert!(query.program.contains(from), "{from}");
+    query.program = query.program.replace(from, to);
+    query
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn queries_merge_unless_names_could_clash() {
+    let (a, b) = (everything(&[("list(97)", 2)]), everything(&[]));
+    let tagged = |queries: &[&Query]| {
+        let programs = queries
+            .iter()
+            .map(|query| crate::program::parse(&query.program).unwrap());
+        let programs: Vec<_> = programs.collect();
+        let pairs: Vec<_> = programs.iter().zip(queries.iter().copied()).collect();
+        let merged = crate::batch::merge(&pairs)?;
+        let parsed = crate::program::parse(&merged.query.program).unwrap();
+        if let Err(problems) = interactive::validate::validate(&parsed, &|_| None) {
+            panic!("{}\n{}", problems.join("; "), merged.query.program);
+        }
+        assert_eq!(merged.query.params["limit"].len(), 1);
+        Some(merged.tagged.into_iter().collect::<Vec<_>>())
+    };
+    let brought = ["best", "both", "brought", "each", "joined", "mixed"];
+    assert_eq!(tagged(&[&a, &b]).unwrap(), brought);
+    let other = with(b.clone(), "(n, 0) gt", "(n, 1) gt");
+    assert_eq!(tagged(&[&a, &other]).unwrap(), brought);
+    // All queries share these rows.
+    let other = with(b.clone(), "(id, 1) ge", "(id, 2) ge");
+    assert_eq!(tagged(&[&a, &other]), None);
+    let other = with(b.clone(), "map (x -> (x, 1))", "map (x -> (x, 2))");
+    assert_eq!(tagged(&[&a, &other]), None);
+
+    for (from, to) in [
+        ("(a, b)", "(a__, b)"),
+        (
+            "joined = hits | ",
+            "joined = hits | map(_ -> (input.0, (1, input.1.1))) | ",
+        ),
+    ] {
+        let queries = [with(a.clone(), from, to), with(b.clone(), from, to)];
+        assert_eq!(tagged(&[&queries[0], &queries[1]]), None);
+    }
+}
+
+#[mz_ore::test]
+fn literals_are_what_can_differ() {
+    let split = |text| crate::batch::split(text).1;
+    let text = "output o = p1 | reduce(limit 3, (_, v) -> v.0) | map((a2, b) -> \
+                (a2 shr_b64 56, (-1, 2.50), [1, -2], [0.5], [], [(1, 2)], 1e5));";
+    assert_eq!(
+        split(text),
+        ["56", "-1", "2.50", "[1, -2]", "[0.5]", "1", "2"]
+    );
+    let template = |text| crate::batch::split(text).0;
+    assert_eq!(template("(a, 1) ge"), template("(a, 25) ge"));
+    assert_eq!(template("(a, [1]) eq"), template("(a, [2, 3]) eq"));
+    assert_ne!(template("(a, 1) ge"), template("(a, 1.0) ge"));
+    assert_ne!(
+        template("reduce(limit 1, x)"),
+        template("reduce(limit 2, x)")
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn numbers_that_are_not_literals_stay_apart() {
+    let (_client, _config, host) = places().await;
+    let programs = [
+        "input p : (int, int); output o = p | map((k, _) -> (N, [0] map (x -> \"\u{e9}\")));",
+        "input p : (int, int); output o = p(k, N) |- (k, ());",
+        "input N as p : (int, int); output o = p;",
+        "input p : (int, int);\n-- \"\noutput o = p | map((k, _) -> (k, \"N\"));",
+        "input p : (int, int); output o = p | map((k, _) -> (k, \"N\"));",
+        "input p : (int, int); output o = p | map((k, v) -> (k, (v, N) add)); -- N",
+        "input p : (int, int); output o = p | map((k, v) -> (k, (0, 5) range sort_limit N));",
+        "input p : (int, int); output o = p | map((k, v) -> (k, v shr_b64 N));",
+    ];
+    for program in programs {
+        let query = |n: &str| {
+            let label = if program.contains("input N") { n } else { "p" };
+            Query {
+                program: program.replace('N', n),
+                inputs: BTreeMap::new(),
+                params: BTreeMap::from([(label.into(), vec![(n.into(), "9".into())])]),
+                at: Some(9),
+            }
+        };
+        let queries = ["1", "2", "9"].map(query);
+        let mut alone = vec![];
+        for query in &queries {
+            alone.push(host.query(query.clone()).await.unwrap());
+        }
+        let asked = queries.iter().cycle().take(5 * queries.len());
+        let together = join_all(asked.map(|query| host.query(query.clone()))).await;
+        for (i, answer) in together.into_iter().enumerate() {
+            assert_eq!(answer.unwrap(), alone[i % queries.len()], "{program}");
+        }
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn queries_have_the_same_answers_together_as_alone() {
+    let (_client, _config, host) = places().await;
+    let (a, b) = ("list(97)", "list(98)");
+    let literals = "(id, 1) ge";
+    let nested = "map (x -> (x, 1))";
+    let queries = [
+        with(everything(&[(b, 2)]), literals, "(id, 2) ge"),
+        with(everything(&[(a, 2), (b, 1)]), literals, "(id, -5) ge"),
+        with(everything(&[(b, 2), (b, 3)]), "(n, 0) gt", "(n, 2) gt"),
+        with(everything(&[(b, 2), (b, 3)]), "(n, 0) gt", "(n, 1) gt"),
+        with(everything(&[(b, 3)]), nested, "map (x -> (x, 2))"),
+        with(everything(&[(b, 4)]), nested, "map (x -> (x, 3))"),
+        with(everything(&[(b, 4)]), "limit 2", "limit 1"),
+        everything(&[(b, 2)]),
+        everything(&[]),
+        everything(&[(a, 3)]),
+        everything(&[(b, 2), (b, 2), (b, 5), (b, 1), (a, 7)]),
+        everything(&[(b, 2)]),
+        everything(&[(b, -1)]),
+    ];
+    let sorted = |mut answer: Answer| {
+        answer.outputs.values_mut().for_each(|rows| rows.sort());
+        answer
+    };
+    let mut alone = vec![];
+    for query in &queries {
+        alone.push(sorted(host.query(query.clone()).await.unwrap()));
+    }
+    assert_eq!(alone[0].outputs["mixed"].len(), 0);
+    assert_eq!(alone[7].outputs["mixed"].len(), 1);
+    // The first one starts before the rest have come, so repeat them.
+    let asked = queries.iter().cycle().take(5 * queries.len());
+    let together = join_all(asked.map(|query| host.query(query.clone()))).await;
+    for (i, answer) in together.into_iter().enumerate() {
+        let i = i % queries.len();
+        assert_eq!(sorted(answer.unwrap()), alone[i], "query {i}");
+    }
 }

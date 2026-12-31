@@ -25,6 +25,7 @@
 //!
 //! The program must stay the same for as long as its shards are in use.
 
+mod batch;
 pub mod changes;
 mod engine;
 mod index;
@@ -44,7 +45,10 @@ use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
 use futures::StreamExt;
 use interactive::runtime::feed::FeedDecoder;
-use mz_ddir_client::{Clock, Collection, Event, Found, Lookup, Manifest, Output, Retention};
+use mz_ddir_client::{
+    Answer, Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output,
+    Query, Retention,
+};
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
 use mz_persist_client::{PersistClient, ShardId};
@@ -75,6 +79,8 @@ pub struct Config {
     pub outputs: BTreeMap<String, Collection>,
     /// The outputs that [`Host::lookup`] can read.
     pub lookups: BTreeSet<String>,
+    /// The outputs that [`Host::query`] can read.
+    pub queries: BTreeSet<String>,
     /// Holds committed events as `(input, key, val)`, and possibly a manifest, see [`install`].
     pub log: ShardId,
     /// Holds what the program remembers from earlier times, as `(name, key, val)`.
@@ -121,6 +127,9 @@ pub enum HostError {
     /// A read needs a time that the outputs have not reached.
     #[error("the outputs have not reached that time")]
     TooNew,
+    /// Too many queries wait already.
+    #[error("too many queries are waiting")]
+    Busy,
     /// A read makes no sense for this program.
     #[error("invalid read: {0}")]
     InvalidRead(String),
@@ -241,7 +250,8 @@ impl Host {
             &config.events,
             &prepared,
         )?;
-        check_outputs(config.outputs.keys(), &config.lookups, &prepared)?;
+        let kept = config.lookups.iter().chain(&config.queries);
+        check_outputs(config.outputs.keys().chain(kept), &prepared)?;
 
         let mut lookups = BTreeMap::new();
         for name in &config.lookups {
@@ -392,10 +402,13 @@ impl Host {
             inputs,
             formats,
             config.lookups,
+            config.queries,
             (begin, first),
             config.workers,
         )
         .await?;
+        // What the engine has before then can be wrong.
+        engine.trim(start);
         tracing::info!(start, begin, resumed, "started ddir program");
         let mut host = Host {
             engine,
@@ -713,18 +726,28 @@ impl Host {
         lookups.iter().map(find).collect()
     }
 
-    /// The earliest time that [`Host::lookup`] can read.
+    /// Runs a program over the outputs that the engine keeps for that. Whoever awaits the answer need
+    /// not have this host any more.
+    pub fn query(
+        &self,
+        query: Query,
+    ) -> impl Future<Output = Result<Answer, HostError>> + Send + use<> {
+        self.engine.query(query)
+    }
+
+    /// The earliest time that [`Host::lookup`] and [`Host::query`] can read.
     pub fn floor(&self) -> u64 {
         self.floor
     }
 
-    /// Gives up lookups before `at`. This saves memory.
+    /// Gives up reads before `at`. This saves memory.
     pub fn trim(&mut self, at: u64) {
         if at > self.floor {
             let timer = self.metrics.trim.start_timer();
             for (_, index) in self.lookups.values_mut() {
                 index.trim(at);
             }
+            self.engine.trim(at);
             timer.observe_duration();
             self.floor = at;
         }
@@ -829,17 +852,30 @@ pub fn check(
             }
         }
     }
-    check_outputs(outputs.keys(), &manifest.lookups, &prepared)?;
+    let kept = manifest.lookups.iter().chain(&manifest.queries);
+    check_outputs(outputs.keys().chain(kept), &prepared)?;
     Ok(outputs)
+}
+
+/// Describes a collection to whoever writes a program for it.
+pub fn describe(collection: &Collection) -> InputDesc {
+    let columns = collection.desc.iter().map(|(name, typ)| InputColumn {
+        name: name.to_string(),
+        typ: value::type_name(&typ.scalar_type),
+        nullable: typ.nullable,
+    });
+    InputDesc {
+        columns: columns.collect(),
+        keys: collection.desc.typ().keys.clone(),
+    }
 }
 
 /// Checks that the program has these outputs and no others.
 fn check_outputs<'a>(
-    stored: impl Iterator<Item = &'a String>,
-    lookups: &'a BTreeSet<String>,
+    bound: impl Iterator<Item = &'a String>,
     prepared: &program::Prepared,
 ) -> Result<(), anyhow::Error> {
-    let bound: BTreeSet<_> = stored.chain(lookups).collect();
+    let bound: BTreeSet<_> = bound.collect();
     if !bound.iter().copied().eq(prepared.outputs.keys()) {
         let outputs = prepared.outputs.keys();
         bail!("the program's outputs are {outputs:?} but the manifest has {bound:?}");
