@@ -104,6 +104,7 @@ public class ModelTest {
         .sinkTo(out);
     var plan = new Plan(env.getStreamGraph());
     var host = new FakeHost();
+    host.pipeline = true;
     var rng = new Random(21);
     var model = new HashMap<Integer, Model>();
     var expected = new ArrayList<String>();

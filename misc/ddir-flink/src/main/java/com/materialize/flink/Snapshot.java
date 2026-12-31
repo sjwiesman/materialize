@@ -100,7 +100,7 @@ final class Snapshot implements AutoCloseable {
       if (!skip) rows.add(withDiff(head, n));
       count -= n;
       if (n == head.diff()) result.advance();
-      else result.head = withDiff(head, head.diff() - n);
+      else result.head = Input.decode(plan, time, head.name(), head.key(), head.diff() - n);
     }
     return rows;
   }

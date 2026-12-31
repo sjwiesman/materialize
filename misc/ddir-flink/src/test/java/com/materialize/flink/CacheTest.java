@@ -14,6 +14,7 @@ import static org.junit.Assert.*;
 
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.*;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.*;
 import org.apache.flink.api.common.state.*;
@@ -219,7 +220,14 @@ public class CacheTest {
     host.add(4, 1, 1);
     host.add(5, 2, 1);
     host.add(6, 3, 1);
-    host.restart(new Plan(env.getStreamGraph()), false, ZERO);
+    var plan = new Plan(env.getStreamGraph());
+    host.restart(plan, false, ZERO);
+    var pipeline = new FakeHost();
+    pipeline.cuts.addAll(host.cuts);
+    pipeline.pipeline = true;
+    Worker.run(plan, ZERO, pipeline);
+    assertEquals(host.output, pipeline.output);
+    assertEquals(Integer.valueOf(1), pipeline.calls.get(Queries.SCAN));
     assertEquals(List.of("+I[1]", "+I[102]", "+I[103]"), host.values(OUT));
     assertEquals(Integer.valueOf(1), host.calls.get(Queries.SCAN));
   }
@@ -278,19 +286,22 @@ public class CacheTest {
   @Test
   public void lruByBytesAndNegativeHits() {
     var host = new FakeHost();
-    var cache = new StateCache(new Queries(host, 0), 500);
-    var a = new Queries.Key("op", "v", new Bytes(new byte[] {1}));
-    var b = new Queries.Key("op", "v", new Bytes(new byte[] {2}));
-    var c = new Queries.Key("op", "v", new Bytes(new byte[] {3}));
-    cache.prefetch(List.of(a, b));
-    cache.prefetch(List.of(a, c));
-    cache.prefetch(List.of(b, a, c));
-    assertEquals(3, host.keys);
-    cache.committed(0);
-    cache.prefetch(List.of(a, c));
-    assertEquals(3, host.keys);
-    cache.prefetch(List.of(b));
-    assertEquals(4, host.keys);
+    try (var queries = new Queries(host, 0)) {
+      var cache = new StateCache(queries, 500);
+      var a = new Queries.Key("op", "v", new Bytes(new byte[] {1}));
+      var b = new Queries.Key("op", "v", new Bytes(new byte[] {2}));
+      var c = new Queries.Key("op", "v", new Bytes(new byte[] {3}));
+      cache.prefetch(List.of(a, b));
+      cache.prefetch(List.of(a, c));
+      cache.prefetch(List.of(b, a, c));
+      assertEquals(3, host.keys);
+      cache.submitted();
+      cache.committed(0);
+      cache.prefetch(List.of(a, c));
+      assertEquals(3, host.keys);
+      cache.prefetch(List.of(b));
+      assertEquals(4, host.keys);
+    }
   }
 
   @Test
@@ -324,13 +335,27 @@ public class CacheTest {
 
   @Test
   public void prefetchSplitsLargeBatches() {
-    var host = new FakeHost();
-    var cache = new StateCache(new Queries(host, 0), 0);
-    var keys = new ArrayList<Queries.Key>();
-    for (int i = 0; i < 5000; i++)
-      keys.add(new Queries.Key("op", "v", new Bytes(StateRows.number(i))));
-    cache.prefetch(keys);
-    assertEquals(3, host.queries);
-    assertEquals(5000, host.keys);
+    var concurrent = new CountDownLatch(3);
+    var host =
+        new FakeHost() {
+          public List<Found> query(Query query) throws HttpHost.Retry {
+            concurrent.countDown();
+            try {
+              assertTrue(concurrent.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              throw new AssertionError(e);
+            }
+            return super.query(query);
+          }
+        };
+    try (var queries = new Queries(host, 0)) {
+      var cache = new StateCache(queries, 0);
+      var keys = new ArrayList<Queries.Key>();
+      for (int i = 0; i < 18000; i++)
+        keys.add(new Queries.Key("op", "v", new Bytes(StateRows.number(i))));
+      cache.prefetch(keys);
+      assertEquals(3, host.queries);
+      assertEquals(18000, host.keys);
+    }
   }
 }

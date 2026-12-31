@@ -34,7 +34,13 @@ final class RowMap extends StateMap<Object, Object, Object> {
     return table.getMetaInfo().getStateType() == StateDescriptor.Type.MAP;
   }
 
+  private Bytes unit;
+
   private Bytes prefix(Object ns) {
+    if (ns == VoidNamespace.INSTANCE) {
+      if (unit == null) unit = new Bytes(encode(table.getNamespaceSerializer(), ns, false));
+      return unit;
+    }
     return new Bytes(encode(table.getNamespaceSerializer(), ns, false));
   }
 

@@ -70,11 +70,12 @@ final class HttpHost implements Host {
         send(
             request(path).timeout(Duration.ofMinutes(2)).method(method, content).build(),
             HttpResponse.BodyHandlers.ofString(UTF_8));
-    if (response.statusCode() == 409 && path.equals("/events"))
-      throw new Retry(new IOException("Another worker committed first"));
+    if ((response.statusCode() == 409 || response.statusCode() == 410) && path.equals("/events"))
+      throw new Retry(new IOException("Commit conflict or expired hold: " + response.statusCode()));
     if (response.statusCode() == 409 && path.equals("/program"))
       throw new IllegalStateException(
-          "Incompatible manifest. This worker requires the timer index and a fresh runtime");
+          "Incompatible manifest. Check --state-table or install the split state layout in a fresh"
+              + " runtime");
     check(response.statusCode(), response.body());
     return response.body();
   }
@@ -97,8 +98,31 @@ final class HttpHost implements Host {
     }
   }
 
+  byte[] encode(Query query) throws IOException {
+    var out = new Wire(512 + query.keys().size() * 128);
+    out.ascii("{\"program\":");
+    out.writeBytes(json.writeValueAsBytes(query.program()));
+    out.ascii(",\"inputs\":{\"index\":");
+    out.writeBytes(json.writeValueAsBytes(query.index()));
+    out.ascii("},\"at\":");
+    out.number(query.at());
+    out.ascii(",\"params\":{");
+    if (!query.keys().isEmpty()) {
+      out.ascii("\"wanted\":[");
+      for (int i = 0; i < query.keys().size(); i++) {
+        if (i != 0) out.write(',');
+        out.ascii("[\"");
+        out.ascii(query.keys().get(i));
+        out.ascii("\",\"tuple()\"]");
+      }
+      out.write(']');
+    }
+    out.ascii("}}");
+    return out.toByteArray();
+  }
+
   public List<Found> query(Query query) throws Exception {
-    var body = HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(query));
+    var body = HttpRequest.BodyPublishers.ofByteArray(encode(query));
     long deadline = System.nanoTime() + Duration.ofMinutes(2).toNanos();
     while (true) {
       long remaining = deadline - System.nanoTime();
@@ -106,28 +130,30 @@ final class HttpHost implements Host {
       var response =
           send(
               request("/query").timeout(Duration.ofNanos(remaining)).POST(body).build(),
-              HttpResponse.BodyHandlers.ofString(UTF_8));
+              HttpResponse.BodyHandlers.ofByteArray());
       int code = response.statusCode();
       if (code == 425) {
         Thread.sleep(5);
         continue;
       }
-      if (code == 410 || code == 429)
-        throw new Retry(new IOException("Query " + code + " " + response.body()));
-      check(code, response.body());
-      return decode(responseTree(response.body()), query.at());
+      if (code == 410 || code == 429) throw new Retry(new IOException("Query " + code));
+      if (code != 200) check(code, new String(response.body(), UTF_8));
+      try {
+        return decode(json, response.body(), query.at());
+      } catch (IOException e) {
+        throw new Retry(e);
+      }
     }
   }
 
-  static List<Found> decode(JsonNode answer, long at) {
-    if (answer.path("at").asLong(-1) != at) throw new IllegalStateException("Wrong query time");
-    var rows = new ArrayList<Found>();
-    var found = answer.required("outputs").required("found");
-    if (!found.isArray()) throw new IllegalStateException("Invalid query result");
-    for (var row : found)
-      rows.add(
-          new Found(
-              row.required(0).asText(), row.required(1).asText(), row.required(2).longValue()));
+  private record Answer(Long at, Map<String, List<Found>> outputs) {}
+
+  static List<Found> decode(ObjectMapper mapper, byte[] bytes, long at) throws IOException {
+    var answer = mapper.readValue(bytes, Answer.class);
+    if (answer.at() == null || answer.at() != at)
+      throw new IllegalStateException("Wrong query time");
+    var rows = answer.outputs().get("found");
+    if (rows == null) throw new IllegalStateException("Missing query result");
     return rows;
   }
 
@@ -153,7 +179,23 @@ final class HttpHost implements Host {
     var reader = new BufferedReader(new InputStreamReader(response.body(), UTF_8));
     return new Cursor() {
       private final ExecutorService readerThread = Executors.newSingleThreadExecutor();
-      private Future<Cut> pending = readerThread.submit(this::read);
+      private CompletableFuture<Cut> pending = readAhead();
+
+      private CompletableFuture<Cut> readAhead() {
+        return CompletableFuture.supplyAsync(
+            () -> {
+              try {
+                return read();
+              } catch (IOException e) {
+                throw new CompletionException(e);
+              }
+            },
+            readerThread);
+      }
+
+      public void awaitInputOr(CompletableFuture<?> commit) throws Exception {
+        CompletableFuture.anyOf(pending, commit).handle((r, e) -> null).get();
+      }
 
       public boolean ready() {
         return pending.isDone();
@@ -162,7 +204,7 @@ final class HttpHost implements Host {
       public Cut next() throws Exception {
         try {
           Cut cut = pending.get();
-          pending = readerThread.submit(this::read);
+          pending = readAhead();
           return cut;
         } catch (ExecutionException e) {
           if (e.getCause() instanceof Exception cause) throw cause;

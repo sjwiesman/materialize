@@ -28,11 +28,12 @@ final class Plan {
   static final String PROGRAM =
       """
       input state : ((List(int), List(int), List(int)), (List(int), List(int)));
+      input entry : ((List(int), List(int), List(int)), (List(int), List(int)));
       input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
       input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
-      output flink_state = state + meta + timer;
+      output flink_state = state + entry + timer;
       output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
-      output flink_entry = state + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+      output flink_entry = entry + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
       output flink_meta = meta;
       """;
 
@@ -80,6 +81,7 @@ final class Plan {
         new HashSet<>(
             List.of(
                 "state",
+                "entry",
                 "meta",
                 "timer",
                 "flink_timer",
@@ -99,6 +101,7 @@ final class Plan {
         if (source.name.isBlank()
             || source.name.contains(",")
             || inputs.put(source.name, n.getId()) != null
+            || source.name.equals("entry")
             || source.name.equals("state")
             || source.name.equals("timer")
             || source.name.equals("meta"))
@@ -140,21 +143,23 @@ final class Plan {
       throw new IllegalArgumentException("Expected MzSource and MzSink");
   }
 
-  Map<String, Object> manifest(String schema) {
+  Map<String, Object> manifest(String schema, boolean stateTable) {
     Map<String, Object> events = new TreeMap<>();
     Map<String, Object> outputs = new TreeMap<>();
     Map<String, Object> columns = new TreeMap<>();
+    events.put("entry", "keep");
     events.put("state", "keep");
     events.put("meta", "keep");
     events.put("timer", "keep");
-    outputs.put(
-        "flink_state",
-        List.of(
-            List.of("operator", "text"),
-            List.of("name", "text"),
-            List.of("key", "bytea"),
-            List.of("subkey", "bytea"),
-            List.of("value", "bytea")));
+    if (stateTable)
+      outputs.put(
+          "flink_state",
+          List.of(
+              List.of("operator", "text"),
+              List.of("name", "text"),
+              List.of("key", "bytea"),
+              List.of("subkey", "bytea"),
+              List.of("value", "bytea")));
     for (var source : sources.values()) columns.put(source.name, Column.describe(source.columns));
     for (var sink : sinks.values()) {
       events.put(sink.name, "append");

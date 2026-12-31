@@ -73,7 +73,7 @@ public class OperatorStateTest {
                             .startsWith("list:"))
                 .toList();
         assertEquals(step == 2 ? 4 : 6, entries.size());
-        for (var e : entries) assertEquals(step * 100, e.at().longValue());
+        for (var e : entries) assertEquals(step * 100, e.at());
       }
     }
   }

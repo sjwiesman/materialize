@@ -11,6 +11,7 @@ package com.materialize.flink;
 
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.*;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.types.*;
@@ -18,7 +19,17 @@ import org.apache.flink.types.*;
 final class Worker implements AutoCloseable {
   static final long DEFAULT_CACHE_MB = 256;
 
-  record Options(String schema, String job, boolean existing, boolean allowRemoved, long cacheMb) {
+  record Options(
+      String schema,
+      String job,
+      boolean existing,
+      boolean allowRemoved,
+      long cacheMb,
+      boolean stateTable) {
+    Options(String schema, String job, boolean existing, boolean allowRemoved, long cacheMb) {
+      this(schema, job, existing, allowRemoved, cacheMb, false);
+    }
+
     Options(String schema, String job, boolean existing, boolean allowRemoved) {
       this(schema, job, existing, allowRemoved, DEFAULT_CACHE_MB);
     }
@@ -34,7 +45,10 @@ final class Worker implements AutoCloseable {
   private final Map<Integer, Channels> outputs = new HashMap<>();
   private final Map<Integer, Stage> stages = new LinkedHashMap<>();
   private final Set<Stage> ready = new LinkedHashSet<>();
-  private final List<Host.Event> events = new ArrayList<>();
+  private final ExecutorService writer = Executors.newSingleThreadExecutor();
+  private CompletableFuture<Long> flight;
+  private long submitted;
+  private List<Host.Event> events = new ArrayList<>();
   private long groupBytes;
   private final StateRows state;
   private final StateCache cache;
@@ -44,13 +58,15 @@ final class Worker implements AutoCloseable {
   }
 
   static void run(Plan plan, Options options, Host host, int chunkSize) throws Exception {
-    long last = host.start(plan.manifest(options.schema));
+    long last = host.start(plan.manifest(options.schema, options.stateTable));
     var queries = new Queries(host, last);
     try {
       execute(plan, options, host, queries, chunkSize);
     } catch (Exception e) {
       queries.check();
       throw e;
+    } finally {
+      queries.close();
     }
   }
 
@@ -110,7 +126,8 @@ final class Worker implements AutoCloseable {
                 rows.total,
                 done == rows.total ? rows.time : task.clock.absoluteTimeMillis());
         step(position, inputs);
-        commit(host, commit);
+        submit(host, commit);
+        acknowledge();
         commit++;
       } while (done < rows.total);
     }
@@ -121,7 +138,16 @@ final class Worker implements AutoCloseable {
     long rows = 0;
     int steps = 0;
     long previous = cache.queries.at;
-    while ((cut = cursor.next()) != null) {
+    while (true) {
+      if (flight != null && !cursor.ready()) {
+        cursor.awaitInputOr(flight);
+        if (flight.isDone()) acknowledge();
+      }
+      cut = cursor.next();
+      if (cut == null) {
+        acknowledge();
+        return;
+      }
       if (cut.upper() == null)
         throw new IllegalStateException("Finished inputs have no finite commit position");
       cut.changes()
@@ -150,7 +176,7 @@ final class Worker implements AutoCloseable {
       }
       if (steps > 0
           && (steps >= 64 || rows >= 50000 || groupBytes >= 8L * 1024 * 1024 || !cursor.ready())) {
-        commit(host, previous);
+        submit(host, previous);
         steps = 0;
         rows = 0;
       }
@@ -202,7 +228,14 @@ final class Worker implements AutoCloseable {
         var sink = plan.sinks.get(id);
         Channels.Target target =
             sink == null
-                ? stages.get(id).channel(i, ready)
+                ? stages
+                    .get(id)
+                    .channel(
+                        i,
+                        ready,
+                        plan.sources.containsKey(edge.getSourceId())
+                            && plan.graph.getStreamNode(edge.getSourceId()).getOutEdges().size()
+                                == 1)
                 : new Channels.Target() {
                   public void record(StreamRecord<?> r) {
                     events.add(Ddir.event(sink, (Row) r.getValue()));
@@ -215,13 +248,21 @@ final class Worker implements AutoCloseable {
     }
   }
 
+  private Row copy(Input input) {
+    var row = Row.copy(input.row());
+    for (int i = 0; i < row.getArity(); i++)
+      if (row.getField(i) instanceof byte[] bytes) row.setField(i, bytes.clone());
+    return row;
+  }
+
   private void step(Progress position, List<Input> pending) throws Exception {
     int first = events.size();
     long time = position.commit();
     for (var input : pending) {
       var out = outputs.get(plan.inputs.get(input.name()));
       long copies = input.diff() < 0 ? Math.negateExact(input.diff()) : input.diff();
-      for (long i = 0; i < copies; i++) out.collect(new StreamRecord<>(input.row()));
+      for (long i = 0; i < copies; i++)
+        out.collect(new StreamRecord<>(i == copies - 1 ? input.row() : copy(input)));
     }
     boolean split = position.total() > position.size();
     if (split) {
@@ -244,7 +285,7 @@ final class Worker implements AutoCloseable {
     for (var stage : stages.values()) stage.saveTimers(events);
     for (int i = first; i < events.size(); i++) {
       var event = events.get(i);
-      groupBytes += 96L + event.key().length() + event.val().length();
+      groupBytes += event.estimate();
       events.set(i, event.timed(time));
     }
   }
@@ -271,18 +312,48 @@ final class Worker implements AutoCloseable {
     }
   }
 
-  private void commit(Host host, long time) throws Exception {
+  private void submit(Host host, long time) throws Exception {
     cache.queries.check();
-    long committed = host.commit(cache.queries.at, time, events);
-    if (committed != time)
-      throw new IllegalStateException("Expected commit at " + time + " but got " + committed);
-    for (var stage : stages.values()) stage.committed();
+    acknowledge();
+    var batch = events;
+    long after = cache.queries.at;
+    events = new ArrayList<>();
     groupBytes = 0;
-    cache.committed(time);
-    events.clear();
+    cache.submitted();
+    for (var stage : stages.values()) stage.submitted();
+    submitted = time;
+    flight =
+        CompletableFuture.supplyAsync(
+            () -> {
+              try {
+                return host.commit(after, time, batch);
+              } catch (Exception e) {
+                throw new CompletionException(e);
+              }
+            },
+            writer);
+  }
+
+  private void acknowledge() throws Exception {
+    if (flight == null) return;
+    long committed;
+    try {
+      committed = flight.get();
+    } catch (ExecutionException e) {
+      if (e.getCause() instanceof Exception cause) throw cause;
+      if (e.getCause() instanceof Error error) throw error;
+      throw e;
+    }
+    if (committed != submitted)
+      throw new IllegalStateException("Expected commit at " + submitted + " but got " + committed);
+    flight = null;
+    for (var stage : stages.values()) stage.committed();
+    cache.committed(committed);
   }
 
   public void close() throws Exception {
+    writer.shutdown();
+    if (flight != null) flight.handle((r, e) -> null).join();
     try {
       for (var stage : stages.values()) stage.close();
     } finally {

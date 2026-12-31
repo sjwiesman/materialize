@@ -27,6 +27,9 @@ import org.apache.flink.util.function.ThrowingRunnable;
 
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class Stage implements AutoCloseable {
+  private static final int SLICE = 32768;
+  private final StateCache cache;
+  private int prefetched;
   private final RowBackend backend;
   private final String uid;
   private final StreamNode node;
@@ -34,13 +37,14 @@ final class Stage implements AutoCloseable {
   private final long[] marks;
   private GeneratorState generator;
   private final List<ThrowingRunnable<Exception>> queue = new ArrayList<>();
-  private final List<Object> keys = new ArrayList<>();
+  private final List<Bytes> keys = new ArrayList<>();
   private final long[] queuedMarks;
   private final Channels output;
 
   Stage(StreamNode node, LocalTask task, Channels output, StateRows old, StateCache cache)
       throws Exception {
     this.node = node;
+    this.cache = cache;
     this.output = output;
     uid = node.getTransformationUID();
     marks = new long[node.getInEdges().size()];
@@ -115,7 +119,7 @@ final class Stage implements AutoCloseable {
     else ((TwoInputStreamOperator) operator).processWatermark2(next);
   }
 
-  Channels.Target channel(int index, Set<Stage> ready) {
+  Channels.Target channel(int index, Set<Stage> ready, boolean owned) {
     int port = port(index);
     TypeSerializer serializer = node.getTypeSerializersIn()[port - 1];
     ThrowingConsumer<StreamRecord<Object>, Exception> process =
@@ -125,19 +129,33 @@ final class Stage implements AutoCloseable {
                 ? RecordProcessorUtils.getRecordProcessor1((TwoInputStreamOperator) operator)
                 : RecordProcessorUtils.getRecordProcessor2((TwoInputStreamOperator) operator);
     var selectors = node.getStatePartitioners();
+    boolean immutable =
+        node.getStateKeySerializer() != null && node.getStateKeySerializer().isImmutableType();
     org.apache.flink.api.java.functions.KeySelector selector =
         selectors == null || selectors.length < port ? null : selectors[port - 1];
     return new Channels.Target() {
       public void record(StreamRecord<?> record) throws Exception {
-        StreamRecord copy = ((StreamRecord) record).copy(serializer.copy(record.getValue()));
-        if (selector != null) {
-          keys.add(selector.getKey(copy.getValue()));
+        StreamRecord copy =
+            owned ? record : ((StreamRecord) record).copy(serializer.copy(record.getValue()));
+        if (node.getStateKeySerializer() != null) {
+          Object key = selector == null ? null : selector.getKey(copy.getValue());
+          Bytes bytes = backend.prepare(key);
+          keys.add(bytes);
           ready.add(Stage.this);
+          if (immutable && bytes != null) {
+            queue.add(
+                () -> {
+                  backend.hint(key, bytes);
+                  process.accept(copy);
+                });
+            return;
+          }
         }
         queue.add(() -> process.accept(copy));
       }
 
       public void watermark(Watermark mark) throws Exception {
+        if (node.getStateKeySerializer() != null) keys.add(null);
         ready.add(Stage.this);
         queuedMarks[index] = Math.max(queuedMarks[index], mark.getTimestamp());
         queue.add(() -> advance(index, mark));
@@ -156,19 +174,36 @@ final class Stage implements AutoCloseable {
   void prefetchTimers(long time, Set<Queries.Key> wanted) {
     var due = new ArrayList<Object>();
     backend.due(false, time, due, operator);
-    backend.prefetch(due, wanted);
+    backend.prefetchTimers(due, wanted);
   }
 
   void prefetch(Set<Queries.Key> wanted) {
     long watermark = Arrays.stream(queuedMarks).min().orElseThrow();
-    if (watermark > Arrays.stream(marks).min().orElseThrow())
-      backend.due(true, watermark, keys, operator);
-    backend.prefetch(keys, wanted);
-    keys.clear();
+    if (watermark > Arrays.stream(marks).min().orElseThrow()) {
+      var due = new ArrayList<Object>();
+      backend.due(true, watermark, due, operator);
+      backend.prefetchTimers(due, wanted);
+    }
+    int end = Math.min(keys.size(), SLICE);
+    backend.prefetch(keys.subList(prefetched, end), wanted);
+    prefetched = end;
   }
 
   void run(LocalTask task, long time, boolean tick, boolean prepare) throws Exception {
-    for (var input : queue) input.run();
+    for (int start = 0; start < queue.size(); start += SLICE) {
+      int end = Math.min(start + SLICE, queue.size());
+      Runnable fetch = null;
+      if (end < keys.size()) {
+        var wanted = new LinkedHashSet<Queries.Key>(SLICE * 4 / 3 + 1);
+        backend.prefetch(keys.subList(end, Math.min(end + SLICE, keys.size())), wanted);
+        fetch = cache.readAhead(wanted);
+      }
+      for (int i = start; i < end; i++) queue.get(i).run();
+      if (fetch != null) fetch.run();
+    }
+    backend.hint(null, null);
+    keys.clear();
+    prefetched = 0;
     queue.clear();
     if (tick) task.clock.advance(task.clock.absoluteTimeMillis());
     task.drain();
@@ -188,6 +223,10 @@ final class Stage implements AutoCloseable {
     rows.put(uid, "watermarks", buf.array());
     if (generator != null) generator.save(rows);
     backend.save(rows);
+  }
+
+  void submitted() {
+    backend.submitted();
   }
 
   void committed() {

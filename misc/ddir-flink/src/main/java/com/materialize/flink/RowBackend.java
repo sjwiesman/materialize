@@ -34,7 +34,6 @@ final class RowBackend implements StateBackend {
   private final StateCache cache;
 
   void finishRestore() {
-
     old = null;
   }
 
@@ -82,6 +81,7 @@ final class RowBackend implements StateBackend {
                     (InternalKeyContext) backend.getKeyContext(),
                     (RegisteredKeyValueStateBackendMetaInfo) args[1],
                     (TypeSerializer) serializer,
+                    this,
                     cache,
                     uid,
                     true)));
@@ -111,6 +111,7 @@ final class RowBackend implements StateBackend {
                   (InternalKeyContext) backend.getKeyContext(),
                   (RegisteredKeyValueStateBackendMetaInfo) info,
                   (TypeSerializer) serializer,
+                  this,
                   cache,
                   uid,
                   false));
@@ -154,14 +155,33 @@ final class RowBackend implements StateBackend {
         });
   }
 
-  void prefetch(Collection<Object> keys, Set<Queries.Key> wanted) {
-    if (keys.isEmpty() || tables.isEmpty()) return;
-    var remote = tables.values().stream().filter(t -> !t.fullyCached()).toList();
-    if (remote.isEmpty()) return;
+  private Object currentKey;
+  private Bytes currentBytes;
 
-    for (Object key : keys) {
-      Bytes bytes = new Bytes(StateCache.encode(keySerializer, key, false));
-      for (var table : remote) {
+  void hint(Object key, Bytes bytes) {
+    currentKey = key;
+    currentBytes = bytes;
+  }
+
+  Bytes keyBytes(Object key) {
+    if (key == currentKey && currentBytes != null) return currentBytes;
+    return new Bytes(StateCache.encode(keySerializer, key, false));
+  }
+
+  Bytes prepare(Object key) {
+    return key == null || tables.isEmpty() ? null : keyBytes(key);
+  }
+
+  void prefetchTimers(Collection<Object> keys, Set<Queries.Key> wanted) {
+    if (!keys.isEmpty()) prefetch(keys.stream().map(this::prepare).toList(), wanted);
+  }
+
+  void prefetch(Collection<Bytes> keys, Set<Queries.Key> wanted) {
+    if (keys.isEmpty()) return;
+    for (var table : tables.values()) {
+      if (table.fullyCached()) continue;
+      for (Bytes bytes : keys) {
+        if (bytes == null) continue;
         var id = table.address(bytes);
         if (table.mightExist(id)) wanted.add(id);
       }
@@ -193,8 +213,13 @@ final class RowBackend implements StateBackend {
     operators.save(rows);
   }
 
+  void submitted() {
+    tables.values().forEach(RowTable::submitted);
+    timers.values().forEach(w -> ((TimerQueue<?>) w.getPriorityQueue()).submitted());
+  }
+
   void committed() {
-    tables.values().forEach(RowTable::finish);
+    tables.values().forEach(RowTable::acknowledge);
     timers.values().forEach(w -> ((TimerQueue<?>) w.getPriorityQueue()).committed());
   }
 

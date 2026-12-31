@@ -29,6 +29,17 @@ class FakeHost implements Host {
   private final Map<String, Map<Bytes, Event>> timers = new TreeMap<>();
   private final Set<Event> meta = new LinkedHashSet<>();
   private final Map<String, Map<Bytes, Event>> state = new LinkedHashMap<>();
+  private long previous = -1;
+  private final Map<String, Map<Bytes, Event>> prior = new HashMap<>();
+  private final Map<String, Map<Bytes, Event>> priorTimers = new TreeMap<>();
+  private Set<Event> priorMeta;
+
+  private Map<Bytes, Event> group(String key, long at) {
+    return at == previous && prior.containsKey(key)
+        ? prior.get(key)
+        : state.getOrDefault(key, Map.of());
+  }
+
   int queries, keys, rows, keyedRows, writes;
   final Map<String, Integer> calls = new HashMap<>();
 
@@ -51,52 +62,53 @@ class FakeHost implements Host {
     return new Found(e.key(), e.val(), e.diff());
   }
 
-  public List<Found> query(Query query) throws HttpHost.Retry {
-    assertEquals(last, query.at());
+  public synchronized List<Found> query(Query query) throws HttpHost.Retry {
+    assertTrue(query.at() == last || query.at() == previous);
+    boolean old = query.at() == previous;
+    var timers = old ? priorTimers : this.timers;
     queries++;
-    var params = query.params().getOrDefault("wanted", List.of());
+    var params = query.keys();
     if (!query.program().equals(Queries.TIMERS)) keys += params.size();
     calls.merge(query.program(), 1, Integer::sum);
     var result = new ArrayList<Found>();
     switch (query.program()) {
       case Queries.BUCKETS, Queries.TIMERS -> {
-        assertEquals("flink_timer", query.inputs().get("index"));
+        assertEquals("flink_timer", query.index());
         if (query.program().equals(Queries.BUCKETS))
           timers.keySet().forEach(k -> result.add(new Found(k, "tuple()", 1)));
         else
-          for (var pair : params)
+          for (var key : params)
             timers
-                .getOrDefault(pair.get(0), Map.of())
+                .getOrDefault(key, Map.of())
                 .keySet()
-                .forEach(sub -> result.add(new Found(pair.get(0), Ddir.bytes(sub.data), 1)));
+                .forEach(sub -> result.add(new Found(key, Ddir.bytes(sub.data), 1)));
       }
       case Queries.META -> {
-        assertEquals("flink_meta", query.inputs().get("index"));
-        meta.forEach(e -> result.add(found(e)));
+        assertEquals("flink_meta", query.index());
+        (old ? priorMeta : meta).forEach(e -> result.add(found(e)));
       }
       case Queries.PREFETCH, Queries.KEY -> {
-        assertEquals("flink_state", query.inputs().get("index"));
+        assertEquals("flink_state", query.index());
         int max = query.program().equals(Queries.KEY) ? Integer.MAX_VALUE : 257;
-        for (var pair : params)
-          state.getOrDefault(pair.get(0), Map.of()).values().stream()
-              .limit(max)
-              .forEach(e -> result.add(found(e)));
+        for (var key : params)
+          group(key, query.at()).values().stream().limit(max).forEach(e -> result.add(found(e)));
       }
       case Queries.ENTRY -> {
-        assertEquals("flink_entry", query.inputs().get("index"));
-        for (var pair : params) {
-          String key = pair.get(0);
+        assertEquals("flink_entry", query.index());
+        for (var key : params) {
           var row = Queries.parse(new Found(key, "list()", 1), Queries.ENTRY);
-          var event = state.getOrDefault(row.key().tuple(), Map.of()).get(row.sub());
-          if (event != null)
+          var event = group(row.key().tuple(), query.at()).get(row.sub());
+          if (event != null && !event.input().equals("state"))
             result.add(
                 new Found(key, Ddir.bytes(Queries.parse(found(event), Queries.KEY).value()), 1));
         }
       }
       case Queries.SCAN -> {
-        assertEquals("flink_state", query.inputs().get("index"));
-        var wanted = params.get(0).get(0);
-        state.forEach(
+        assertEquals("flink_state", query.index());
+        var wanted = params.get(0);
+        var view = new LinkedHashMap<>(state);
+        if (old) view.putAll(prior);
+        view.forEach(
             (key, group) -> {
               if (key.startsWith(wanted.substring(0, wanted.length() - 1) + ","))
                 group.values().forEach(e -> result.add(found(e)));
@@ -105,7 +117,7 @@ class FakeHost implements Host {
       default -> throw new AssertionError(query.program());
     }
     rows += result.size();
-    if (query.inputs().get("index").equals("flink_state") || query.program().equals(Queries.ENTRY))
+    if (query.index().equals("flink_state") || query.program().equals(Queries.ENTRY))
       keyedRows += result.size();
     return result;
   }
@@ -115,7 +127,7 @@ class FakeHost implements Host {
   }
 
   int partSize = 10000;
-  boolean group;
+  boolean group, pipeline;
   int commits;
   final List<Event> history = new ArrayList<>();
   int snapshots;
@@ -147,6 +159,10 @@ class FakeHost implements Host {
     }
     var it = lines.iterator();
     return new Cursor() {
+      public void awaitInputOr(java.util.concurrent.CompletableFuture<?> commit) throws Exception {
+        if (!pipeline || !it.hasNext()) Cursor.super.awaitInputOr(commit);
+      }
+
       public boolean ready() {
         return group && it.hasNext();
       }
@@ -167,20 +183,27 @@ class FakeHost implements Host {
     };
   }
 
-  public long commit(long after, long at, List<Event> events) {
+  public synchronized long commit(long after, long at, List<Event> events) {
     if (last != after) throw new IllegalStateException("409 after");
     assertTrue(at > last);
     if (failure == Failure.BEFORE) throw new Crash();
+    previous = last;
+    prior.clear();
+    priorMeta = new LinkedHashSet<>(meta);
+    priorTimers.clear();
+    timers.forEach((k, v) -> priorTimers.put(k, new TreeMap<>(v)));
     var nextMeta = new LinkedHashSet<>(meta);
     var updates = new HashMap<String, Map<Bytes, Event>>();
     var emitted = new ArrayList<Event>();
     for (var e : events) {
-      assertTrue(e.at() != null && e.at() > last && e.at() <= at);
-      var positive = new Event(e.input(), e.key(), e.val(), 1);
+      assertTrue(e.at() > last && e.at() <= at);
+      var positive = new Event(e.input(), e.sink(), e.state(), 1, 0);
       if (e.input().equals("meta")) {
         if (e.diff() == 1) assertTrue(nextMeta.add(positive));
         else assertTrue(nextMeta.remove(positive));
-      } else if (e.input().equals("state") || e.input().equals("timer")) {
+      } else if (e.input().equals("state")
+          || e.input().equals("entry")
+          || e.input().equals("timer")) {
         writes++;
         Bytes sub = Queries.parse(found(positive), Queries.KEY).sub();
         var group =
@@ -192,7 +215,8 @@ class FakeHost implements Host {
     }
     for (var e : events)
       if (e.input().equals("timer")) {
-        var row = Queries.parse(found(new Event(e.input(), e.key(), e.val(), 1)), Queries.KEY);
+        var row =
+            Queries.parse(found(new Event(e.input(), e.sink(), e.state(), 1, 0)), Queries.KEY);
         var key =
             new Queries.Key(row.key().uid(), row.key().name(), new Bytes(row.value())).tuple();
         var bucket = timers.computeIfAbsent(key, k -> new TreeMap<>());
@@ -202,6 +226,7 @@ class FakeHost implements Host {
       }
     updates.forEach(
         (key, group) -> {
+          prior.put(key, state.getOrDefault(key, Map.of()));
           if (group.isEmpty()) state.remove(key);
           else state.put(key, group);
         });

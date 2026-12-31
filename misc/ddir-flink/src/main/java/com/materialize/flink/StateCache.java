@@ -19,11 +19,14 @@ import org.apache.flink.core.memory.*;
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class StateCache {
   private final LinkedHashMap<Key, Bucket> cache = new LinkedHashMap<>(16, .75f, true);
+  final Set<Prefix> entries = new HashSet<>();
   private final Set<Prefix> fresh = new HashSet<>();
   private final Set<Prefix> evicted = new HashSet<>();
   private Evictions filter;
   private final List<Cell> touched = new ArrayList<>();
-  private final Set<Cell> removed = new HashSet<>();
+  private Set<Cell> removed = new HashSet<>();
+  private Set<Cell> submittedRemovals = Set.of();
+  private long generation = 1;
   final Queries queries;
   private final long capacity;
   private long bytes;
@@ -46,32 +49,46 @@ final class StateCache {
   }
 
   void prefetch(Collection<Key> keys) {
-    var missing = new ArrayList<Key>();
+    readAhead(keys).run();
+  }
+
+  Runnable readAhead(Collection<Key> keys) {
+    var missing = new ArrayList<Key>(keys.size());
     for (var key : keys) if (cache.get(key) == null) missing.add(key);
-    for (int i = 0; i < missing.size(); i += 2048) {
-      var batch = missing.subList(i, Math.min(i + 2048, missing.size()));
-      for (var key : batch) bucket(key, true);
-      for (var row : queries.read(PREFETCH, batch.stream().map(Key::tuple).toList())) {
-        Bucket b = cache.get(row.key());
-        b.load(row);
-        if (b.cells().size() == 257) b.complete = false;
-      }
+    var pending = new ArrayDeque<Runnable>();
+    int size = missing.stream().anyMatch(k -> entries.contains(k.label())) ? 1024 : 8192;
+    for (int i = 0; i < missing.size(); i += size) {
+      if (pending.size() == PARALLELISM) pending.removeFirst().run();
+      var batch = missing.subList(i, Math.min(i + size, missing.size()));
+      var rows = queries.prefetch(batch);
+      pending.add(
+          () -> {
+            var found = rows.join();
+            // A running slice can reach one of these keys before its prefetch returns.
+            for (var key : batch) bucket(key, true);
+            for (var row : found) {
+              Bucket bucket = cache.get(row.key());
+              bucket.load(row);
+              if (bucket.cells().size() == 257) bucket.complete = false;
+            }
+          });
     }
+    return () -> pending.forEach(Runnable::run);
   }
 
   Bucket bucket(Key key, boolean empty) {
-    var bucket = cache.get(key);
-    if (bucket == null) {
-      bucket = new Bucket(key);
-      cache.put(key, bucket);
-      bytes += bucket.weight;
-      if (!empty) {
-        var rows = queries.read(PREFETCH, List.of(key.tuple()));
-        rows.forEach(bucket::load);
-        bucket.complete = rows.size() < 257;
-      }
-    }
-    return bucket;
+    return cache.computeIfAbsent(
+        key,
+        k -> {
+          var created = new Bucket(k);
+          bytes += created.weight;
+          if (!empty) {
+            var rows = queries.read(PREFETCH, List.of(key.tuple()));
+            rows.forEach(created::load);
+            created.complete = rows.size() < 257;
+          }
+          return created;
+        });
   }
 
   void save(List<Host.Event> events) {
@@ -79,18 +96,25 @@ final class StateCache {
     touched.clear();
   }
 
+  void submitted() {
+    submittedRemovals = removed;
+    removed = new HashSet<>();
+    generation++;
+  }
+
   void committed(long time) {
     // Retain tombstones until reads at the old position can no longer refill them.
-    for (var cell : removed)
-      if (!cell.present) {
+    for (var cell : submittedRemovals)
+      if (!cell.present && !removed.contains(cell)) {
         cell.bucket.remove(cell.sub);
         cell.bucket.adjust(-128L - cell.sub.data.length);
       }
-    removed.clear();
+    submittedRemovals = Set.of();
     queries.at = time;
     var it = cache.values().iterator();
     while (bytes > capacity && it.hasNext()) {
       var bucket = it.next();
+      if (bucket.pin == generation) continue;
       if (fresh.contains(bucket.key.label()) && !bucket.cells().isEmpty()) {
         evicted.add(bucket.key.label());
         if (filter == null) filter = new Evictions();
@@ -138,6 +162,14 @@ final class StateCache {
           rows = null;
         }
       }
+    }
+
+    private long pin;
+
+    boolean pin() {
+      if (pin == generation) return false;
+      pin = generation;
+      return true;
     }
 
     boolean complete = true;
@@ -218,8 +250,9 @@ final class StateCache {
     void save(List<Host.Event> events) {
       byte[] next = present ? encode(serializer, value, nullable) : null;
       if (!Arrays.equals(before, next)) {
-        if (before != null) events.add(new Row(bucket.key, sub, before).event("state", -1));
-        if (next != null) events.add(new Row(bucket.key, sub, next).event("state", 1));
+        String input = entries.contains(bucket.key.label()) ? "entry" : "state";
+        if (before != null) events.add(new Row(bucket.key, sub, before).event(input, -1));
+        if (next != null) events.add(new Row(bucket.key, sub, next).event(input, 1));
       }
       if (before != null) bucket.adjust(-before.length);
       if (next != null) bucket.adjust(next.length);

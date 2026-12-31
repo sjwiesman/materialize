@@ -10,8 +10,9 @@
 package com.materialize.flink;
 
 import java.util.*;
+import java.util.concurrent.*;
 
-final class Queries {
+final class Queries implements AutoCloseable {
   private static final String INDEX =
       "input index : ((List(int), List(int), List(int)), (List(int), List(int))); ";
   static final String META = INDEX + "output found = index;";
@@ -65,7 +66,31 @@ final class Queries {
 
   private final Host host;
   long at;
-  private Exception failure;
+  private volatile Exception failure;
+  static final int PARALLELISM = 6;
+  private final ExecutorService readers =
+      Executors.newFixedThreadPool(
+          PARALLELISM,
+          r -> {
+            var thread = new Thread(r, "ddir-read");
+            thread.setDaemon(true);
+            return thread;
+          });
+
+  public void close() {
+    readers.shutdownNow();
+  }
+
+  CompletableFuture<List<Row>> prefetch(List<Key> keys) {
+    long base = at;
+    return CompletableFuture.supplyAsync(
+        () -> {
+          var wanted = new ArrayList<String>(keys.size());
+          for (var key : keys) wanted.add(key.tuple());
+          return read(PREFETCH, wanted, base);
+        },
+        readers);
+  }
 
   void check() throws Exception {
     // An operator can catch a state access failure. Never commit that partial step.
@@ -78,6 +103,10 @@ final class Queries {
   }
 
   List<Row> read(String program, List<String> keys) {
+    return read(program, keys, at);
+  }
+
+  private List<Row> read(String program, List<String> keys, long at) {
     String index =
         switch (program) {
           case META -> "flink_meta";
@@ -85,13 +114,7 @@ final class Queries {
           case ENTRY -> "flink_entry";
           default -> "flink_state";
         };
-    var wanted = keys.stream().map(k -> List.of(k, "tuple()")).toList();
-    var query =
-        new Host.Query(
-            program,
-            Map.of("index", index),
-            keys.isEmpty() ? Map.of() : Map.of("wanted", wanted),
-            at);
+    var query = new Host.Query(program, index, keys, at);
     try {
       var rows = new ArrayList<Row>();
       for (var row : host.query(query)) rows.add(parse(row, program));
@@ -134,7 +157,7 @@ final class Queries {
     }
 
     String tuple() {
-      return fields() + ")";
+      return Ddir.tuple(prefix(), bytes());
     }
 
     String entry(Bytes sub) {
@@ -144,8 +167,18 @@ final class Queries {
 
   record Row(Key key, Bytes sub, byte[] value) {
     Host.Event event(String input, int diff) {
-      String pair = "tuple(" + Ddir.bytes(sub.data) + "," + Ddir.bytes(value) + ")";
-      return new Host.Event(input, key.tuple(), pair, diff);
+      return new Host.Event(input, null, this, diff, 0);
+    }
+
+    public boolean equals(Object other) {
+      return other instanceof Row r
+          && key.equals(r.key)
+          && sub.equals(r.sub)
+          && Arrays.equals(value, r.value);
+    }
+
+    public int hashCode() {
+      return Objects.hash(key, sub, Arrays.hashCode(value));
     }
   }
 

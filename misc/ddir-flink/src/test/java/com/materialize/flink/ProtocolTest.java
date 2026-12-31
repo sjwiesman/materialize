@@ -23,7 +23,13 @@ public class ProtocolTest {
   public void wireFormat() throws Exception {
     var mapper = new ObjectMapper();
     var plan = Runner.capture(WindowSums.class.getName());
-    var manifest = mapper.readTree(mapper.writeValueAsBytes(plan.manifest("derived")));
+    var manifest = mapper.readTree(mapper.writeValueAsBytes(plan.manifest("derived", true)));
+    assertTrue(
+        mapper
+            .valueToTree(plan.manifest("derived", false))
+            .at("/outputs/derived/flink_state")
+            .isMissingNode());
+    assertEquals("keep", manifest.at("/events/entry").asText());
     assertEquals("events", manifest.get("clock").asText());
     assertEquals("append", manifest.at("/events/running").asText());
     assertEquals("keep", manifest.at("/events/state").asText());
@@ -47,6 +53,19 @@ public class ProtocolTest {
             .event("state", 1);
     assertEquals("tuple(list(117,105,100),list(118),list(255))", event.key());
     assertEquals("tuple(list(1),list(0,2))", event.val());
+    var http = new HttpHost("http://localhost", "token");
+    for (var keys : List.of(List.<String>of(), List.of(event.key(), event.key()))) {
+      var query = new Host.Query(Queries.PREFETCH, "flink_state", keys, 41);
+      var body = mapper.readTree(http.encode(query));
+      assertEquals(41, body.get("at").asLong());
+      assertEquals(query.program(), body.get("program").asText());
+      assertEquals(query.index(), body.at("/inputs/index").asText());
+      if (keys.isEmpty()) assertTrue(body.get("params").isEmpty());
+      else
+        assertEquals(
+            mapper.valueToTree(keys.stream().map(k -> List.of(k, "tuple()")).toList()),
+            body.at("/params/wanted"));
+    }
     var answer =
         mapper.readTree(
             mapper.writeValueAsBytes(
@@ -55,8 +74,12 @@ public class ProtocolTest {
                     41,
                     "outputs",
                     Map.of("found", List.of(List.of(event.key(), event.val(), event.diff()))))));
-    assertThrows(IllegalStateException.class, () -> HttpHost.decode(answer, 42));
-    var row = Queries.parse(HttpHost.decode(answer, 41).get(0), Queries.KEY);
+    assertThrows(
+        IllegalStateException.class,
+        () -> HttpHost.decode(mapper, mapper.writeValueAsBytes(answer), 42));
+    var row =
+        Queries.parse(
+            HttpHost.decode(mapper, mapper.writeValueAsBytes(answer), 41).get(0), Queries.KEY);
     assertEquals(event, row.event("state", 1));
   }
 

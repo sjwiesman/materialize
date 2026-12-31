@@ -75,6 +75,24 @@ public class RecoveryTest {
   }
 
   @Test
+  public void repeatedRowIsOwnedByOneChunk() throws Exception {
+    var env = environment();
+    WindowSums.source("events").stream(env)
+        .map(
+            row -> {
+              var id = row.getField(0);
+              row.setField(0, 99L);
+              return Row.of(id);
+            },
+            ONE)
+        .sinkTo(OUT);
+    var host = new FakeHost();
+    host.cuts.add(new Host.Cut(1001L, Map.of("events", List.of(change(7, 1, 5)))));
+    Worker.run(new Plan(env.getStreamGraph()), OPTIONS, host, 2);
+    assertEquals(Collections.nCopies(5, "+I[7]"), host.values(OUT));
+  }
+
+  @Test
   public void periodicMarksWaitForLastChunk() throws Exception {
     var plan = Runner.capture(WindowSums.class.getName());
     for (var options : CACHES) {
@@ -344,7 +362,18 @@ public class RecoveryTest {
   @Test
   public void streamingCommit() throws Exception {
     var json = new ObjectMapper();
-    var events = Collections.nCopies(3000, new Host.Event("out", "tuple(1)", "tuple()", 1, 45L));
+    var event =
+        Ddir.event(new MzSink("quoted\"λ", new Column("n", "bigint")), Row.of(Long.MIN_VALUE))
+            .timed(45);
+    var state =
+        new Queries.Row(
+                new Queries.Key("λ", "s", Bytes.EMPTY),
+                Bytes.EMPTY,
+                new byte[] {0, 9, 10, 99, 100, -1})
+            .event("entry", -1)
+            .timed(44);
+    var events = new ArrayList<>(Collections.nCopies(3000, event));
+    events.add(state);
     var bytes = new ByteArrayOutputStream();
     int parts = 0;
     for (var chunk : new CommitBody(json, 42, 45, events)) {
@@ -352,9 +381,19 @@ public class RecoveryTest {
       parts++;
     }
     assertTrue(parts > 1);
-    assertEquals(
-        json.valueToTree(Map.of("after", 42, "at", 45, "events", events)).toString().length(),
-        bytes.size());
-    assertEquals(3000, json.readTree(bytes.toByteArray()).get("events").size());
+    var body = json.readTree(bytes.toByteArray());
+    assertEquals(42, body.get("hold").longValue());
+    assertEquals(42, body.get("after").longValue());
+    assertEquals(45, body.get("at").longValue());
+    assertEquals(events.size(), body.get("events").size());
+    for (int i = 0; i < events.size(); i++) {
+      var actual = body.get("events").get(i);
+      var expected = events.get(i);
+      assertEquals(expected.input(), actual.get("input").asText());
+      assertEquals(expected.key(), actual.get("key").asText());
+      assertEquals(expected.val(), actual.path("val").asText("tuple()"));
+      assertEquals(expected.diff(), actual.path("diff").asLong(1));
+      assertEquals(expected.at(), actual.path("at").asLong(body.get("at").longValue()));
+    }
   }
 }

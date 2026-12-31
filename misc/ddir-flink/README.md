@@ -46,38 +46,52 @@ operators, including the consumer of a union. Keep channel order stable across
 upgrades. Keep all mutable application state in Flink managed state. Use
 stateless timestamp assigners and bounded, monotonic or serializable watermark
 generators. Async state uses Flink's synchronous adapter. The worker runs
-stages in topological order. Each stage consumes copied records and watermarks
+stages in topological order. Each stage consumes records and watermarks
 in arrival order and takes the minimum watermark across its input channels.
 Key selectors must be pure because prefetch also calls them.
 
 ## Program and recovery
 
-Use a fresh runtime. The permanent manifest requires three Keep inputs.
+Use a fresh runtime. The permanent manifest requires four Keep inputs.
 Older manifests and job rows cannot be upgraded in place.
 
 ```
 input state : ((List(int), List(int), List(int)), (List(int), List(int)));
+input entry : ((List(int), List(int), List(int)), (List(int), List(int)));
 input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
 input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
-output flink_state = state + meta + timer;
+output flink_state = state + entry + timer;
 output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
-output flink_entry = state + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+output flink_entry = entry + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
 output flink_meta = meta;
 ```
 
-The runtime indexes all four outputs. Inspect state in SQL through
-`flink_state(operator, name, key, subkey, value)`. A map entry has its
-own row. Timer rows store the serialized timer as the subkey and its
-one-second bucket as the value. Each job sink is an Append output.
+The event log holds durable state. All four program outputs are query
+indexes. Only job sinks (Append) get SQL tables by default. Pass
+`--state-table` on installation and every restart to also publish
+`flink_state(operator, name, key, subkey, value)` for SQL inspection.
+
+Single values in the void namespace use `state`. Maps and namespaced
+state use `entry`, with a row per subkey. Timer rows store the serialized
+timer as the subkey and its one-second bucket as the value. Progress,
+serializers, watermarks and operator state live in `meta`.
 
 Each advancing live cut runs with its own clock, timers and watermarks.
 Processing time and TTL use `upper - 1`. Already waiting cuts can share
-one atomic commit. Events retain each step's time. The worker reads at
-the previous commit, including local changes over that base, until the
-host acknowledges the last step. A lost reply or competing commit drops
-the in-memory execution and recovers from durable progress. A 410 on
-the input stream is fatal. State queries retry 425 for up to two minutes.
-A 410 or 429 on a query restarts the worker.
+one atomic commit. Events retain each step's time.
+
+One background writer commits a group while the worker executes the next.
+Each commit sets `after` and `hold` to the previous acknowledged time L.
+The worker reads at L and overlays both groups' changes, including deletions.
+It advances L between steps and waits for success before sending another
+commit. If input is idle it processes the reply immediately. Snapshot
+chunks wait for acknowledgement individually.
+
+A lost reply or competing commit discards both groups in memory. Recovery
+starts at durable progress. The host holds L for 60 seconds or until the
+next hold. Expired reads and holds restart the worker. State queries retry
+425 for up to two minutes and restart on 429. A 410 on the input stream
+is fatal.
 
 Keep `--job` and the installed manifest stable. Incompatible serializers
 and migrations fail recovery. `--allow-removed` leaves missing operators'
@@ -112,14 +126,19 @@ and accumulates until its cut can advance beyond the last commit.
   behind a commit. Reading it again after a partial commit could lose
   the beginning. The reader can also have one more cut in flight.
 * Groups flush at 64 steps, 50,000 input records or about 8 MiB of event
-  data, checked between steps. Allow space for a whole step, its queues
-  and its changed state. Snapshot chunk size grows above 3.2 million rows.
+  data, checked between steps. Allow space for a whole step, its queues,
+  the pending commit and changed state from both groups. Snapshot chunk
+  size grows above 3.2 million rows.
 * `--cache-mb` sets an approximate shared keyed-state budget in MiB
-  (default 256). Eviction follows successful commits. Zero evicts all
-  buckets. A separate 2 MiB Bloom filter can reject misses after eviction
+  (default 256). Eviction follows successful commits. Zero evicts every
+  bucket once its last use is acknowledged. A separate 2 MiB Bloom filter can reject misses after eviction
   for states created in this execution. Recovered states always consult
   the host on a miss.
-* Prefetch stops at 257 rows per state and key. Larger groups use point
+* Stages read ahead one slice of 32,768 queued records while processing
+  the current slice. Slices do not advance clocks or split commits.
+  Up to six prefetches run concurrently, with up to 8,192 keys each
+  (1,024 if the batch includes maps or namespaced state).
+  Prefetch stops at 257 rows per state and key. Larger groups use point
   reads for missing entries. Iteration, clear and checking an uncertain
   empty map can load a whole group. `applyToKeyedState` and `getKeys` scan
   the requested state. TTL expires on access. Incremental cleanup is disabled.

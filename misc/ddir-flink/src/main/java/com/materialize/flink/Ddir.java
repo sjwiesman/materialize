@@ -24,12 +24,21 @@ final class Ddir {
   }
 
   static String bytes(byte[] bytes) {
-    var out = new StringBuilder(6 + bytes.length * 4).append("list(");
+    return append(new StringBuilder(6 + 4 * bytes.length), bytes).toString();
+  }
+
+  static String tuple(String prefix, byte[] bytes) {
+    var out = new StringBuilder(prefix.length() + 8 + 4 * bytes.length);
+    return append(out.append(prefix).append(','), bytes).append(')').toString();
+  }
+
+  private static StringBuilder append(StringBuilder out, byte[] bytes) {
+    out.append("list(");
     for (int i = 0; i < bytes.length; i++) {
       if (i > 0) out.append(',');
       out.append(bytes[i] & 255);
     }
-    return out.append(')').toString();
+    return out.append(')');
   }
 
   static String string(String s) {
@@ -39,33 +48,37 @@ final class Ddir {
   static Host.Event event(MzSink sink, Row row) {
     if (row.getArity() != sink.columns.size())
       throw new IllegalArgumentException("Wrong arity for " + sink.name);
-    StringJoiner out = new StringJoiner(",", "tuple(", ")");
+    var out = new Wire(128);
+    out.ascii("tuple(");
     for (int i = 0; i < row.getArity(); i++) {
+      if (i > 0) out.write(',');
       Column column = sink.columns.get(i);
       Object value =
           row.getFieldNames(false) == null ? row.getField(i) : row.getField(column.name());
       if (value == null) {
-        out.add("inject(0,tuple())");
+        out.ascii("inject(0,tuple())");
         continue;
       }
-      String encoded =
-          switch (column.type()) {
-            case "text" -> string((String) value);
-            case "bytea" -> bytes((byte[]) value);
-            case "boolean" -> (boolean) value ? "1" : "0";
-            case "integer" -> ((Integer) value).toString();
-            case "bigint" -> ((Long) value).toString();
-            case "double precision" -> ((Double) value).toString().replace("Infinity", "inf");
-            default -> throw new IllegalArgumentException(column.type());
-          };
-      out.add("inject(1," + encoded + ")");
+      out.ascii("inject(1,");
+      switch (column.type()) {
+        case "text" -> out.list(((String) value).getBytes(UTF_8));
+        case "bytea" -> out.list((byte[]) value);
+        case "boolean" -> out.write((boolean) value ? '1' : '0');
+        case "integer" -> out.number((Integer) value);
+        case "bigint" -> out.number((Long) value);
+        case "double precision" ->
+            out.ascii(((Double) value).toString().replace("Infinity", "inf"));
+        default -> throw new IllegalArgumentException(column.type());
+      }
+      out.write(')');
     }
+    out.write(')');
     long diff =
         switch (row.getKind()) {
           case DELETE, UPDATE_BEFORE -> -1;
           default -> 1;
         };
-    return new Host.Event(sink.name, out.toString(), "tuple()", diff);
+    return new Host.Event(sink.name, new Bytes(out.toByteArray()), null, diff, 0);
   }
 
   private boolean take(String token) {

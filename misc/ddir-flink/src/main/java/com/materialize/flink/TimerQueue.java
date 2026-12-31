@@ -42,6 +42,7 @@ final class TimerQueue<
   private static final int KNOWN = 65536;
   // Whether timers in unloaded buckets exist after the last step. A later step need not ask again.
   private final Map<T, Boolean> known = new HashMap<>();
+  private final Set<T> dirty = new HashSet<>();
   private final Set<T> unknown = new HashSet<>();
   private NavigableSet<Long> buckets = new TreeSet<>();
   private long through = Long.MIN_VALUE;
@@ -172,8 +173,13 @@ final class TimerQueue<
     collect(index * 2 + 1, time, keys);
   }
 
+  void submitted() {
+    dirty.clear();
+  }
+
   void committed() {
-    if (known.size() > KNOWN) known.clear();
+    // A read at the new base still needs the next group's unacknowledged intents.
+    if (known.size() > KNOWN) known.keySet().retainAll(dirty);
     if (through > cleaned) known.keySet().removeIf(timer -> bucket(timer) <= through);
     cleaned = through;
   }
@@ -218,6 +224,7 @@ final class TimerQueue<
     edits.forEach(
         (timer, present) -> {
           if (bucket(timer) > through) {
+            dirty.add(timer);
             known.put(timer, present);
             if (present) buckets.add(bucket(timer));
           }
