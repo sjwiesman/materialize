@@ -25,7 +25,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::live::{Live, Step};
 use crate::shard::{Upper, meet, passed, reached};
-use crate::value::{RowCodec, TextRow};
+use crate::value::{RowCodec, TextRow, plain_shapes};
 use crate::{HostError, program, shard, unpack_text};
 
 type Collections = BTreeMap<String, (Collection, RowCodec)>;
@@ -67,13 +67,15 @@ impl Reader {
                 Side::Outputs => &prepared.outputs,
             };
             let collections = collections.into_iter().map(|(name, collection)| {
-                let shapes = shapes
-                    .get(&name)
-                    .ok_or_else(|| anyhow!("the program has no {name}"))?;
                 let desc = &collection.desc;
-                let codec = match side {
-                    Side::Inputs => RowCodec::input(desc, manifest.inputs.get(&name), shapes)?,
-                    Side::Outputs => RowCodec::new(desc, shapes)?,
+                let columns = manifest.inputs.get(&name);
+                let append = manifest.events.get(&name) == Some(&Retention::Append);
+                let codec = match (side, shapes.get(&name)) {
+                    (Side::Inputs, Some(shapes)) => RowCodec::input(desc, columns, shapes)?,
+                    (Side::Inputs, None) => RowCodec::stream(desc, columns)?,
+                    (Side::Outputs, Some(shapes)) => RowCodec::new(desc, shapes)?,
+                    (Side::Outputs, None) if append => RowCodec::new(desc, &plain_shapes(desc)?)?,
+                    (Side::Outputs, None) => return Err(anyhow!("the program has no {name}")),
                 };
                 Ok((name, (collection, codec)))
             });

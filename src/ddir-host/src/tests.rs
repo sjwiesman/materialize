@@ -1686,3 +1686,215 @@ async fn queries_have_the_same_answers_together_as_alone() {
         assert_eq!(sorted(answer.unwrap()), alone[i], "query {i}");
     }
 }
+
+const KEPT: &str = "input state : (List(int), int); output kept = state;";
+
+/// Commits one row of state and some appended rows at each of `rounds` adjacent times, and starts
+/// again from compacted shards after each crash. Returns the history of the appended output.
+async fn append(crash: Option<Crash>) -> Vec<(String, u64, i64)> {
+    let client = client().await;
+    let words = collection(&[
+        ("word", SqlScalarType::String, true),
+        ("n", SqlScalarType::Int64, true),
+    ]);
+    let mut config = config(KEPT, &[]);
+    config.clock = Clock::Events;
+    config.events = BTreeMap::from([
+        ("state".into(), Retention::Keep),
+        ("words".into(), Retention::Append),
+    ]);
+    config.outputs = BTreeMap::from([
+        (
+            "kept".into(),
+            collection(&[
+                ("key", SqlScalarType::String, false),
+                ("n", SqlScalarType::Int64, false),
+            ]),
+        ),
+        ("words".into(), words.clone()),
+    ]);
+    hold(&client, words.shard, &CriticalReaderId::new()).await;
+    let event = |input: &str, key: String, val: String, diff| Event {
+        at: None,
+        input: input.into(),
+        key,
+        val,
+        diff,
+    };
+    let reader = CriticalReaderId::new();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    for round in 1..12u64 {
+        // Most rounds append the same row, whose events cancel in the log. Some append nothing.
+        let mut events = vec![event("state", "list(97)".into(), round.to_string(), 1)];
+        if round > 1 {
+            let old = (round - 1).to_string();
+            events.push(event("state", "list(97)".into(), old, -1));
+        }
+        for n in 0..round % 4 {
+            let word = if n == 1 {
+                "inject(0,tuple())"
+            } else {
+                "inject(1,list(98))"
+            };
+            let key = format!("tuple({word},inject(1,{n}))");
+            events.push(event("words", key, "tuple()".into(), 1));
+        }
+        host.crash = crash;
+        let committed = host.commit(events.clone(), round).await;
+        if let Some(crash) = crash {
+            match (committed, crash) {
+                // Several rounds are only in the log by the time of the restart.
+                (Ok(time), Crash::Behind(_)) => {
+                    host.complete(time).await.unwrap();
+                    if round % 4 != 3 {
+                        continue;
+                    }
+                }
+                (Ok(time), _) => {
+                    host.settle(time).await.expect_err("crash");
+                }
+                (Err(_), _) => (),
+            }
+            drop(host);
+            compact(&client, &config, &reader).await;
+            host = Host::start(&client, config.clone()).await.unwrap();
+            // A client learns this way whether its commit made it.
+            if host.committed().unwrap() < round {
+                assert!(matches!(crash, Crash::BeforeLog));
+                host.commit(events, round).await.unwrap();
+            }
+        }
+        host.settle(round).await.unwrap();
+        compact(&client, &config, &reader).await;
+    }
+    host.settle(11).await.unwrap();
+    history(&client, &words).await
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn appended_rows_survive_crashes() {
+    let expected = append(None).await;
+    let count: i64 = expected.iter().map(|(_, _, diff)| diff).sum();
+    assert_eq!(count, (1..12).map(|round| round % 4).sum::<i64>());
+    let mut crashes = vec![Crash::BeforeLog, Crash::AfterLog];
+    crashes.extend((0..1 << 3).map(Crash::Sinks));
+    crashes.extend((0..1 << 3).map(Crash::Behind));
+    for crash in crashes {
+        assert_eq!(append(Some(crash)).await, expected, "{crash:?}");
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn undeclared_collections_are_streams() {
+    let client = client().await;
+    let bids = collection(&[
+        ("id", SqlScalarType::Int64, false),
+        ("note", SqlScalarType::String, true),
+    ]);
+    let kept = collection(&[
+        ("key", SqlScalarType::String, false),
+        ("n", SqlScalarType::Int64, false),
+    ]);
+    let mut config = config(KEPT, &[("bids", &bids)]);
+    config.clock = Clock::Events;
+    config.events.insert("state".into(), Retention::Keep);
+    config.outputs.insert("kept".into(), kept);
+    let manifest = Manifest {
+        program: KEPT.into(),
+        events: config.events.clone(),
+        clock: Clock::Events,
+        ..Default::default()
+    };
+    let reader = changes::Reader::new(
+        client.clone(),
+        &manifest,
+        config.collections.clone(),
+        config.outputs.clone(),
+        config.log,
+        config.live.clone(),
+    )
+    .unwrap();
+
+    hold(&client, bids.shard, &CriticalReaderId::new()).await;
+    let row = |id, note: Datum<'_>| Row::pack_slice(&[Datum::Int64(id), note]);
+    let mut writer = shard::appender(&client, &bids).await.unwrap();
+    let rows = vec![
+        (row(1, Datum::Null), 1, 1),
+        (row(2, Datum::String("a")), 3, 1),
+    ];
+    writer.append(rows, Some(5)).await.unwrap();
+
+    // The stream stands still, and this does not wait for it.
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    host.commit(vec![], 7).await.unwrap();
+    host.settle(7).await.unwrap();
+
+    let names = ["bids".to_string()];
+    let mut follow = reader.follow(changes::Side::Inputs, &names, None);
+    let mut all = follow.await.unwrap();
+    let cut = all.next().await.unwrap().unwrap();
+    let keys = |cut: &mz_ddir_client::Cut| -> Vec<_> {
+        let changes = cut.changes.get("bids").into_iter().flatten();
+        changes.map(|c| (c.key.clone(), c.time)).collect()
+    };
+    assert_eq!(cut.upper, Some(5));
+    let first = "tuple(1,inject(0,tuple()))".to_string();
+    let second = "tuple(2,inject(1,list(97)))".to_string();
+    assert_eq!(keys(&cut), [(first, 4), (second.clone(), 4)]);
+
+    follow = reader.follow(changes::Side::Inputs, &names, Some(2));
+    let cut = follow.await.unwrap().next().await.unwrap().unwrap();
+    assert_eq!(keys(&cut), [(second, 3)]);
+}
+
+#[mz_ore::test]
+fn appends_must_be_outputs_of_their_own() {
+    let manifest = |events: &[(&str, Retention)], outputs: &[&str]| {
+        let columns = vec![
+            ("a".to_string(), "text".to_string()),
+            ("b".to_string(), "bigint".to_string()),
+        ];
+        let outputs = outputs
+            .iter()
+            .map(|name| (name.to_string(), columns.clone()));
+        Manifest {
+            program: KEPT.into(),
+            events: events.iter().map(|(n, r)| (n.to_string(), *r)).collect(),
+            outputs: BTreeMap::from([("s".into(), outputs.collect())]),
+            ..Default::default()
+        }
+    };
+    let state = ("state", Retention::Keep);
+    let words = ("words", Retention::Append);
+    let error = |manifest| check(&manifest, &BTreeMap::new()).unwrap_err().to_string();
+    let outputs = check(
+        &manifest(&[state, words], &["kept", "words"]),
+        &BTreeMap::new(),
+    );
+    assert!(
+        outputs.unwrap()["words"]
+            .desc
+            .iter_types()
+            .all(|t| t.nullable)
+    );
+    assert!(error(manifest(&[state, words], &["kept"])).contains("not an output"));
+    assert!(error(manifest(&[state], &["kept", "words"])).contains("no output words"));
+    let kept = ("kept", Retention::Append);
+    assert!(error(manifest(&[state, kept], &["kept"])).contains("both the program and events"));
+    let state = ("state", Retention::Append);
+    assert!(error(manifest(&[state], &["kept"])).contains("cannot be an output as well"));
+
+    let saved = program::prepare(UPSERT, None).unwrap().saved;
+    for name in ["", saved[0].name.as_str()] {
+        let mut manifest = manifest(&[(name, Retention::Append)], &["table", name]);
+        manifest.program = UPSERT.into();
+        for columns in manifest.outputs.values_mut().flat_map(|o| o.values_mut()) {
+            columns[0].1 = "bigint".into();
+        }
+        manifest.events.insert("puts".into(), Retention::Keep);
+        manifest.events.insert("limits".into(), Retention::Keep);
+        assert!(error(manifest).contains("reserved name"), "{name:?}");
+    }
+}

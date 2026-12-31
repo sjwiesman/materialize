@@ -124,9 +124,15 @@ pub async fn follow(
             let snapshot = cache.data_snapshot(collection.shard, as_of);
             read_to = *snapshot.empty_to();
             txns = Some(cache);
-            // The shard itself stands still between writes. This takes it past `start`, and the
-            // listen below needs that even if nobody wants the contents.
-            Some(snapshot.snapshot_and_fetch(&mut reader).await)
+            // The shard itself stands still between writes. Either call takes it past `start`, and
+            // the listen below needs that. The cursor fetches nothing before its first use.
+            if contents {
+                Some(snapshot.snapshot_and_fetch(&mut reader).await)
+            } else {
+                let cursor = snapshot.snapshot_cursor(&mut reader, |_| true).await;
+                cursor.map_err(too_old)?;
+                None
+            }
         }
         None if contents => Some(reader.snapshot_and_fetch(Antichain::from_elem(as_of)).await),
         None => None,

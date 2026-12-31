@@ -117,6 +117,15 @@ pub fn spell(key: &str, shape: &Shape) -> Result<String, String> {
     Ok(values(rows.keys.root())[0].to_string())
 }
 
+/// Reads a row back from text, if it fits the shapes.
+pub fn parse(row: &TextRow, (key, val): &ColumnShapes) -> Result<(Value, Value), String> {
+    let mut rows = FeedDecoder::new(key, val);
+    rows.push(&row.key, Some(&row.val), 1)?;
+    let rows = rows.finish();
+    let only = |field| values(field).pop().expect("one row");
+    Ok((only(rows.keys.root()), only(rows.vals.root())))
+}
+
 /// Reads every row of a DDIR column.
 pub fn values(field: Field<'_>) -> Vec<Value> {
     let child = |i| values(field.child(i).expect("child of its own shape"));
@@ -266,6 +275,31 @@ pub fn relation_desc(
     Ok(desc)
 }
 
+/// Describes a relation with these column names and SQL types, all of them nullable.
+pub fn append_desc(columns: &[(String, String)]) -> Result<RelationDesc, anyhow::Error> {
+    let mut desc = RelationDesc::builder();
+    for (name, typ) in columns {
+        let scalar_type = scalar_type(&typ.to_lowercase())
+            .ok_or_else(|| anyhow!("column {name} has unsupported type {typ}"))?;
+        desc = desc.with_column(name.as_str(), scalar_type.nullable(true));
+    }
+    let desc = desc.finish();
+    if let Some(name) = desc.iter_names().duplicates().next() {
+        bail!("column {name} appears more than once");
+    }
+    Ok(desc)
+}
+
+/// The shapes of a relation that no program declares. The key is a tuple of all columns.
+pub fn plain_shapes(desc: &RelationDesc) -> Result<ColumnShapes, anyhow::Error> {
+    let shapes = desc.iter().map(|(name, typ)| {
+        column_shape(typ)
+            .ok_or_else(|| anyhow!("column {name} has unsupported type {:?}", typ.scalar_type))
+    });
+    let shapes = shapes.collect::<Result<_, _>>()?;
+    Ok((Shape::Prod(shapes), Shape::Unit))
+}
+
 /// Converts between rows of one `RelationDesc` and rows of one DDIR shape.
 #[derive(Clone, Debug)]
 pub struct RowCodec {
@@ -297,6 +331,20 @@ impl RowCodec {
             widened = widened.with_column(name.clone(), typ);
         }
         let codec = RowCodec::new(&widened.finish(), shapes)?;
+        Ok(RowCodec {
+            projection: Some(projection),
+            ..codec
+        })
+    }
+
+    /// For a collection that the program does not declare, whose rows have the shapes of
+    /// [`plain_shapes`].
+    pub fn stream(
+        desc: &RelationDesc,
+        columns: Option<&Vec<(String, String)>>,
+    ) -> Result<Self, anyhow::Error> {
+        let (projection, desc) = Projection::new(desc, columns)?;
+        let codec = RowCodec::new(&desc, &plain_shapes(&desc)?)?;
         Ok(RowCodec {
             projection: Some(projection),
             ..codec

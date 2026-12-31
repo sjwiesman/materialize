@@ -63,17 +63,18 @@ use crate::metrics::Metrics;
 use crate::program::{Replay, Saved};
 use crate::save::Saver;
 use crate::shard::{Appender, Upper, from_antichain, meet, passed, reached, row};
-use crate::value::{ColumnShapes, RowCodec, TextRow, spell};
+use crate::value::{ColumnShapes, RowCodec, TextRow, plain_shapes, spell};
 
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The DDIR program text.
     pub program: String,
-    /// The shard behind each collection input, by input label.
+    /// The shard behind each collection input, by input label. The host leaves those alone that the
+    /// program does not declare.
     pub collections: BTreeMap<String, Collection>,
     /// What the program takes from them, as in [`Manifest::inputs`].
     pub columns: BTreeMap<String, Vec<(String, String)>>,
-    /// The program's other inputs, by label.
+    /// The program's other inputs, and the outputs with [`Retention::Append`], by label.
     pub events: BTreeMap<String, Retention>,
     /// The shard for each output, by name.
     pub outputs: BTreeMap<String, Collection>,
@@ -174,6 +175,8 @@ pub struct Host {
     completed: Option<(Upper, Results)>,
     /// The sink of each program output. The last one takes the state.
     routes: BTreeMap<String, usize>,
+    /// The outputs that events change without the program.
+    appends: BTreeMap<String, RowCodec>,
     #[cfg(test)]
     crash: Option<Crash>,
 }
@@ -250,8 +253,12 @@ impl Host {
             &config.events,
             &prepared,
         )?;
-        let kept = config.lookups.iter().chain(&config.queries);
-        check_outputs(config.outputs.keys().chain(kept), &prepared)?;
+        check_outputs(
+            config.outputs.keys(),
+            config.lookups.iter().chain(&config.queries),
+            &config.events,
+            &prepared,
+        )?;
 
         let mut lookups = BTreeMap::new();
         for name in &config.lookups {
@@ -264,12 +271,19 @@ impl Host {
         let mut targets = vec![];
         let mut routes = BTreeMap::new();
         let mut formats = BTreeMap::new();
+        let mut appends = BTreeMap::new();
         for (name, target) in &config.outputs {
-            let format = Format::Relation(
-                RowCodec::new(&target.desc, &prepared.outputs[name])
-                    .map_err(|e| e.context(format!("output {name}")))?,
-            );
-            formats.insert(name.clone(), format);
+            let shapes = match prepared.outputs.get(name) {
+                Some(shapes) => shapes.clone(),
+                None => plain_shapes(&target.desc)?,
+            };
+            let codec = RowCodec::new(&target.desc, &shapes)
+                .map_err(|e| e.context(format!("output {name}")))?;
+            if prepared.outputs.contains_key(name) {
+                formats.insert(name.clone(), Format::Relation(codec));
+            } else {
+                appends.insert(name.clone(), codec);
+            }
             routes.insert(name.clone(), targets.len());
             targets.push(target);
         }
@@ -339,15 +353,23 @@ impl Host {
         let appender = shard::appender(client, &log).await?;
         let updates = read_log(client, &log, begin, appender.upper()).await?;
         for label in config.events.keys() {
-            pending.insert(label.clone(), Feed::default());
+            if !appends.contains_key(label) {
+                pending.insert(label.clone(), Feed::default());
+            }
         }
+        let mut appended: BTreeMap<String, Vec<Update>> = BTreeMap::new();
         // A pulse that has not ended adds up to something.
         let mut pulses = BTreeMap::new();
         for (input, update) in updates {
-            if config.events.get(&input) == Some(&Retention::Pulse) {
+            let retention = config.events.get(&input);
+            if matches!(retention, Some(Retention::Pulse | Retention::Append)) {
                 *pulses
                     .entry((input.clone(), update.row.clone()))
                     .or_insert(0) += update.diff;
+            }
+            if retention == Some(&Retention::Append) {
+                appended.entry(input).or_default().push(update);
+                continue;
             }
             pending
                 .get_mut(&input)
@@ -359,10 +381,24 @@ impl Host {
             .events
             .iter()
             .map(|(label, retention)| {
-                let shapes = prepared.inputs[label].clone();
-                (label.clone(), (*retention, shapes))
+                let shapes = match retention {
+                    Retention::Append => plain_shapes(&config.outputs[label].desc)?,
+                    Retention::Pulse | Retention::Keep => prepared.inputs[label].clone(),
+                };
+                Ok((label.clone(), (*retention, shapes)))
             })
-            .collect();
+            .collect::<Result<BTreeMap<_, _>, anyhow::Error>>()?;
+        for (label, updates) in appended {
+            let (_, shapes) = &inputs[&label];
+            for (row, time, diff) in pulsed(updates, appender.upper()) {
+                // Followers of the live results expect everything from `first` on.
+                if time >= first {
+                    let row = pack_append(&row, shapes, &appends[&label])
+                        .map_err(|e| anyhow!("the log has an invalid row for {label}: {e}"))?;
+                    sinks[routes[&label]].pending.push((row, time, diff));
+                }
+            }
+        }
         let pulses = pulses.into_iter().filter(|(_, diff)| *diff != 0);
         let log = Log {
             appender,
@@ -374,7 +410,9 @@ impl Host {
 
         let (tx, progress) = mpsc::channel(16);
         let mut listeners = vec![];
-        for (label, source) in config.collections.clone() {
+        let mut collections = config.collections.clone();
+        collections.retain(|label, _| prepared.inputs.contains_key(label));
+        for (label, source) in collections.clone() {
             let codec = RowCodec::input(
                 &source.desc,
                 config.columns.get(&label),
@@ -421,8 +459,7 @@ impl Host {
             lookups,
             floor: start,
             pending,
-            collections: config
-                .collections
+            collections: collections
                 .into_keys()
                 .map(|label| (label, Some(begin)))
                 .collect(),
@@ -436,6 +473,7 @@ impl Host {
             running: None,
             completed: None,
             routes,
+            appends,
             #[cfg(test)]
             crash: None,
         };
@@ -472,6 +510,7 @@ impl Host {
         // The log is replayed at each restart, so a row that the program cannot read must stay out.
         let mut updates = vec![];
         let mut pulses = vec![];
+        let mut appended = vec![];
         for Event {
             at,
             input,
@@ -487,14 +526,19 @@ impl Host {
             }
             let own = at.map_or(time, |at| at.max(upper).max(self.start));
             let row = TextRow { key, val };
-            let (retention, (key_shape, val_shape)) = log
+            let (retention, shapes) = log
                 .inputs
                 .get(&input)
                 .ok_or_else(|| invalid(format!("no event input {input:?}")))?;
-            FeedDecoder::new(key_shape, val_shape)
-                .push(&row.key, Some(&row.val), diff)
-                .map_err(invalid)?;
-            if *retention == Retention::Pulse {
+            if let Some(codec) = self.appends.get(&input) {
+                let row = pack_append(&row, shapes, codec).map_err(invalid)?;
+                appended.push((self.routes[&input], (row, own, diff)));
+            } else {
+                FeedDecoder::new(&shapes.0, &shapes.1)
+                    .push(&row.key, Some(&row.val), diff)
+                    .map_err(invalid)?;
+            }
+            if matches!(retention, Retention::Pulse | Retention::Append) {
                 if own < time {
                     let (time, diff) = (own + 1, -diff);
                     let row = row.clone();
@@ -519,11 +563,17 @@ impl Host {
             return Err(anyhow!("crash").into());
         }
         self.feed(updates);
+        for (sink, update) in appended {
+            self.sinks[sink].pending.push(update);
+        }
         Ok(time)
     }
 
     fn feed(&mut self, updates: Vec<(String, Update)>) {
         for (input, update) in updates {
+            if self.appends.contains_key(&input) {
+                continue;
+            }
             self.pending.entry(input).or_default().updates.push(update);
         }
     }
@@ -636,7 +686,8 @@ impl Host {
         }
 
         let mut feeds = std::mem::take(&mut self.pending);
-        for label in self.log.inputs.keys() {
+        let labels = self.log.inputs.keys();
+        for label in labels.filter(|label| !self.appends.contains_key(*label)) {
             feeds.entry(label.clone()).or_default().upper = log;
         }
         let results = self.engine.step(feeds);
@@ -838,13 +889,16 @@ pub fn check(
     let mut outputs = BTreeMap::new();
     for (schema, tables) in &manifest.outputs {
         for (name, columns) in tables {
-            let shapes = prepared
-                .outputs
-                .get(name)
-                .ok_or_else(|| anyhow!("the program has no output {name}"))?;
-            let desc = value::relation_desc(columns, shapes)
-                .and_then(|desc| RowCodec::new(&desc, shapes).map(|_| desc))
-                .with_context(|| format!("output {name}"))?;
+            let append = manifest.events.get(name) == Some(&Retention::Append);
+            let desc = match prepared.outputs.get(name) {
+                Some(shapes) => value::relation_desc(columns, shapes)
+                    .and_then(|desc| RowCodec::new(&desc, shapes).map(|_| desc)),
+                None if append => {
+                    value::append_desc(columns).and_then(|desc| plain_shapes(&desc).map(|_| desc))
+                }
+                None => bail!("the program has no output {name}"),
+            }
+            .with_context(|| format!("output {name}"))?;
             let schema = schema.clone();
             let output = Output { schema, desc };
             if outputs.insert(name.clone(), output).is_some() {
@@ -852,8 +906,12 @@ pub fn check(
             }
         }
     }
-    let kept = manifest.lookups.iter().chain(&manifest.queries);
-    check_outputs(outputs.keys().chain(kept), &prepared)?;
+    check_outputs(
+        outputs.keys(),
+        manifest.lookups.iter().chain(&manifest.queries),
+        &manifest.events,
+        &prepared,
+    )?;
     Ok(outputs)
 }
 
@@ -870,12 +928,28 @@ pub fn describe(collection: &Collection) -> InputDesc {
     }
 }
 
-/// Checks that the program has these outputs and no others.
+/// Checks that these are the program's outputs and those with [`Retention::Append`].
 fn check_outputs<'a>(
-    bound: impl Iterator<Item = &'a String>,
+    stored: impl Iterator<Item = &'a String>,
+    kept: impl Iterator<Item = &'a String>,
+    events: &BTreeMap<String, Retention>,
     prepared: &program::Prepared,
 ) -> Result<(), anyhow::Error> {
-    let bound: BTreeSet<_> = bound.collect();
+    let mut bound: BTreeSet<_> = stored.collect();
+    for (label, _) in events.iter().filter(|(_, r)| **r == Retention::Append) {
+        // The log has its manifest under one of these names, and the state has its contents under the
+        // others.
+        if label == MANIFEST || prepared.saved.iter().any(|saved| saved.name == *label) {
+            bail!("output {label:?} has a reserved name");
+        }
+        if prepared.outputs.contains_key(label) {
+            bail!("both the program and events write output {label}");
+        }
+        if !bound.remove(label) {
+            bail!("{label} takes rows to append but is not an output");
+        }
+    }
+    bound.extend(kept);
     if !bound.iter().copied().eq(prepared.outputs.keys()) {
         let outputs = prepared.outputs.keys();
         bail!("the program's outputs are {outputs:?} but the manifest has {bound:?}");
@@ -902,9 +976,18 @@ fn check_inputs(
             _ => bail!("input {label} must be bound to either a collection or events"),
         }
     }
-    let mut labels = collections.keys().chain(events.keys());
-    if let Some(label) = labels.find(|label| !prepared.inputs.contains_key(*label)) {
-        bail!("the program has no input {label}");
+    for (label, collection) in collections {
+        if !prepared.inputs.contains_key(label) {
+            RowCodec::stream(&collection.desc, columns.get(label))
+                .with_context(|| format!("input {label}"))?;
+        }
+    }
+    for (label, retention) in events {
+        match (prepared.inputs.contains_key(label), retention) {
+            (false, Retention::Append) | (true, Retention::Pulse | Retention::Keep) => (),
+            (true, Retention::Append) => bail!("input {label} cannot be an output as well"),
+            (false, _) => bail!("the program has no input {label}"),
+        }
     }
     if let Some(label) = columns
         .keys()
@@ -979,6 +1062,41 @@ fn unpack_text(row: &Row) -> (String, TextRow) {
     let name = next();
     let (key, val) = (next(), next());
     (name, TextRow { key, val })
+}
+
+/// The changes that an output with [`Retention::Append`] gets from the log.
+///
+/// Equal events at adjacent times cancel in the log, because the end of the first coincides with the
+/// second. What the log holds at a time is still exactly what was committed then.
+fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(TextRow, u64, i64)> {
+    updates.sort_by_key(|update| update.time);
+    let mut contents = BTreeMap::<TextRow, i64>::new();
+    let mut changes = vec![];
+    let mut updates = updates.into_iter().peekable();
+    while let Some(Update { row, time, diff }) = updates.next() {
+        let sum = contents.entry(row.clone()).or_insert(0);
+        *sum += diff;
+        if *sum == 0 {
+            contents.remove(&row);
+        }
+        let next = updates.peek().map(|update| update.time).or(upper);
+        for time in time..next.unwrap_or(time + 1) {
+            if contents.is_empty() {
+                break;
+            }
+            changes.extend(
+                contents
+                    .iter()
+                    .map(|(row, diff)| (row.clone(), time, *diff)),
+            );
+        }
+    }
+    changes
+}
+
+fn pack_append(row: &TextRow, shapes: &ColumnShapes, codec: &RowCodec) -> Result<Row, String> {
+    let (key, val) = value::parse(row, shapes)?;
+    codec.decode(key, val).map_err(|e| format!("{e:#}"))
 }
 
 /// Feeds the saved contents from `begin` through `end` to the inputs that take them. Returns when

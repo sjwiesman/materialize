@@ -127,6 +127,10 @@ pub enum Retention {
     Pulse,
     /// Until the client commits the same row with an opposite diff.
     Keep,
+    /// The program has no such input. The event changes the stored output of the same name, whose
+    /// contents the host never reads again. The key is a tuple of all columns, each an `Option`, and
+    /// the value is `tuple()`.
+    Append,
 }
 
 /// A program and what it needs from its host.
@@ -135,13 +139,17 @@ pub enum Retention {
 pub struct Manifest {
     /// The DDIR text.
     pub program: String,
-    /// The inputs that take events. The program's other inputs are collections.
+    /// The inputs that take events, and the outputs that do. The program's other inputs are
+    /// collections.
     #[serde(default)]
     pub events: BTreeMap<String, Retention>,
     /// The columns that the program takes from a collection, in the order of its input's fields. Each
     /// has a name and a type, which is that of the column, or `text` or `json` for any column. The
     /// name `*` with the type `json` is an object of the whole row. A collection that is not here
     /// gives all of its columns with their own types.
+    ///
+    /// The host does not read a collection that the program does not declare, and only serves its
+    /// changes to clients. The key of a change is a tuple of all columns, and the value is `tuple()`.
     #[serde(default)]
     pub inputs: BTreeMap<String, Vec<(String, String)>>,
     /// The outputs in each schema, with the name and SQL type of each column. An output is a table
