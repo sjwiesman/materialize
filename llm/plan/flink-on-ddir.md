@@ -14,10 +14,10 @@ unless told otherwise.
 1. **Streams.** An input of the runtime that the program does not declare is a stream. The host does
    not read it. `GET /changes?inputs=` serves it from a given time without fetching what is older.
    The shape of its rows follows from its columns, or from `inputs` in the manifest: the key is a
-   tuple of all columns and the value is `tuple()`. A nullable column is an `Option`.
+   tuple of all columns and the value is `()`. A nullable column is an `Option`.
 2. **Append.** `"events": {"words": "append"}` with `"outputs": {"s": {"words": [["w","text"]]}}`
    declares an output that the program does not. Each event is a row that the table keeps. The log
-   forgets it after its commit. Key: a tuple of all columns, each an `Option`. Value: `tuple()`.
+   forgets it after its commit. Key: a tuple of all columns, each an `Option`. Value: `()`.
 3. A restart must not fetch the contents of a stream that is a table.
 
 ## Protocol
@@ -29,7 +29,7 @@ input state : ((int, List(int)), List(int));
 input entry : ((int, List(int)), (List(int), List(int)));
 input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
 input timer : ((int, List(int)), (List(int), List(int)));
-output flink_state = (state | map((k, v) -> (k, ([1, 0], v)))) + entry + timer;
+output flink_state = (state | map((k, v) -> (k, ([0], v)))) + entry + timer;
 output flink_timer = timer | map(((i, _), (s, b)) -> ((i, b), s));
 output flink_entry = entry + timer | map(((i, k), (s, v)) -> ((i, k, s), v));
 output flink_meta = meta;
@@ -47,7 +47,10 @@ own row. `meta` has all else: the job's position, serializers, watermarks, gener
 broadcast state. A row of `timer` has the key it fires for, the timer and the second it is due. Timers
 have no order, since Flink promises none between equal deadlines.
 
-Bytes are a list of their length and big-endian words of up to seven bytes.
+Keys, values and the messages that have them are binary. `src/ddir-client/src/wire.rs` defines the
+form, and both the host and the worker test the same bytes. Each value has only one form. So the host
+compares and stores rows in the log, the state and its indexes without decoding them. The log is
+`(text, bytea, bytea)` in SQL and not readable there. Manifests, statuses and holds are JSON.
 
 Start of the worker:
 1. `PUT /program`, then poll `GET /status` until it is `running` with an `upper` U. The last commit is
@@ -58,7 +61,7 @@ Start of the worker:
    job is new: follow with `parts=true`, which has the contents first. A 410 on resuming is fatal. It
    must never lead to a fresh start.
 
-Step, for each line `{upper, changes}`: run the operators, then `POST /events` with
+Step, for each cut `{upper, changes}`: run the operators, then `POST /events` with
 `{at: upper-1, after: L, events: [...]}`. The events are the changed state rows (`diff` -1 for the old
 value and 1 for the new one), timers, watermarks, the job row and the sinks' rows. The commit is
 atomic, and L becomes `upper-1`.
@@ -66,7 +69,7 @@ atomic, and L becomes `upper-1`.
 **A commit's time is the input position,** except in the chunks of a first snapshot, see below.
 Materialize keeps the inputs readable from just before the least upper of the runtime's outputs. A commit that is later than the input it reflects would let that
 input be compacted away before the worker has read it. So there is no commit that only fences, and a
-line whose `upper-1` is not later than L (possible for a new job only) waits for the next line. The
+cut whose `upper-1` is not later than L (possible for a new job only) waits for the next one. The
 worker fails if the returned time is not `upper-1`.
 
 A second worker is harmless: whichever commits second gets a 409, because `after` no longer matches.
@@ -97,11 +100,8 @@ with its bytes from L when the step commits. Only the differences are written. N
 A deletion needs the old value, which the cache has. The cache keeps entries between steps up to a
 limit, and never drops one that the current step has touched.
 
-Every line commits, even an empty one, because the outputs are only readable as far as the clock.
-Several lines that wait can share a commit.
-
-Text of values: `7`, `1.5`, `list(104,105)` for text and bytes, `tuple(a,b)`, `inject(0,tuple())` for
-NULL and `inject(1,x)` for a value of a nullable column. A boolean is 0 or 1.
+Every cut commits, even an empty one, because the outputs are only readable as far as the clock.
+Several cuts that wait can share a commit.
 
 ## Large snapshots, timers and grouped commits
 
@@ -137,21 +137,22 @@ disk and Postgres.
 
 | | This runtime | Flink, RocksDB | Flink, state in memory |
 |---|---|---|---|
-| Backlog of new ids | 212,000 to 216,000 rows/s | 175,000 to 191,000 rows/s | about 1,000,000 rows/s |
-| CPU time for 1M rows | 27 to 31 s | 13 s | |
-| 1,000 rows/s, input to durable output, p50 | 37 ms | 173 ms | 14 ms |
-| the same, p99 | 82 ms | 281 ms | 56 ms |
+| Backlog of new ids | 235,000 to 289,000 rows/s | 185,000 to 190,000 rows/s | about 1,000,000 rows/s |
+| CPU time for 1M rows | 21 to 31 s | 13 s | |
+| 1,000 rows/s, input to durable output, p50 | 35 to 37 ms | 173 ms | 14 ms |
+| the same, p99 | 89 to 108 ms | 298 ms | 56 ms |
 
-* Three runs of each for RocksDB and this runtime, of 2M rows here and 6M in Flink. Here the worker
-  had restarted on 15M to 20M ids of state, while Flink started from none.
+* Four runs here of 2M rows, and three with RocksDB of 6M. Here the worker had restarted on 4M to 14M
+  ids of state, while Flink started from none.
 * Flink's output is durable once a checkpoint completes. Latency is with checkpoints every 100 ms on
   RocksDB and every 10 ms in memory. With one every second, RocksDB takes 572 ms at p50. Throughput is
   with one every second.
 * About 14 ms of the latency here is the write of the input table by Materialize.
-* The numbers for state in memory are from an earlier session on the same machine.
-* The host held 23M ids of state in 4.4 GiB.
+* The numbers for state in memory and the CPU time of RocksDB are from an earlier session on the same
+  machine.
+* The host held 16M ids of state in 1.5 GiB of resident memory.
 
-A first snapshot of 4M rows took 42 s. The worker used 2.0 GiB at most and the host 2.6 GiB.
+A first snapshot of 4M rows took 29 s. The worker used 1.0 GiB at most and the host 2.0 GiB.
 
 ## Parallelism above one (not built)
 
@@ -170,12 +171,11 @@ recovery stays as it is. Only the coordinator would change if subtasks moved to 
 - `maxParallelism` becomes a part of the job that cannot change.
 
 Threads speed up user code and serialization only. With `WindowSums`, a commit of 200,000 rows takes
-about 0.7 s and overlaps with the next step, so it limits the job to about 280,000 rows/s whatever the
+about 0.45 s and overlaps with the next step, so it limits the job to about 440,000 rows/s whatever the
 number of threads. So, in this order:
 
-1. A binary form of rows for `/changes`, `/query` and `/events`, which helps all clients of the host.
-2. Subtasks in one process. Compare 1, 2, 4 and 8 with a MiniCluster, and repeat the kill test.
-3. Changing the parallelism, then several processes, if one is not enough.
+1. Subtasks in one process. Compare 1, 2, 4 and 8 with a MiniCluster, and repeat the kill test.
+2. Changing the parallelism, then several processes, if one is not enough.
 
 A log for each partition would remove the single commit. It would also lose the consistent position of
 the job as soon as there is a second `keyBy`, so it is not a general answer.
@@ -186,7 +186,6 @@ the job as soon as there is a second `keyBy`, so it is not a general answer.
 - A new layout of the state needs a new runtime.
 - A resumed read can fetch old rows that persist filters out, if compaction has merged everything up
   to the read's start into one batch. It did not happen with 2M rows of history.
-- Events, changes and reads are JSON text.
 - Idle channels, watermark alignment, async I/O, bounded inputs and custom
   operators are rejected when the job starts.
 - The worker reaches into private fields of Flink 2.4.0, so an upgrade needs its tests.

@@ -23,13 +23,13 @@ import org.apache.flink.runtime.state.VoidNamespaceSerializer;
 import org.apache.flink.types.Row;
 import org.junit.Test;
 
-public class PackedStateTest {
+public class BinaryStateTest {
   @Test
-  public void packedBytesRoundTrip() {
-    assertEquals(
-        "list(1,0)",
-        Ddir.packed(
-            StateCache.encode(VoidNamespaceSerializer.INSTANCE, VoidNamespace.INSTANCE, false)));
+  public void byteListsRoundTrip() {
+    assertArrayEquals(
+        new byte[] {0},
+        StateCache.encode(VoidNamespaceSerializer.INSTANCE, VoidNamespace.INSTANCE, false));
+    assertTrue(Plan.PROGRAM.contains("([0], v)"));
     var random = new Random(947);
     for (int length = 0; length <= 40; length++) {
       byte[] data = new byte[length];
@@ -37,17 +37,13 @@ public class PackedStateTest {
         random.nextBytes(data);
         if (i == 0) Arrays.fill(data, (byte) 255);
         else Arrays.fill(data, 0, random.nextInt(length + 1), (byte) 0);
-        var reader = new Ddir(Ddir.packed(data));
-        assertArrayEquals(data, reader.packed());
+        var out = new Wire(1);
+        out.list(data);
+        var reader = new Wire.Reader(out.toByteArray());
+        assertArrayEquals(data, reader.list());
         reader.end();
       }
     }
-    assertEquals("list(0)", Ddir.packed(new byte[0]));
-    assertEquals("list(8,0,1000000)", Ddir.packed(StateRows.number(1000000)));
-    assertEquals("list(8,255,72057594037927935)", Ddir.packed(StateRows.number(-1)));
-    for (String bad :
-        List.of("list(1,256)", "list(2,-1)", "list(7,72057594037927936)", "list(8,1)", "list(0,0)"))
-      assertThrows(IllegalArgumentException.class, () -> new Ddir(bad).packed());
   }
 
   @Test
@@ -93,11 +89,12 @@ public class PackedStateTest {
     var result = new HashMap<String, Long>();
     for (var e : host.history) {
       if (!e.input().equals("meta")) continue;
-      var k = e.state().key();
+      var k = FakeHost.found(e).key();
       if (!k.name().startsWith("id:")) continue;
       assertEquals(1, e.diff());
       assertNull(
-          result.put(k.uid() + "/" + k.name(), ByteBuffer.wrap(e.state().value()).getLong()));
+          result.put(
+              k.uid() + "/" + k.name(), ByteBuffer.wrap(FakeHost.found(e).value()).getLong()));
     }
     assertEquals(result.size(), new HashSet<>(result.values()).size());
     return result;
@@ -128,10 +125,10 @@ public class PackedStateTest {
       assertEquals(List.of("+I[110]", "+I[110]", "+I[220]", "+I[220]"), host.values(OUT));
       for (var e : host.history)
         if (e.input().equals("state")) {
-          assertEquals("list(8,0,5)", Ddir.packed(e.state().key().bytes()));
+          assertArrayEquals(StateRows.number(5), FakeHost.found(e).key().bytes());
           assertEquals(
-              e.at() % 2 == 1, original.containsValue((long) e.state().key().label().id()));
-          assertTrue(e.val().startsWith("list("));
+              e.at() % 2 == 1, original.containsValue((long) FakeHost.found(e).key().label().id()));
+          assertArrayEquals(FakeHost.found(e).value(), new Wire.Reader(e.val().data).list());
         }
     }
   }
@@ -147,7 +144,7 @@ public class PackedStateTest {
     var reads = new CountDownLatch(2);
     var host =
         new FakeHost() {
-          public List<Found> query(Query q) throws HttpHost.Retry {
+          public List<Queries.Row> query(Query q) throws HttpHost.Retry {
             if (q.program().equals(Queries.TIMERS)) {
               reads.countDown();
               try {

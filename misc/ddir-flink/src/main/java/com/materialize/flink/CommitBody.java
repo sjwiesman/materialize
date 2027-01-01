@@ -9,74 +9,51 @@
 
 package com.materialize.flink;
 
-import java.io.*;
 import java.util.*;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 
-record CommitBody(ObjectMapper json, long after, long at, List<Host.Event> events)
-    implements Iterable<byte[]> {
+record CommitBody(long after, long at, List<Host.Event> events) implements Iterable<byte[]> {
   public Iterator<byte[]> iterator() {
     return new Iterator<>() {
       final Wire buffer = new Wire(65536);
-      final Map<String, byte[]> labels = new HashMap<>();
-      int index;
+      final Map<String, Integer> names = new TreeMap<>();
+      int index = -1;
 
       public boolean hasNext() {
-        return index >= 0;
+        return index < events.size();
       }
 
-      private byte[] label(String name) {
-        try {
-          return json.writeValueAsBytes(name);
-        } catch (IOException e) {
-          throw new UncheckedIOException(e);
+      private void header() {
+        buffer.uint(at);
+        buffer.some(after);
+        buffer.uint(0);
+        buffer.some(after);
+        for (var event : events) names.put(event.input(), 0);
+        buffer.uint(names.size());
+        int id = 0;
+        for (var entry : names.entrySet()) {
+          entry.setValue(id++);
+          buffer.text(entry.getKey());
         }
+        buffer.uint(events.size());
       }
 
       private void event(Host.Event e) {
-        buffer.ascii("{\"input\":");
-        buffer.writeBytes(labels.computeIfAbsent(e.input(), this::label));
-        buffer.ascii(",\"key\":\"");
-        var row = e.state();
-        if (row == null) {
-          buffer.writeBytes(e.sink().data);
-        } else {
-          row.key().write(buffer);
-          buffer.ascii("\",\"val\":\"");
-          row.writeValue(buffer, e.input());
-        }
-        buffer.write('"');
-        if (e.diff() != 1) {
-          buffer.ascii(",\"diff\":");
-          buffer.number(e.diff());
-        }
-        if (e.at() != at) {
-          buffer.ascii(",\"at\":");
-          buffer.number(e.at());
-        }
-        buffer.write('}');
+        if (e.at() > at) throw new IllegalArgumentException("Event after commit");
+        buffer.uint(names.get(e.input()));
+        buffer.uint(e.at() == at ? 0 : Math.addExact(at - e.at(), 1));
+        buffer.integer(e.diff());
+        buffer.bytes(e.key().data);
+        buffer.bytes(e.val().data);
       }
 
       public byte[] next() {
         if (!hasNext()) throw new NoSuchElementException();
         buffer.reset();
-        if (index == 0) {
-          buffer.ascii("{\"after\":");
-          buffer.number(after);
-          buffer.ascii(",\"hold\":");
-          buffer.number(after);
-          buffer.ascii(",\"at\":");
-          buffer.number(at);
-          buffer.ascii(",\"events\":[");
+        if (index < 0) {
+          header();
+          index = 0;
         }
-        while (index < events.size() && buffer.size() < 65536) {
-          if (index > 0) buffer.write(',');
-          event(events.get(index++));
-        }
-        if (index == events.size()) {
-          buffer.ascii("]}");
-          index = -1;
-        }
+        while (index < events.size() && buffer.size() < 65536) event(events.get(index++));
         return buffer.toByteArray();
       }
     };

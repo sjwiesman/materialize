@@ -42,7 +42,11 @@ final class HttpHost implements Host {
   private HttpRequest.Builder request(String path) {
     return HttpRequest.newBuilder(URI.create(url + path))
         .header("Authorization", "Bearer " + token)
-        .header("Content-Type", "application/json");
+        .header(
+            "Content-Type",
+            path.equals("/events") || path.equals("/query")
+                ? "application/octet-stream"
+                : "application/json");
   }
 
   private <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler)
@@ -74,7 +78,7 @@ final class HttpHost implements Host {
       throw new Retry(new IOException("Commit conflict or expired hold: " + response.statusCode()));
     if (response.statusCode() == 409 && path.equals("/program"))
       throw new IllegalStateException(
-          "Incompatible manifest. Packed state requires a fresh runtime");
+          "Incompatible manifest. Binary state requires a fresh runtime");
     check(response.statusCode(), response.body());
     return response.body();
   }
@@ -97,30 +101,27 @@ final class HttpHost implements Host {
     }
   }
 
-  byte[] encode(Query query) throws IOException {
-    var out = new Wire(512 + query.keys().size() * 128);
-    out.ascii("{\"program\":");
-    out.writeBytes(json.writeValueAsBytes(query.program()));
-    out.ascii(",\"inputs\":{\"index\":");
-    out.writeBytes(json.writeValueAsBytes(query.index()));
-    out.ascii("},\"at\":");
-    out.number(query.at());
-    out.ascii(",\"params\":{");
-    if (!query.keys().isEmpty()) {
-      out.ascii("\"wanted\":[");
-      for (int i = 0; i < query.keys().size(); i++) {
-        if (i != 0) out.write(',');
-        out.ascii("[\"");
-        out.ascii(query.keys().get(i));
-        out.ascii("\",\"tuple()\"]");
+  static byte[] encode(Query query) {
+    var out = new Wire(512 + query.keys().size() * 16);
+    out.text(query.program());
+    out.uint(1);
+    out.text("index");
+    out.text(query.index());
+    if (query.keys().isEmpty()) out.uint(0);
+    else {
+      out.uint(1);
+      out.text("wanted");
+      out.uint(query.keys().size());
+      for (var key : query.keys()) {
+        out.bytes(key.data);
+        out.bytes(Wire.UNIT.data);
       }
-      out.write(']');
     }
-    out.ascii("}}");
+    out.some(query.at());
     return out.toByteArray();
   }
 
-  public List<Found> query(Query query) throws Exception {
+  public List<Queries.Row> query(Query query) throws Exception {
     var body = HttpRequest.BodyPublishers.ofByteArray(encode(query));
     long deadline = System.nanoTime() + Duration.ofMinutes(2).toNanos();
     while (true) {
@@ -137,22 +138,23 @@ final class HttpHost implements Host {
       }
       if (code == 410 || code == 429) throw new Retry(new IOException("Query " + code));
       if (code != 200) check(code, new String(response.body(), UTF_8));
-      try {
-        return decode(json, response.body(), query.at());
-      } catch (IOException e) {
-        throw new Retry(e);
-      }
+      return decode(response.body(), query);
     }
   }
 
-  private record Answer(Long at, Map<String, List<Found>> outputs) {}
-
-  static List<Found> decode(ObjectMapper mapper, byte[] bytes, long at) throws IOException {
-    var answer = mapper.readValue(bytes, Answer.class);
-    if (answer.at() == null || answer.at() != at)
-      throw new IllegalStateException("Wrong query time");
-    var rows = answer.outputs().get("found");
-    if (rows == null) throw new IllegalStateException("Missing query result");
+  static List<Queries.Row> decode(byte[] bytes, Query query) {
+    var in = new Wire.Reader(bytes);
+    if (in.uint() != query.at()) throw new IllegalStateException("Wrong query time");
+    if (in.count() != 1 || !in.text().equals("found"))
+      throw new IllegalStateException("Expected one query result named found");
+    int n = in.count();
+    var rows = new ArrayList<Queries.Row>(n);
+    for (int i = 0; i < n; i++) {
+      long diff = in.integer();
+      if (diff != 1) throw new IllegalStateException("Invalid state multiplicity " + diff);
+      rows.add(Queries.parse(in.section(), in.section(), query.program()));
+    }
+    in.end();
     return rows;
   }
 
@@ -160,10 +162,70 @@ final class HttpHost implements Host {
     return responseTree(call("GET", "/now", null)).required("now").longValue();
   }
 
-  public Cursor follow(Set<String> inputs, Long from, Long at) throws Exception {
+  static Map<String, Input.Decoder> decoders(Collection<MzSource> sources, JsonNode inputs) {
+    var decoders = new TreeMap<String, Input.Decoder>();
+    for (var source : sources) {
+      // A non-nullable column has no sum lane. Projection preserves its nullability.
+      var schema = new HashMap<String, Boolean>();
+      for (var column : inputs.required(source.name).required("columns")) {
+        var flag = column.required("nullable");
+        if (!flag.isBoolean())
+          throw new IllegalStateException("Invalid nullability for " + source.name);
+        schema.put(column.required("name").asText(), flag.booleanValue());
+      }
+      boolean[] nullable = new boolean[source.columns.size()];
+      for (int i = 0; i < nullable.length; i++) {
+        String name = source.columns.get(i).name();
+        if (!schema.containsKey(name))
+          throw new IllegalStateException("Missing input column " + name);
+        nullable[i] = schema.get(name);
+      }
+      decoders.put(source.name, new Input.Decoder(source, nullable));
+    }
+    return decoders;
+  }
+
+  static Cut frame(DataInputStream reader, Map<String, Input.Decoder> decoders) throws Retry {
+    byte[] body;
+    try {
+      int n = Integer.reverseBytes(reader.readInt());
+      if (n < 0) throw new IllegalArgumentException("Change frame exceeds Java array size");
+      body = new byte[n];
+      reader.readFully(body);
+    } catch (IOException e) {
+      throw new Retry(e);
+    }
+    var in = new Wire.Reader(body);
+    Long upper = in.flag() ? in.uint() : null;
+    long base = upper == null ? 0 : upper;
+    var changes = new LinkedHashMap<String, List<Input>>();
+    for (int collections = in.count(); collections > 0; collections--) {
+      String name = in.text();
+      var decoder = decoders.get(name);
+      if (decoder == null) throw new IllegalStateException("Unknown input " + name);
+      int count = in.count();
+      var rows = new ArrayList<Input>(count);
+      if (changes.put(name, rows) != null)
+        throw new IllegalArgumentException("Duplicate input " + name);
+      for (int i = 0; i < count; i++) {
+        long time = base + in.integer();
+        long diff = in.integer();
+        var key = new Bytes(in.bytes());
+        var val = in.section();
+        val.unit();
+        val.end();
+        rows.add(decoder.decode(time, key, diff));
+      }
+    }
+    in.end();
+    return new Cut(upper, changes);
+  }
+
+  public Cursor follow(Collection<MzSource> sources, Long from, Long at) throws Exception {
+    var decoders = decoders(sources, responseTree(call("GET", "/inputs", null)));
     String path =
         "/changes?inputs="
-            + URLEncoder.encode(String.join(",", inputs), UTF_8)
+            + URLEncoder.encode(String.join(",", decoders.keySet()), UTF_8)
             + (from != null ? "&from=" + from : "&parts=true" + (at == null ? "" : "&at=" + at));
     var response = send(request(path).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
     if (response.statusCode() == 425) {
@@ -175,8 +237,8 @@ final class HttpHost implements Host {
         check(response.statusCode(), new String(body.readAllBytes(), UTF_8));
       }
     }
-    var reader = new BufferedReader(new InputStreamReader(response.body(), UTF_8));
-    return new Cursor() {
+    var reader = new DataInputStream(new BufferedInputStream(response.body()));
+    return new Cursor(decoders) {
       private final ExecutorService readerThread = Executors.newSingleThreadExecutor();
       private CompletableFuture<Cut> pending = readAhead();
 
@@ -184,7 +246,7 @@ final class HttpHost implements Host {
         return CompletableFuture.supplyAsync(
             () -> {
               try {
-                return read();
+                return frame(reader, decoders);
               } catch (IOException e) {
                 throw new CompletionException(e);
               }
@@ -211,22 +273,6 @@ final class HttpHost implements Host {
         }
       }
 
-      private Cut read() throws IOException {
-        String line;
-        try {
-          line = reader.readLine();
-        } catch (IOException e) {
-          throw new Retry(e);
-        }
-        if (line == null) throw new Retry(new EOFException("Change stream ended"));
-        try {
-          return json.readValue(line, Cut.class);
-        } catch (
-            org.apache.flink.shaded.jackson2.com.fasterxml.jackson.core.io.JsonEOFException e) {
-          throw new Retry(e);
-        }
-      }
-
       public void close() throws IOException {
         readerThread.shutdownNow();
         response.body().close();
@@ -235,7 +281,7 @@ final class HttpHost implements Host {
   }
 
   public long commit(long after, long at, List<Event> events) throws Exception {
-    var body = new CommitBody(json, after, at, events);
+    var body = new CommitBody(after, at, events);
     String response = call("POST", "/events", body);
     try {
       var result = json.readTree(response);

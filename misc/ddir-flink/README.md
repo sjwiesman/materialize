@@ -37,9 +37,9 @@ Fields follow column order. Supported types are `text`, `bigint`, `integer`,
 `boolean`, `double precision` and `bytea`. SQL NULL becomes Java null.
 
 Within a timestamp the worker orders by input name, optional source
-`.orderBy("column")` with nulls first, then encoded key. Multiplicities
-produce repeated records. Retractions fail unless the source opts into
-`.withDeletes()`. Sinks retract DELETE and UPDATE_BEFORE rows.
+`.orderBy("column")` with nulls first, then unsigned byte order of the
+encoded key. Multiplicities produce repeated records. Retractions fail unless
+the source opts into `.withDeletes()`. Sinks retract DELETE and UPDATE_BEFORE rows.
 
 Assign stable UIDs to keyed, stateful, timestamp, process and multi-input
 operators, including the consumer of a union. Keep channel order stable across
@@ -60,7 +60,7 @@ input state : ((int, List(int)), List(int));
 input entry : ((int, List(int)), (List(int), List(int)));
 input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
 input timer : ((int, List(int)), (List(int), List(int)));
-output flink_state = (state | map((k, v) -> (k, ([1, 0], v)))) + entry + timer;
+output flink_state = (state | map((k, v) -> (k, ([0], v)))) + entry + timer;
 output flink_timer = timer | map(((i, _), (s, b)) -> ((i, b), s));
 output flink_entry = entry + timer | map(((i, k), (s, v)) -> ((i, k, s), v));
 output flink_meta = meta;
@@ -74,20 +74,23 @@ records the assignment under the operator UID and state name in `meta`
 in the first commit that needs it. Assignments survive operator removal.
 Progress, serializers, watermarks and operator state also live in `meta`.
 
-Serialized bytes start with a byte count followed by unsigned big-endian
-words of up to seven bytes. The first word takes the short group. For
-example, the eight-byte key 1000000 in state 3 becomes
-`tuple(3,list(8,0,1000000))`. Metadata names and SQL columns keep their
-ordinary encoding.
+The worker sends binary events and queries and reads length-prefixed
+binary change frames. The reader decodes the next frame into Flink rows
+while the worker processes the current one. It gets column nullability
+from `GET /inputs` because only nullable columns carry a sum lane.
+Each serialized byte array is a DDIR `List(int)`. Nonempty arrays use
+the raw byte form. See the [wire format](../../src/ddir-client/src/wire.rs).
 
 Scalar state in the void namespace uses `state`. The program supplies
-the packed void namespace `[1, 0]` in the shared index. Maps and
+the serialized void namespace `[0]` in the shared index. Maps and
 namespaced state use `entry`, with one row per subkey. Timer rows store
 the serialized timer as the subkey and its one-second bucket as the value.
 
-Each advancing live cut runs with its own clock, timers and watermarks.
-Processing time and TTL use `upper - 1`. Already waiting cuts can share
-one atomic commit. Events retain each step's time.
+Each live step runs with its own clock, timers and watermarks.
+Processing time and TTL use the step's input position. This is
+`upper - 1` for the final part of a cut and the last row's time for
+earlier parts. Waiting steps can share one atomic commit. Events
+retain each step's time.
 
 One background writer commits a group while the worker executes the next.
 Each commit sets `after` and `hold` to the previous acknowledged time L.
@@ -132,10 +135,10 @@ and accumulates until its cut can advance beyond the last commit.
 ## Limits
 
 * A live cut that joined several input times runs as one step for each
-  50,000 or more records. It splits only between times, and each part
-  commits at the time of its last record. The rows of one time stay
-  whole, because a commit that covers some of them has no input position
-  to resume from. The reader can also have one more cut in flight.
+  50,000 or more records, plus any remainder. It splits only between
+  times. The rows of one time stay whole because a partial commit has
+  no input position to resume from. Each frame must fit in a Java byte
+  array (under 2 GiB).
 * Groups flush at 64 steps, 50,000 input records or about 8 MiB of event
   data, checked between steps. Allow space for a whole step, its queues,
   the pending commit and changed state from both groups. Snapshot chunk

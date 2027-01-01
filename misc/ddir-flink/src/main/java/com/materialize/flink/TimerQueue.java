@@ -111,7 +111,7 @@ final class TimerQueue<
     T previous = peek();
     long end = Math.floorDiv(time, 1000);
     if (end > through) {
-      var wanted = new ArrayList<String>();
+      var wanted = new ArrayList<Bytes>();
       for (long bucket : buckets.subSet(through, false, end, true))
         wanted.add(new Key(prefix, new Bytes(StateRows.number(bucket))).tuple());
       reads.read(
@@ -196,9 +196,9 @@ final class TimerQueue<
       Queries queries,
       List<Host.Event> events) {
     if (edits.isEmpty()) return;
-    var wanted = new ArrayList<String>();
-    var rows = new LinkedHashMap<String, Row>();
-    var additions = new HashSet<String>();
+    var wanted = new ArrayList<Bytes>();
+    var rows = new LinkedHashMap<Bytes, Row>();
+    var additions = new HashSet<Bytes>();
     var prefix = queries.prefix(uid, label);
     edits.forEach(
         (timer, present) -> {
@@ -210,12 +210,12 @@ final class TimerQueue<
               events.add(row.event("timer", present ? 1 : -1));
             return;
           }
-          String id = key.entry(sub);
+          Bytes id = key.entry(sub);
           rows.put(id, row);
           if (present) additions.add(id);
           wanted.add(id);
         });
-    Set<String> stored = new HashSet<>();
+    Set<Bytes> stored = new HashSet<>();
     for (int i = 0; i < wanted.size(); i += 2048) {
       for (var row : queries.read(ENTRY, wanted.subList(i, Math.min(i + 2048, wanted.size()))))
         stored.add(row.key().entry(row.sub()));

@@ -95,7 +95,7 @@ final class RowTable extends StateTable<Object, Object, Object> {
     if (groups == null) {
       for (var bucket : flight) track(bucket);
       if (committed) {
-        var rows = cache.queries.read(SCAN, List.of(Integer.toString(prefix.id())));
+        var rows = cache.queries.read(SCAN, List.of(prefix.encodedId()));
         for (var row : rows) track(cache.bucket(row.key(), true)).load(row);
       }
       groups = new HashMap<>();

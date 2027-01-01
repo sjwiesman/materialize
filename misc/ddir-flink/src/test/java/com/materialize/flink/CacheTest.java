@@ -61,17 +61,16 @@ public class CacheTest {
     var plan = new Plan(env.getStreamGraph());
     var host =
         new FakeHost() {
-          public List<Found> query(Query q) throws HttpHost.Retry {
+          public List<Queries.Row> query(Query q) throws HttpHost.Retry {
             if (q.program().equals(Queries.PREFETCH)) firstSlice.countDown();
             return super.query(q);
           }
         };
     host.add(1, 0, 0);
     Worker.run(plan, ZERO, host);
-    var changes = new ArrayList<Host.Change>();
-    for (int i = 0; i <= 33000; i++)
-      changes.add(new Host.Change("tuple(" + i + ",list(97),1," + i + ")", "tuple()", 2, 1));
-    host.cuts.add(new Host.Cut(3L, Map.of("events", changes)));
+    var changes = new ArrayList<FakeHost.Change>();
+    for (int i = 0; i <= 33000; i++) changes.add(FakeHost.change(i, "a", 1, i, 2, 1));
+    host.cuts.add(new FakeHost.Batch(3L, Map.of("events", changes)));
     Worker.run(plan, ZERO, host);
     assertEquals(List.of("+I[1]"), host.values(OUT));
     assertEquals(33001, host.keys);
@@ -87,10 +86,9 @@ public class CacheTest {
         .sinkTo(OUT);
     var plan = new Plan(env.getStreamGraph());
     var host = new FakeHost();
-    var changes = new ArrayList<Host.Change>();
-    for (int i = 0; i < 100000; i++)
-      changes.add(new Host.Change("tuple(" + i + ",list(97),1,1)", "tuple()", 1, 1));
-    host.cuts.add(new Host.Cut(2L, Map.of("events", changes)));
+    var changes = new ArrayList<FakeHost.Change>();
+    for (int i = 0; i < 100000; i++) changes.add(FakeHost.change(i, "a", 1, 1, 1, 1));
+    host.cuts.add(new FakeHost.Batch(2L, Map.of("events", changes)));
     Worker.run(plan, ZERO, host);
     assertEquals(1, host.queries);
     assertEquals(100000, host.writes);
@@ -244,14 +242,13 @@ public class CacheTest {
     host.add(1, 1, 1);
     host.add(2, 2, 1);
     host.cuts.add(
-        new Host.Cut(
+        new FakeHost.Batch(
             4L,
             Map.of(
                 "events",
                     List.of(
-                        new Host.Change("tuple(1,list(97),2,0)", "tuple()", 3, 1),
-                        new Host.Change("tuple(3,list(97),2,1)", "tuple()", 3, 1)),
-                "rules", List.of(new Host.Change("tuple(0,list(97),2,1)", "tuple()", 3, 1)))));
+                        FakeHost.change(1, "a", 2, 0, 3, 1), FakeHost.change(3, "a", 2, 1, 3, 1)),
+                "rules", List.of(FakeHost.change(0, "a", 2, 1, 3, 1)))));
     host.add(4, 1, 1);
     host.add(5, 2, 1);
     host.add(6, 3, 1);
@@ -300,10 +297,9 @@ public class CacheTest {
         .sinkTo(OUT);
     var plan = new Plan(env.getStreamGraph());
     var host = new FakeHost();
-    var changes = new ArrayList<Host.Change>();
-    for (int i = 0; i < 50; i++)
-      changes.add(new Host.Change("tuple(" + i + ",list(97),1,1)", "tuple()", 100, 1));
-    host.cuts.add(new Host.Cut(101L, Map.of("events", changes)));
+    var changes = new ArrayList<FakeHost.Change>();
+    for (int i = 0; i < 50; i++) changes.add(FakeHost.change(i, "a", 1, 1, 100, 1));
+    host.cuts.add(new FakeHost.Batch(101L, Map.of("events", changes)));
     Worker.run(plan, ZERO, host);
     host.resetCounts();
     host.empty(200);
@@ -352,7 +348,7 @@ public class CacheTest {
         new FakeHost() {
           boolean fail = true;
 
-          public List<Found> query(Query query) throws HttpHost.Retry {
+          public List<Queries.Row> query(Query query) throws HttpHost.Retry {
             if (fail && query.program().equals(Queries.ENTRY)) {
               fail = false;
               throw new HttpHost.Retry(new java.io.IOException("429"));
@@ -373,7 +369,7 @@ public class CacheTest {
     var concurrent = new CountDownLatch(3);
     var host =
         new FakeHost() {
-          public List<Found> query(Query query) throws HttpHost.Retry {
+          public List<Queries.Row> query(Query query) throws HttpHost.Retry {
             concurrent.countDown();
             try {
               assertTrue(concurrent.await(5, TimeUnit.SECONDS));

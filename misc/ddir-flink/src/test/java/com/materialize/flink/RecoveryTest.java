@@ -15,7 +15,6 @@ import static org.junit.Assert.*;
 import java.io.ByteArrayOutputStream;
 import java.util.*;
 import org.apache.flink.api.common.typeinfo.Types;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.Collector;
@@ -24,15 +23,15 @@ import org.junit.Test;
 public class RecoveryTest {
   private static final List<Worker.Options> CACHES = List.of(OPTIONS, CacheTest.ZERO);
 
-  private Host.Change change(long id, long ts, long diff) {
-    return new Host.Change("tuple(" + id + ",list(97),2," + ts + ")", "tuple()", 1000, diff);
+  private FakeHost.Change change(long id, long ts, long diff) {
+    return FakeHost.change(id, "a", 2, ts, 1000, diff);
   }
 
   private FakeHost snapshot() {
     var host = new FakeHost();
     host.partSize = 1;
     host.cuts.add(
-        new Host.Cut(
+        new FakeHost.Batch(
             1001L,
             Map.of(
                 "events",
@@ -87,7 +86,7 @@ public class RecoveryTest {
             ONE)
         .sinkTo(OUT);
     var host = new FakeHost();
-    host.cuts.add(new Host.Cut(1001L, Map.of("events", List.of(change(7, 1, 5)))));
+    host.cuts.add(new FakeHost.Batch(1001L, Map.of("events", List.of(change(7, 1, 5)))));
     Worker.run(new Plan(env.getStreamGraph()), OPTIONS, host, 2);
     assertEquals(Collections.nCopies(5, "+I[7]"), host.values(OUT));
   }
@@ -99,7 +98,7 @@ public class RecoveryTest {
       var host = new FakeHost();
       host.partSize = 1;
       host.cuts.add(
-          new Host.Cut(
+          new FakeHost.Batch(
               1001L,
               Map.of(
                   "events",
@@ -231,13 +230,13 @@ public class RecoveryTest {
     for (var options : CACHES) {
       var host = new FakeHost();
       host.cuts.add(
-          new Host.Cut(
+          new FakeHost.Batch(
               101L,
               Map.of(
                   "rules",
                   List.of(
-                      new Host.Change("tuple(1,list(97),2,1)", "tuple()", 100, 1),
-                      new Host.Change("tuple(2,list(98),2,2)", "tuple()", 100, 1)))));
+                      FakeHost.change(1, "a", 2, 1, 100, 1),
+                      FakeHost.change(2, "b", 2, 2, 100, 1)))));
       Worker.run(plan, options, host);
       host.history.clear();
       host.add("rules", 200, 3, 2);
@@ -249,10 +248,7 @@ public class RecoveryTest {
               .filter(
                   e ->
                       e.input().equals("meta")
-                          && Queries.parse(new Host.Found(e.key(), e.val(), 1), Queries.META)
-                              .key()
-                              .name()
-                              .equals("broadcast:rules"))
+                          && FakeHost.found(e).key().name().equals("broadcast:rules"))
               .map(Host.Event::diff)
               .toList());
     }
@@ -277,7 +273,7 @@ public class RecoveryTest {
     host.failure = FakeHost.Failure.AFTER;
     assertThrows(FakeHost.Crash.class, () -> Worker.run(plan, OPTIONS, host, 2));
     host.failure = FakeHost.Failure.NONE;
-    host.cuts.set(0, new Host.Cut(1001L, Map.of("events", List.of(change(1, 1, 1)))));
+    host.cuts.set(0, new FakeHost.Batch(1001L, Map.of("events", List.of(change(1, 1, 1)))));
     assertThrows(IllegalStateException.class, () -> Worker.run(plan, OPTIONS, host, 2));
     host.since = 1001;
     assertEquals(
@@ -361,7 +357,7 @@ public class RecoveryTest {
 
   @Test
   public void streamingCommit() throws Exception {
-    var json = new ObjectMapper();
+
     var event =
         Ddir.event(new MzSink("quoted\"λ", new Column("n", "bigint")), Row.of(Long.MIN_VALUE))
             .timed(45);
@@ -372,28 +368,32 @@ public class RecoveryTest {
                 new byte[] {0, 9, 10, 99, 100, -1})
             .event("entry", -1)
             .timed(44);
-    var events = new ArrayList<>(Collections.nCopies(3000, event));
+    var events = new ArrayList<>(Collections.nCopies(5000, event));
     events.add(state);
     var bytes = new ByteArrayOutputStream();
     int parts = 0;
-    for (var chunk : new CommitBody(json, 42, 45, events)) {
+    for (var chunk : new CommitBody(42, 45, events)) {
       bytes.write(chunk);
       parts++;
     }
     assertTrue(parts > 1);
-    var body = json.readTree(bytes.toByteArray());
-    assertEquals(42, body.get("hold").longValue());
-    assertEquals(42, body.get("after").longValue());
-    assertEquals(45, body.get("at").longValue());
-    assertEquals(events.size(), body.get("events").size());
-    for (int i = 0; i < events.size(); i++) {
-      var actual = body.get("events").get(i);
-      var expected = events.get(i);
-      assertEquals(expected.input(), actual.get("input").asText());
-      assertEquals(expected.key(), actual.get("key").asText());
-      assertEquals(expected.val(), actual.path("val").asText("tuple()"));
-      assertEquals(expected.diff(), actual.path("diff").asLong(1));
-      assertEquals(expected.at(), actual.path("at").asLong(body.get("at").longValue()));
+    var body = new Wire.Reader(bytes.toByteArray());
+    assertEquals(45, body.uint());
+    assertTrue(body.flag());
+    assertEquals(42, body.uint());
+    assertEquals(0, body.uint());
+    assertTrue(body.flag());
+    assertEquals(42, body.uint());
+    assertEquals(2, body.count());
+    var names = List.of(body.text(), body.text());
+    assertEquals(events.size(), body.count());
+    for (var expected : events) {
+      assertEquals(expected.input(), names.get((int) body.uint()));
+      assertEquals(expected.at() == 45 ? 0 : 46 - expected.at(), body.uint());
+      assertEquals(expected.diff(), body.integer());
+      assertArrayEquals(expected.key().data, body.bytes());
+      assertArrayEquals(expected.val().data, body.bytes());
     }
+    body.end();
   }
 }

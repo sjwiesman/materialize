@@ -65,12 +65,7 @@ public class OperatorStateTest {
         var entries =
             host.history.stream()
                 .filter(e -> e.input().equals("meta"))
-                .filter(
-                    e ->
-                        Queries.parse(new Host.Found(e.key(), e.val(), 1), Queries.META)
-                            .key()
-                            .name()
-                            .startsWith("list:"))
+                .filter(e -> FakeHost.found(e).key().name().startsWith("list:"))
                 .toList();
         assertEquals(step == 2 ? 4 : 6, entries.size());
         for (var e : entries) assertEquals(step * 100, e.at());

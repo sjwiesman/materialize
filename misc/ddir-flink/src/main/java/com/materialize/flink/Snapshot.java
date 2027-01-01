@@ -9,31 +9,30 @@
 
 package com.materialize.flink;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
-
 import java.io.*;
 import java.nio.channels.*;
 import java.nio.file.*;
 import java.util.*;
 
 final class Snapshot implements AutoCloseable {
-  private final Plan plan;
+  private final Host.Cursor cursor;
   private final int runSize;
   private final List<Input> buffer = new ArrayList<>();
   private final List<Run> runs = new ArrayList<>();
   private Run result;
   long time, total;
 
-  Snapshot(Plan plan, int runSize) {
-    this.plan = plan;
+  Snapshot(Host.Cursor cursor, int runSize) {
+    this.cursor = cursor;
     this.runSize = runSize;
   }
 
-  void read(Host.Cursor cursor) throws Exception {
+  void read() throws Exception {
     Long at = null;
     while (true) {
       var cut = cursor.next();
       if (cut == null || cut.upper() == null) throw new IOException("Incomplete snapshot");
+      // Projection can cancel all rows in a named part. Only a cut without names ends it.
       if (cut.changes().isEmpty()) {
         time = cut.upper() - 1;
         if (at != null && time != at) throw new IOException("Snapshot changed time");
@@ -42,10 +41,10 @@ final class Snapshot implements AutoCloseable {
       if (at == null) at = cut.upper();
       if (!at.equals(cut.upper())) throw new IOException("Missing end of snapshot");
       time = at;
-      for (var part : cut.changes().entrySet()) {
-        for (var change : part.getValue()) {
-          if (change.time() != time) throw new IOException("Wrong snapshot time");
-          buffer.add(Input.decode(plan, time, part.getKey(), change.key(), change.diff()));
+      for (var part : cut.changes().values()) {
+        for (var input : part) {
+          if (input.time() != time) throw new IOException("Wrong snapshot time");
+          buffer.add(input);
           if (buffer.size() >= runSize) spill();
         }
       }
@@ -100,7 +99,7 @@ final class Snapshot implements AutoCloseable {
       if (!skip) rows.add(withDiff(head, n));
       count -= n;
       if (n == head.diff()) result.advance();
-      else result.head = Input.decode(plan, time, head.name(), head.key(), head.diff() - n);
+      else result.head = cursor.decoders.get(head.name()).decode(time, head.key(), head.diff() - n);
     }
     return rows;
   }
@@ -148,7 +147,7 @@ final class Snapshot implements AutoCloseable {
       total = Math.addExact(total, head.diff());
       out.writeLong(head.diff());
       out.writeUTF(head.name());
-      byte[] key = head.key().getBytes(UTF_8);
+      byte[] key = head.key().data;
       out.writeInt(key.length);
       out.write(key);
     }
@@ -176,7 +175,7 @@ final class Snapshot implements AutoCloseable {
       String name = in.readUTF();
       byte[] key = new byte[in.readInt()];
       in.readFully(key);
-      head = Input.decode(plan, time, name, new String(key, UTF_8), diff);
+      head = cursor.decoders.get(name).decode(time, new Bytes(key), diff);
     }
 
     public void close() throws IOException {

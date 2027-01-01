@@ -197,14 +197,13 @@ final class Comparison {
         var host = new FakeHost();
         host.empty(1);
         for (int i = 0; i < values.size(); i += 100) {
-          var changes = new ArrayList<Host.Change>();
+          var changes = new ArrayList<FakeHost.Change>();
           int end = Math.min(values.size(), i + 100);
           for (int j = i; j < end; j++) {
             var v = values.get(j);
-            String key = "tuple(" + v.f1 + "," + Ddir.string(v.f0) + ",0," + v.f2 + ")";
-            changes.add(new Host.Change(key, "tuple()", j + 2, 1));
+            changes.add(FakeHost.change(v.f1, v.f0, 0, v.f2, j + 2, 1));
           }
-          host.cuts.add(new Host.Cut(end + 2L, Map.of("events", changes)));
+          host.cuts.add(new FakeHost.Batch(end + 2L, Map.of("events", changes)));
         }
         var options = new Worker.Options("public", "job", true, false, mb);
         if (mode == 0) Worker.run(plan, options, host);

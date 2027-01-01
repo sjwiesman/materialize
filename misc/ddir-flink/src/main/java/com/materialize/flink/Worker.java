@@ -77,7 +77,7 @@ final class Worker implements AutoCloseable {
     try (var worker = new Worker(plan, options, state, queries, saved)) {
       worker.open();
       try (var cursor =
-          host.follow(plan.inputs.keySet(), from, parts && resume ? saved.input() : null)) {
+          host.follow(plan.sources.values(), from, parts && resume ? saved.input() : null)) {
         var pending = new ArrayList<Input>();
         if (parts) worker.snapshot(host, cursor, saved, chunkSize, pending);
         worker.live(host, cursor, pending);
@@ -88,8 +88,8 @@ final class Worker implements AutoCloseable {
   private void snapshot(
       Host host, Host.Cursor cursor, Progress saved, int minimum, List<Input> pending)
       throws Exception {
-    try (var rows = new Snapshot(plan, minimum)) {
-      rows.read(cursor);
+    try (var rows = new Snapshot(cursor, minimum)) {
+      rows.read();
       if (saved != null && (saved.input() != rows.time || saved.total() != rows.total))
         throw new IllegalStateException("Snapshot changed on resume");
       long size = saved != null ? saved.size() : Math.max(minimum, 1 + (rows.total - 1) / 64);
@@ -142,20 +142,17 @@ final class Worker implements AutoCloseable {
       }
       if (cut.upper() == null)
         throw new IllegalStateException("Finished inputs have no finite commit position");
-      cut.changes()
-          .forEach(
-              (name, changes) -> {
-                for (var change : changes) {
-                  var input = Input.decode(plan, change.time(), name, change.key(), change.diff());
-                  if (change.diff() < 0) {
-                    if (!plan.sources.get(plan.inputs.get(name)).deletes)
-                      throw new IllegalStateException(
-                          "Retraction on " + name + " without withDeletes()");
-                    input.row().setKind(RowKind.DELETE);
-                  }
-                  pending.add(input);
-                }
-              });
+      for (var changes : cut.changes().values()) {
+        for (var input : changes) {
+          if (input.diff() < 0) {
+            if (!cursor.decoders.get(input.name()).source().deletes)
+              throw new IllegalStateException(
+                  "Retraction on " + input.name() + " without withDeletes()");
+            input.row().setKind(RowKind.DELETE);
+          }
+          pending.add(input);
+        }
+      }
       long time = cut.upper() - 1;
       // The first live cuts can fall within the commit times used by the snapshot.
       if (time <= previous) continue;

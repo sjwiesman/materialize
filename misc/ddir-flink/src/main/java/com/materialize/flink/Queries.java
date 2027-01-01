@@ -81,7 +81,7 @@ final class Queries implements AutoCloseable {
                   + label.uid()
                   + "/"
                   + name
-                  + ". Packed state requires a fresh runtime");
+                  + ". Binary state requires a fresh runtime");
       }
     }
   }
@@ -138,7 +138,7 @@ final class Queries implements AutoCloseable {
     long base = at;
     return CompletableFuture.supplyAsync(
         () -> {
-          var wanted = new ArrayList<String>(keys.size());
+          var wanted = new ArrayList<Bytes>(keys.size());
           for (var key : keys) wanted.add(key.tuple());
           return read(PREFETCH, wanted, base);
         },
@@ -150,7 +150,7 @@ final class Queries implements AutoCloseable {
     private final Deque<Runnable> pending = new ArrayDeque<>();
     private int running;
 
-    void read(List<String> keys, Consumer<Row> apply) {
+    void read(List<Bytes> keys, Consumer<Row> apply) {
       long base = at;
       for (int i = 0; i < keys.size(); i += 2048) {
         while (running >= PARALLELISM) pending.removeFirst().run();
@@ -185,11 +185,11 @@ final class Queries implements AutoCloseable {
     this.at = at;
   }
 
-  List<Row> read(String program, List<String> keys) {
+  List<Row> read(String program, List<Bytes> keys) {
     return read(program, keys, at);
   }
 
-  private List<Row> read(String program, List<String> keys, long at) {
+  private List<Row> read(String program, List<Bytes> keys, long at) {
     String index =
         switch (program) {
           case META -> "flink_meta";
@@ -199,9 +199,7 @@ final class Queries implements AutoCloseable {
         };
     var query = new Host.Query(program, index, keys, at);
     try {
-      var rows = new ArrayList<Row>();
-      for (var row : host.query(query)) rows.add(parse(row, program));
-      return rows;
+      return host.query(query);
     } catch (Exception e) {
       if (failure == null) failure = e;
       throw new IllegalStateException("Reading " + index + " at " + at, e);
@@ -209,6 +207,12 @@ final class Queries implements AutoCloseable {
   }
 
   record Prefix(int id, StateRows.Label meta) {
+    Bytes encodedId() {
+      var out = new Wire(5);
+      out.integer(id);
+      return out.finish();
+    }
+
     Prefix(int id) {
       this(id, null);
     }
@@ -231,60 +235,35 @@ final class Queries implements AutoCloseable {
       return key.data;
     }
 
-    private void fields(Wire out) {
-      out.ascii("tuple(");
-      if (label.meta == null) out.number(label.id);
+    private Wire fields(int extra) {
+      var out = new Wire(2 + bytes().length + extra);
+      if (label.meta == null) out.integer(label.id);
       else {
         out.list(uid().getBytes(UTF_8));
-        out.write(',');
         out.list(name().getBytes(UTF_8));
       }
-      out.write(',');
-      out.packed(bytes());
+      out.list(bytes());
+      return out;
     }
 
-    void write(Wire out) {
-      fields(out);
-      out.write(')');
+    Bytes tuple() {
+      return fields(0).finish();
     }
 
-    String tuple() {
-      var out = new Wire(32 + 3 * bytes().length);
-      write(out);
-      return out.text();
-    }
-
-    String entry(Bytes sub) {
-      var out = new Wire(64);
-      fields(out);
-      out.write(',');
-      out.packed(sub.data);
-      out.write(')');
-      return out.text();
+    Bytes entry(Bytes sub) {
+      var out = fields(1 + sub.data.length);
+      out.list(sub.data);
+      return out.finish();
     }
   }
 
   record Row(Key key, Bytes sub, byte[] value) {
-    void writeValue(Wire out, String input) {
-      if (input.equals("state")) {
-        out.packed(value);
-      } else {
-        out.ascii("tuple(");
-        out.packed(sub.data);
-        out.write(',');
-        out.packed(value);
-        out.write(')');
-      }
-    }
-
-    String valueText(String input) {
-      var out = new Wire(64);
-      writeValue(out, input);
-      return out.text();
-    }
-
     Host.Event event(String input, int diff) {
-      return new Host.Event(input, null, this, diff, 0);
+      boolean scalar = input.equals("state");
+      var out = new Wire(value.length + 1 + (scalar ? 0 : sub.data.length + 1));
+      if (!scalar) out.list(sub.data);
+      out.list(value);
+      return new Host.Event(input, key.tuple(), out.finish(), diff, 0);
     }
 
     public boolean equals(Object other) {
@@ -299,41 +278,24 @@ final class Queries implements AutoCloseable {
     }
   }
 
-  static Row parse(Host.Found row, String program) {
-    boolean entry = program.equals(ENTRY);
-    if (row.diff() != 1)
-      throw new IllegalStateException("Invalid state multiplicity " + row.diff());
-    Ddir k = new Ddir(row.key()), v = new Ddir(row.val());
-    k.expect("tuple(");
-    Prefix prefix;
-    if (program.equals(META)) {
-      String uid = k.string();
-      k.expect(",");
-      prefix = new Prefix(0, new StateRows.Label(uid, k.string()));
-    } else prefix = new Prefix(k.integer());
-    k.expect(",");
-    var key = new Key(prefix, new Bytes(k.packed()));
-    if (program.equals(TIMERS) || program.equals(BUCKETS)) {
-      k.expect(")");
-      k.end();
-      var value = program.equals(TIMERS) ? v.packed() : new byte[0];
-      if (program.equals(BUCKETS)) v.expect("tuple()");
-      v.end();
-      return new Row(key, Bytes.EMPTY, value);
-    }
-    Bytes sub;
-    if (entry) {
-      k.expect(",");
-      sub = new Bytes(k.packed());
-    } else {
-      v.expect("tuple(");
-      sub = new Bytes(v.packed());
-      v.expect(",");
-    }
-    k.expect(")");
+  static Row parse(Wire.Reader k, Wire.Reader v, String program) {
+    Prefix prefix =
+        program.equals(META)
+            ? new Prefix(0, new StateRows.Label(k.string(), k.string()))
+            : new Prefix(Math.toIntExact(k.integer()));
+    var key = new Key(prefix, new Bytes(k.list()));
+    Bytes sub =
+        switch (program) {
+          case ENTRY -> new Bytes(k.list());
+          case BUCKETS, TIMERS -> Bytes.EMPTY;
+          default -> new Bytes(v.list());
+        };
     k.end();
-    byte[] value = v.packed();
-    if (!entry) v.expect(")");
+    byte[] value;
+    if (program.equals(BUCKETS)) {
+      v.unit();
+      value = Bytes.EMPTY.data;
+    } else value = v.list();
     v.end();
     return new Row(key, sub, value);
   }

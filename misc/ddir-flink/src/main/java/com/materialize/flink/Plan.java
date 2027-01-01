@@ -31,7 +31,7 @@ final class Plan {
       input entry : ((int, List(int)), (List(int), List(int)));
       input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
       input timer : ((int, List(int)), (List(int), List(int)));
-      output flink_state = (state | map((k, v) -> (k, ([1, 0], v)))) + entry + timer;
+      output flink_state = (state | map((k, v) -> (k, ([0], v)))) + entry + timer;
       output flink_timer = timer | map(((i, _), (s, b)) -> ((i, b), s));
       output flink_entry = entry + timer | map(((i, k), (s, v)) -> ((i, k, s), v));
       output flink_meta = meta;

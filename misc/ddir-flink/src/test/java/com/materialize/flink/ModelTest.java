@@ -111,18 +111,16 @@ public class ModelTest {
     int steps = 100;
     long sequence = 0;
     for (int step = 1; step <= steps; step++) {
-      var changes = new ArrayList<Host.Change>();
+      var changes = new ArrayList<FakeHost.Change>();
       for (int j = 0; j < 30; j++) {
         int key = rng.nextInt(10);
         int op = rng.nextInt(11);
         sequence++;
-        changes.add(
-            new Host.Change(
-                "tuple(" + key + ",list(97)," + op + "," + sequence + ")", "tuple()", step, 1));
+        changes.add(FakeHost.change(key, "a", op, sequence, step, 1));
         String value = model.computeIfAbsent(key, k -> new Model()).apply(op, sequence);
         expected.add(Row.of(value).toString());
       }
-      host.cuts.add(new Host.Cut(step + 1L, Map.of("events", changes)));
+      host.cuts.add(new FakeHost.Batch(step + 1L, Map.of("events", changes)));
     }
     for (int attempt = 0; host.last < steps; attempt++) {
       assertTrue(attempt < 200);

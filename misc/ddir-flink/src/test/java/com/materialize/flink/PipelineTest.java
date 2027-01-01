@@ -29,11 +29,11 @@ public class PipelineTest {
     final CountDownLatch reading = new CountDownLatch(1), writing = new CountDownLatch(1);
     final long target;
     final boolean appended;
-    final String probe;
+    final Bytes probe;
     final Failure fault;
     volatile boolean armed = true;
 
-    Delayed(long target, boolean appended, Failure fault, String probe) {
+    Delayed(long target, boolean appended, Failure fault, Bytes probe) {
       this.target = target;
       this.appended = appended;
       this.fault = fault;
@@ -59,7 +59,7 @@ public class PipelineTest {
       return appended ? at : super.commit(after, at, events);
     }
 
-    public List<Found> query(Query query) throws HttpHost.Retry {
+    public List<Queries.Row> query(Query query) throws HttpHost.Retry {
       boolean match =
           probe == null ? query.program().equals(Queries.TIMERS) : query.keys().contains(probe);
       if (!armed || !match) return super.query(query);
@@ -76,18 +76,16 @@ public class PipelineTest {
 
   private void model(FakeHost host, Plan plan, Worker.Options options) throws Exception {
     for (int i = 1; i <= 6; i++) {
-      var changes = new ArrayList<Host.Change>();
+      var changes = new ArrayList<FakeHost.Change>();
       int op =
           switch (i) {
             case 2, 4 -> 1;
             default -> 0;
           };
-      changes.add(new Host.Change("tuple(1,list(97)," + op + "," + i + ")", "tuple()", i, 1));
-      changes.add(
-          new Host.Change(
-              "tuple(1,list(97)," + (op == 1 ? 5 : 4) + "," + (i + 10) * 5 + ")", "tuple()", i, 1));
-      changes.add(new Host.Change("tuple(" + (10 + i) + ",list(97),2,1000)", "tuple()", i, 1));
-      host.cuts.add(new Host.Cut(i + 1L, Map.of("events", changes)));
+      changes.add(FakeHost.change(1, "a", op, i, i, 1));
+      changes.add(FakeHost.change(1, "a", op == 1 ? 5 : 4, (i + 10) * 5, i, 1));
+      changes.add(FakeHost.change(10 + i, "a", 2, 1000, i, 1));
+      host.cuts.add(new FakeHost.Batch(i + 1L, Map.of("events", changes)));
     }
     host.limit = 1;
     Worker.run(plan, options, host);
@@ -145,20 +143,19 @@ public class PipelineTest {
     var merged = new FakeHost();
     single.empty(1);
     merged.empty(1);
-    var all = new ArrayList<Host.Change>();
+    var all = new ArrayList<FakeHost.Change>();
     int id = 0;
     for (long time = 2; time <= 5; time++) {
-      var changes = new ArrayList<Host.Change>();
+      var changes = new ArrayList<FakeHost.Change>();
       // The third and fourth time only fill a part together.
       int rows = time == 3 ? 10 : Worker.GROUP_ROWS + 10;
       for (int i = 0; i < rows; i++, id++)
-        changes.add(
-            new Host.Change("tuple(" + id % 5000 + ",list(97),0," + id + ")", "tuple()", time, 1));
-      single.cuts.add(new Host.Cut(time + 1, Map.of("events", changes)));
+        changes.add(FakeHost.change(id % 5000, "a", 0, id, time, 1));
+      single.cuts.add(new FakeHost.Batch(time + 1, Map.of("events", changes)));
       all.addAll(changes);
     }
-    single.cuts.add(new Host.Cut(8L, Map.of()));
-    merged.cuts.add(new Host.Cut(8L, Map.of("events", all)));
+    single.cuts.add(new FakeHost.Batch(8L, Map.of()));
+    merged.cuts.add(new FakeHost.Batch(8L, Map.of("events", all)));
     Worker.run(plan, OPTIONS, single);
     Worker.run(plan, OPTIONS, merged);
     assertEquals(7, merged.last);
@@ -179,7 +176,7 @@ public class PipelineTest {
     for (int i = 1; i <= 6; i++) reference.add(i, i, i);
     reference.restart(plan, false, CacheTest.ZERO);
     var key = new Queries.Key(new Queries.Prefix(1), new Bytes(new byte[] {0, 0, 0, 1}));
-    String probe = key.entry(new Bytes(new byte[] {0}).append(StateRows.number(297)));
+    Bytes probe = key.entry(new Bytes(new byte[] {0}).append(StateRows.number(297)));
     for (var options : CACHES)
       for (boolean appended : List.of(false, true)) {
         var host = new Delayed(2, appended, FakeHost.Failure.NONE, probe);

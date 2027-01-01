@@ -12,18 +12,19 @@ package com.materialize.flink;
 import java.util.*;
 import org.apache.flink.types.Row;
 
-record Input(long time, String name, Row row, Object order, String key, long diff) {
+record Input(long time, String name, Row row, Object order, Bytes key, long diff) {
   static final Comparator<Input> ORDER =
       Comparator.comparingLong(Input::time)
           .thenComparing(Input::name)
           .thenComparing(Input::order, Comparator.nullsFirst(Input::compareOrder))
           .thenComparing(Input::key);
 
-  static Input decode(Plan plan, long time, String name, String key, long diff) {
-    var source = plan.sources.get(plan.inputs.get(name));
-    Row row = new Ddir(key).row(source.columns);
-    Object order = source.order < 0 ? null : row.getField(source.order);
-    return new Input(time, name, row, order, key, diff);
+  record Decoder(MzSource source, boolean[] nullable) {
+    Input decode(long time, Bytes key, long diff) {
+      Row row = Ddir.row(key, source.columns, nullable);
+      Object order = source.order < 0 ? null : row.getField(source.order);
+      return new Input(time, source.name, row, order, key, diff);
+    }
   }
 
   @SuppressWarnings({"rawtypes", "unchecked"})

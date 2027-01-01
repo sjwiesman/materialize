@@ -20,7 +20,7 @@ import org.junit.Test;
 
 public class ProtocolTest {
   @Test
-  public void wireFormat() throws Exception {
+  public void manifest() throws Exception {
     var mapper = new ObjectMapper();
     var plan = Runner.capture(WindowSums.class.getName());
     var manifest = mapper.readTree(mapper.writeValueAsBytes(plan.manifest("derived")));
@@ -30,51 +30,8 @@ public class ProtocolTest {
     assertEquals("append", manifest.at("/events/running").asText());
     assertEquals("keep", manifest.at("/events/state").asText());
     assertEquals("ts", manifest.at("/inputs/events/3/0").asText());
-    var cut =
-        mapper.readValue(
-            """
-            {"upper":42,"changes":{"events":[{"key":"tuple(1,list(97),2,0)","val":"tuple()","time":41,"diff":1}]}}
-            """,
-            Host.Cut.class);
-    assertEquals(41, cut.changes().get("events").get(0).time());
     assertEquals("keep", manifest.at("/events/meta").asText());
     assertEquals(4, manifest.get("queries").size());
-    var event =
-        new Queries.Row(
-                new Queries.Key(new Queries.Prefix(9), new Bytes(new byte[] {-1})),
-                new Bytes(new byte[] {1}),
-                new byte[] {0, 2})
-            .event("entry", 1);
-    assertEquals("tuple(9,list(1,255))", event.key());
-    assertEquals("tuple(list(1,1),list(2,2))", event.val());
-    var http = new HttpHost("http://localhost", "token");
-    for (var keys : List.of(List.<String>of(), List.of(event.key(), event.key()))) {
-      var query = new Host.Query(Queries.PREFETCH, "flink_state", keys, 41);
-      var body = mapper.readTree(http.encode(query));
-      assertEquals(41, body.get("at").asLong());
-      assertEquals(query.program(), body.get("program").asText());
-      assertEquals(query.index(), body.at("/inputs/index").asText());
-      if (keys.isEmpty()) assertTrue(body.get("params").isEmpty());
-      else
-        assertEquals(
-            mapper.valueToTree(keys.stream().map(k -> List.of(k, "tuple()")).toList()),
-            body.at("/params/wanted"));
-    }
-    var answer =
-        mapper.readTree(
-            mapper.writeValueAsBytes(
-                Map.of(
-                    "at",
-                    41,
-                    "outputs",
-                    Map.of("found", List.of(List.of(event.key(), event.val(), event.diff()))))));
-    assertThrows(
-        IllegalStateException.class,
-        () -> HttpHost.decode(mapper, mapper.writeValueAsBytes(answer), 42));
-    var row =
-        Queries.parse(
-            HttpHost.decode(mapper, mapper.writeValueAsBytes(answer), 41).get(0), Queries.KEY);
-    assertEquals(event, row.event("entry", 1));
   }
 
   @Test
@@ -107,7 +64,7 @@ public class ProtocolTest {
     var event = Ddir.event(sink, r);
     assertEquals(-1, event.diff());
     r.setKind(org.apache.flink.types.RowKind.INSERT);
-    assertEquals(r, new Ddir(event.key()).row(sink.columns));
+    assertEquals(r, Ddir.row(event.key(), sink.columns, null));
   }
 
   @Test
@@ -120,13 +77,13 @@ public class ProtocolTest {
       var host = new FakeHost();
       host.empty(100);
       host.cuts.add(
-          new Host.Cut(
+          new FakeHost.Batch(
               201L,
               Map.of(
                   "events",
                   List.of(
-                      new Host.Change("tuple(1,list(65),0,4)", "tuple()", 200, 2),
-                      new Host.Change("tuple(2,list(65),0,3)", "tuple()", 200, -1)))));
+                      FakeHost.change(1, "A", 0, 4, 200, 2),
+                      FakeHost.change(2, "A", 0, 3, 200, -1)))));
       var plan = new Plan(env.getStreamGraph());
       if (deletes) {
         Worker.run(plan, OPTIONS, host);
