@@ -6,7 +6,8 @@ from the runtime's arrangements when it needs it, and only caches it. It holds n
 runtime's log does not. Killing either process at any point must not change the output.
 
 Pinned to Flink 2.4.0. State fits in the memory of the runtime, but need not fit in the worker's.
-A step costs what it touches, however much state there is. New jobs start from the rows that exist, unless told otherwise.
+A step costs what it touches, however much state there is. New jobs start from the rows that exist,
+unless told otherwise.
 
 ## Host changes (`src/ddir-host`)
 
@@ -24,25 +25,29 @@ A step costs what it touches, however much state there is. New jobs start from t
 The manifest that the worker installs with `PUT /program` (409 means that other sinks are installed):
 
 ```
-input state : ((List(int), List(int), List(int)), (List(int), List(int)));
+input state : ((int, List(int)), List(int));
+input entry : ((int, List(int)), (List(int), List(int)));
 input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
-input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
-output flink_state = state + meta + timer;
-output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
-output flink_entry = state + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+input timer : ((int, List(int)), (List(int), List(int)));
+output flink_state = (state | map((k, v) -> (k, ([1, 0], v)))) + entry + timer;
+output flink_timer = timer | map(((i, _), (s, b)) -> ((i, b), s));
+output flink_entry = entry + timer | map(((i, k), (s, v)) -> ((i, k, s), v));
 output flink_meta = meta;
 ```
 
-`events: {state: keep, meta: keep, timer: keep, <sink>: append...}`, `clock: events`,
-`queries: [flink_state, flink_entry, flink_timer, flink_meta]` and
-`outputs: {<schema>: {flink_state: [[operator,text],[name,text],[key,bytea],[subkey,bytea],[value,bytea]], <sink>: [...]}}`.
-The state table lets SQL look at a job's state. The queries only keep arrangements in memory.
+`events: {state: keep, entry: keep, meta: keep, timer: keep, <sink>: append...}`, `clock: events`,
+`queries: [flink_state, flink_entry, flink_timer, flink_meta]` and `outputs: {<schema>: {<sink>: [...]}}`.
+The queries only keep arrangements in memory. State is not a table in SQL.
 
-A row of `state` is a value of keyed state. The key is the serialized Flink key. The subkey is the
+The first column is the number of a state. `meta` assigns it to a state of an operator in the commit
+that first uses it, and never gives it to another. The key is the serialized Flink key. A row of
+`state` is a value of keyed state without a namespace. A row of `entry` has a subkey as well: the
 serialized namespace, followed by the serialized user key for a `MapState`, so each map entry has its
 own row. `meta` has all else: the job's position, serializers, watermarks, generators, operator and
 broadcast state. A row of `timer` has the key it fires for, the timer and the second it is due. Timers
 have no order, since Flink promises none between equal deadlines.
+
+Bytes are a list of their length and big-endian words of up to seven bytes.
 
 Start of the worker:
 1. `PUT /program`, then poll `GET /status` until it is `running` with an `upper` U. The last commit is
@@ -58,8 +63,8 @@ Step, for each line `{upper, changes}`: run the operators, then `POST /events` w
 value and 1 for the new one), timers, watermarks, the job row and the sinks' rows. The commit is
 atomic, and L becomes `upper-1`.
 
-**A commit's time is the input position,** except in the chunks of a first snapshot, see below. Materialize keeps the inputs readable from just before the
-least upper of the runtime's outputs. A commit that is later than the input it reflects would let that
+**A commit's time is the input position,** except in the chunks of a first snapshot, see below.
+Materialize keeps the inputs readable from just before the least upper of the runtime's outputs. A commit that is later than the input it reflects would let that
 input be compacted away before the worker has read it. So there is no commit that only fences, and a
 line whose `upper-1` is not later than L (possible for a new job only) waits for the next line. The
 worker fails if the returned time is not `upper-1`.
@@ -73,8 +78,8 @@ still works on L, so the worker asks again after a few milliseconds. A 410 or 42
 worker start over.
 
 ```
-input index : ((List(int), List(int), List(int)), (List(int), List(int)));
-input wanted : ((List(int), List(int), List(int)), ());
+input index : ((int, List(int)), (List(int), List(int)));
+input wanted : ((int, List(int)), ());
 output found = wanted | join(index, (k, (_, v)) -> (k, v)) | reduce(limit 257, (_, vals) -> vals);
 ```
 
@@ -106,8 +111,9 @@ NULL and `inject(1,x)` for a value of a nullable column. A boolean is 0 or 1.
   readable because the job's commits stay within 100 ms of it. Watermarks, timers and the clock wait
   for the last chunk, or rows would be late that are not late in one step. Readers can see the outputs
   fill up while this runs.
-- **A later change is not split,** however large. What it covers can start longer ago than the
-  runtime keeps readable once a part of it is committed.
+- **A later change is split only between input times.** The host joins changes that waited, and the
+  worker takes them apart again at 50,000 rows or more. The rows of one time stay together, however
+  many: a commit that covers some of them has no input position to resume from.
 - **Timers are in the runtime,** indexed by the second they are due. The worker knows which seconds
   have timers and loads those that are due. Setting a timer again asks the runtime whether it exists,
   unless the worker still knows.
@@ -115,29 +121,37 @@ NULL and `inject(1,x)` for a value of a nullable column. A boolean is 0 or 1.
   entries that changed.
 - **Changes that wait are committed together,** up to 64 steps. Each step keeps its own time, clock and
   timers, and reads go through what the earlier ones changed.
+- **Commits overlap with the next step.** One commit is in flight while the worker computes the next
+  group. Reads stay at the last acknowledged time L, under the changes of both groups. Each commit asks
+  the host to hold L. L only moves between steps, when no read is under way. If a commit fails, both
+  groups are dropped and the worker starts over.
+- **State is read ahead of the records that need it,** by up to six queries at once.
 - **A filter answers for keys that a new job has never stored.** It only holds for state that this
   process has written from the start, so a restarted worker asks the runtime.
 
 ## Performance
 
-Time of a step of `WindowSums`, 4 host workers, local disk and Postgres, on a shared machine:
+`WindowSums` at parallelism 1, next to the same job on Flink 2.4.0 with exactly-once checkpoints on
+local disk. The same shared machine with 16 cores, alternating runs. The runtime has 4 workers, local
+disk and Postgres.
 
-| Step | Cache of 256 MiB | No cache |
-|---|---|---|
-| 1 new id | 5.6 ms | 7.1 ms |
-| 500 new ids | 26 ms | 34 ms |
-| 200,000 new ids | 1.9 to 2.0 s, 0.9 s of it the commit | |
-
-The first snapshot, in a runtime of its own:
-
-| Rows | Time | Worker's peak memory | Host's peak memory |
+| | This runtime | Flink, RocksDB | Flink, state in memory |
 |---|---|---|---|
-| 600,000, in one step | 11 s | 2.6 GiB | 2.4 GiB |
-| 600,000, in chunks | 12 s | 0.8 GiB | 1.4 GiB |
-| 3,650,000, in chunks | 58 s | 1.1 GiB | 2.4 GiB |
+| Backlog of new ids | 212,000 to 216,000 rows/s | 175,000 to 191,000 rows/s | about 1,000,000 rows/s |
+| CPU time for 1M rows | 27 to 31 s | 13 s | |
+| 1,000 rows/s, input to durable output, p50 | 37 ms | 173 ms | 14 ms |
+| the same, p99 | 82 ms | 281 ms | 56 ms |
 
-The host's memory grows with the state, which it indexes. The commit is what is left to improve: JSON
-in both directions, and one DDIR integer for each byte.
+* Three runs of each for RocksDB and this runtime, of 2M rows here and 6M in Flink. Here the worker
+  had restarted on 15M to 20M ids of state, while Flink started from none.
+* Flink's output is durable once a checkpoint completes. Latency is with checkpoints every 100 ms on
+  RocksDB and every 10 ms in memory. With one every second, RocksDB takes 572 ms at p50. Throughput is
+  with one every second.
+* About 14 ms of the latency here is the write of the input table by Materialize.
+* The numbers for state in memory are from an earlier session on the same machine.
+* The host held 23M ids of state in 4.4 GiB.
+
+A first snapshot of 4M rows took 42 s. The worker used 2.0 GiB at most and the host 2.6 GiB.
 
 ## Parallelism above one (not built)
 
@@ -155,16 +169,13 @@ recovery stays as it is. Only the coordinator would change if subtasks moved to 
   each channel, generators and list state do need a rule. Reject a change that has none.
 - `maxParallelism` becomes a part of the job that cannot change.
 
-Threads speed up user code and serialization only. With `WindowSums` and steps of 200,000 rows, the
-commit takes 60% of the time (1.8 s of 3.0 s), nearly all of it for text, JSON and the host. Threads
-alone can make that job at most 1.7 times as fast. So, in this order:
+Threads speed up user code and serialization only. With `WindowSums`, a commit of 200,000 rows takes
+about 0.7 s and overlaps with the next step, so it limits the job to about 280,000 rows/s whatever the
+number of threads. So, in this order:
 
-1. Read and decode the next input while a step runs, and measure where the time goes.
+1. A binary form of rows for `/changes`, `/query` and `/events`, which helps all clients of the host.
 2. Subtasks in one process. Compare 1, 2, 4 and 8 with a MiniCluster, and repeat the kill test.
-3. A binary form of rows for `/changes`, `/query` and `/events`, which helps all clients of the host.
-4. Compute the next step while a commit is in flight. It reads at the time before, overlaid with the
-   changes that are in flight, and commits only after the other one has.
-5. Changing the parallelism, then several processes, if one is not enough.
+3. Changing the parallelism, then several processes, if one is not enough.
 
 A log for each partition would remove the single commit. It would also lose the consistent position of
 the job as soon as there is a second `keyBy`, so it is not a general answer.
@@ -175,7 +186,7 @@ the job as soon as there is a second `keyBy`, so it is not a general answer.
 - A new layout of the state needs a new runtime.
 - A resumed read can fetch old rows that persist filters out, if compaction has merged everything up
   to the read's start into one batch. It did not happen with 2M rows of history.
-- A byte takes one DDIR integer, and events are JSON text.
+- Events, changes and reads are JSON text.
 - Idle channels, watermark alignment, async I/O, bounded inputs and custom
   operators are rejected when the job starts.
 - The worker reaches into private fields of Flink 2.4.0, so an upgrade needs its tests.

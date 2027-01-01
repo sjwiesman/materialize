@@ -249,7 +249,7 @@ public class RecoveryTest {
               .filter(
                   e ->
                       e.input().equals("meta")
-                          && Queries.parse(new Host.Found(e.key(), e.val(), 1), Queries.KEY)
+                          && Queries.parse(new Host.Found(e.key(), e.val(), 1), Queries.META)
                               .key()
                               .name()
                               .equals("broadcast:rules"))
@@ -261,7 +261,7 @@ public class RecoveryTest {
   @Test
   public void bloomHasNoFalseNegatives() {
     var filter = new Evictions();
-    var prefix = new Queries.Prefix("uid", "name");
+    var prefix = new Queries.Prefix(1);
     for (int pass = 0; pass < 2; pass++)
       for (int i = 0; i < 100000; i++) {
         var key = new Queries.Key(prefix, new Bytes(StateRows.number(i)));
@@ -367,7 +367,7 @@ public class RecoveryTest {
             .timed(45);
     var state =
         new Queries.Row(
-                new Queries.Key("λ", "s", Bytes.EMPTY),
+                new Queries.Key(new Queries.Prefix(1), Bytes.EMPTY),
                 Bytes.EMPTY,
                 new byte[] {0, 9, 10, 99, 100, -1})
             .event("entry", -1)

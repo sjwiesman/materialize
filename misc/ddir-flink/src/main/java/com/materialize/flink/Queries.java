@@ -9,47 +9,100 @@
 
 package com.materialize.flink;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Consumer;
 
 final class Queries implements AutoCloseable {
-  private static final String INDEX =
-      "input index : ((List(int), List(int), List(int)), (List(int), List(int))); ";
-  static final String META = INDEX + "output found = index;";
+  private static final String INDEX = "input index : ((int, List(int)), (List(int), List(int))); ";
+  static final String META =
+      "input index : ((List(int), List(int), List(int)), (List(int), List(int))); output found ="
+          + " index;";
   static final String ALL =
       INDEX
           + """
-          input wanted : ((List(int), List(int), List(int)), ());
+          input wanted : ((int, List(int)), ());
           output found = wanted | join(index, (k, (_, v)) -> (k, v))\
           """;
   static final String KEY = ALL + ";";
   static final String PREFETCH = ALL + " | reduce(limit 257, (_, vals) -> vals);";
   static final String ENTRY =
       """
-      input index : ((List(int), List(int), List(int), List(int)), List(int));
-      input wanted : ((List(int), List(int), List(int), List(int)), ());
+      input index : ((int, List(int), List(int)), List(int));
+      input wanted : ((int, List(int), List(int)), ());
       output found = wanted | join(index, (k, (_, v)) -> (k, v));
       """;
   static final String SCAN =
       INDEX
           + """
-          input wanted : ((List(int), List(int)), ());
-          output found = index | map(((o, n, k), (s, v)) -> ((o, n), (k, s, v)))
-            | join(wanted, ((o, n), ((k, s, v), _)) -> ((o, n, k), (s, v)));
+          input wanted : (int, ());
+          output found = index | map(((i, k), (s, v)) -> (i, (k, s, v)))
+            | join(wanted, (i, ((k, s, v), _)) -> ((i, k), (s, v)));
           """;
 
-  static final String TIMER_INDEX =
-      "input index : ((List(int), List(int), List(int)), List(int)); ";
+  static final String TIMER_INDEX = "input index : ((int, List(int)), List(int)); ";
   static final String BUCKETS =
       TIMER_INDEX + "output found = index | map((k, _) -> (k, ())) | distinct;";
   static final String TIMERS =
       TIMER_INDEX
           + """
-          input wanted : ((List(int), List(int), List(int)), ());
+          input wanted : ((int, List(int)), ());
           output found = wanted | join(index, (k, (_, s)) -> (k, s));
           """;
 
-  private Map<StateRows.Label, NavigableSet<Long>> directory;
+  private final Map<StateRows.Label, Prefix> ids = new HashMap<>();
+  private final List<StateRows.Label> assigned = new ArrayList<>();
+
+  void restoreIds(StateRows state) {
+    var seen = new HashSet<Integer>();
+    for (var label : state.data.keySet()) {
+      if (label.uid().isEmpty() || !label.name().startsWith("id:")) continue;
+      var value = state.get(label.uid(), label.name());
+      if (value == null || value.length != 8)
+        throw new IllegalStateException("Invalid state ID for " + label);
+      int id = Math.toIntExact(ByteBuffer.wrap(value).getLong());
+      if (id <= 0 || !seen.add(id))
+        throw new IllegalStateException("Invalid or duplicate state ID " + id);
+      ids.put(label, new Prefix(id));
+    }
+    if (seen.stream().anyMatch(i -> i > ids.size()))
+      throw new IllegalStateException("Incomplete state ID dictionary");
+    for (var label : state.data.keySet()) {
+      if (!label.name().equals("serializer")) continue;
+      for (var key : state.data.get(label).keySet()) {
+        String name = new String(key.data, UTF_8);
+        if ((name.startsWith("keyed:") || name.startsWith("timer:"))
+            && !ids.containsKey(new StateRows.Label(label.uid(), "id:" + name)))
+          throw new IllegalStateException(
+              "Missing state ID for "
+                  + label.uid()
+                  + "/"
+                  + name
+                  + ". Packed state requires a fresh runtime");
+      }
+    }
+  }
+
+  Prefix prefix(String uid, String name) {
+    var label = new StateRows.Label(uid, "id:" + name);
+    return ids.computeIfAbsent(
+        label,
+        k -> {
+          assigned.add(k);
+          return new Prefix(Math.incrementExact(ids.size()));
+        });
+  }
+
+  void saveIds(StateRows next) {
+    for (var label : assigned)
+      next.put(label.uid(), label.name(), StateRows.number(ids.get(label).id()));
+    assigned.clear();
+  }
+
+  private Map<Prefix, NavigableSet<Long>> directory;
 
   NavigableSet<Long> buckets(String uid, String label) {
     if (directory == null) {
@@ -57,11 +110,11 @@ final class Queries implements AutoCloseable {
       for (var row : read(BUCKETS, List.of())) {
         var key = row.key();
         directory
-            .computeIfAbsent(new StateRows.Label(key.uid(), key.name()), k -> new TreeSet<>())
-            .add(java.nio.ByteBuffer.wrap(key.bytes()).getLong());
+            .computeIfAbsent(key.label(), k -> new TreeSet<>())
+            .add(ByteBuffer.wrap(key.bytes()).getLong());
       }
     }
-    return directory.getOrDefault(new StateRows.Label(uid, label), new TreeSet<>());
+    return directory.getOrDefault(prefix(uid, label), new TreeSet<>());
   }
 
   private final Host host;
@@ -90,6 +143,36 @@ final class Queries implements AutoCloseable {
           return read(PREFETCH, wanted, base);
         },
         readers);
+  }
+
+  // Read in parallel, then mutate Flink heaps on the worker in registration order.
+  final class TimerReads {
+    private final Deque<Runnable> pending = new ArrayDeque<>();
+    private int running;
+
+    void read(List<String> keys, Consumer<Row> apply) {
+      long base = at;
+      for (int i = 0; i < keys.size(); i += 2048) {
+        while (running >= PARALLELISM) pending.removeFirst().run();
+        var batch = keys.subList(i, Math.min(i + 2048, keys.size()));
+        var rows =
+            CompletableFuture.supplyAsync(() -> Queries.this.read(TIMERS, batch, base), readers);
+        running++;
+        pending.add(
+            () -> {
+              rows.join().forEach(apply);
+              running--;
+            });
+      }
+    }
+
+    void then(Runnable action) {
+      pending.add(action);
+    }
+
+    void finish() {
+      while (!pending.isEmpty()) pending.removeFirst().run();
+    }
   }
 
   void check() throws Exception {
@@ -125,47 +208,81 @@ final class Queries implements AutoCloseable {
     }
   }
 
-  record Prefix(String uid, String name, String text) {
-    Prefix(String uid, String name) {
-      this(uid, name, "tuple(" + Ddir.string(uid) + "," + Ddir.string(name));
+  record Prefix(int id, StateRows.Label meta) {
+    Prefix(int id) {
+      this(id, null);
     }
   }
 
   record Key(Prefix label, Bytes key) {
     Key(String uid, String name, Bytes key) {
-      this(new Prefix(uid, name), key);
+      this(new Prefix(0, new StateRows.Label(uid, name)), key);
     }
 
     String uid() {
-      return label.uid;
+      return label.meta.uid();
     }
 
     String name() {
-      return label.name;
-    }
-
-    String prefix() {
-      return label.text;
+      return label.meta.name();
     }
 
     byte[] bytes() {
       return key.data;
     }
 
-    String fields() {
-      return prefix() + "," + Ddir.bytes(bytes());
+    private void fields(Wire out) {
+      out.ascii("tuple(");
+      if (label.meta == null) out.number(label.id);
+      else {
+        out.list(uid().getBytes(UTF_8));
+        out.write(',');
+        out.list(name().getBytes(UTF_8));
+      }
+      out.write(',');
+      out.packed(bytes());
+    }
+
+    void write(Wire out) {
+      fields(out);
+      out.write(')');
     }
 
     String tuple() {
-      return Ddir.tuple(prefix(), bytes());
+      var out = new Wire(32 + 3 * bytes().length);
+      write(out);
+      return out.text();
     }
 
     String entry(Bytes sub) {
-      return fields() + "," + Ddir.bytes(sub.data) + ")";
+      var out = new Wire(64);
+      fields(out);
+      out.write(',');
+      out.packed(sub.data);
+      out.write(')');
+      return out.text();
     }
   }
 
   record Row(Key key, Bytes sub, byte[] value) {
+    void writeValue(Wire out, String input) {
+      if (input.equals("state")) {
+        out.packed(value);
+      } else {
+        out.ascii("tuple(");
+        out.packed(sub.data);
+        out.write(',');
+        out.packed(value);
+        out.write(')');
+      }
+    }
+
+    String valueText(String input) {
+      var out = new Wire(64);
+      writeValue(out, input);
+      return out.text();
+    }
+
     Host.Event event(String input, int diff) {
       return new Host.Event(input, null, this, diff, 0);
     }
@@ -188,15 +305,18 @@ final class Queries implements AutoCloseable {
       throw new IllegalStateException("Invalid state multiplicity " + row.diff());
     Ddir k = new Ddir(row.key()), v = new Ddir(row.val());
     k.expect("tuple(");
-    String uid = k.string();
+    Prefix prefix;
+    if (program.equals(META)) {
+      String uid = k.string();
+      k.expect(",");
+      prefix = new Prefix(0, new StateRows.Label(uid, k.string()));
+    } else prefix = new Prefix(k.integer());
     k.expect(",");
-    String name = k.string();
-    k.expect(",");
-    var key = new Key(uid, name, new Bytes(k.bytes()));
+    var key = new Key(prefix, new Bytes(k.packed()));
     if (program.equals(TIMERS) || program.equals(BUCKETS)) {
       k.expect(")");
       k.end();
-      var value = program.equals(TIMERS) ? v.bytes() : new byte[0];
+      var value = program.equals(TIMERS) ? v.packed() : new byte[0];
       if (program.equals(BUCKETS)) v.expect("tuple()");
       v.end();
       return new Row(key, Bytes.EMPTY, value);
@@ -204,15 +324,15 @@ final class Queries implements AutoCloseable {
     Bytes sub;
     if (entry) {
       k.expect(",");
-      sub = new Bytes(k.bytes());
+      sub = new Bytes(k.packed());
     } else {
       v.expect("tuple(");
-      sub = new Bytes(v.bytes());
+      sub = new Bytes(v.packed());
       v.expect(",");
     }
     k.expect(")");
     k.end();
-    byte[] value = v.bytes();
+    byte[] value = v.packed();
     if (!entry) v.expect(")");
     v.end();
     return new Row(key, sub, value);

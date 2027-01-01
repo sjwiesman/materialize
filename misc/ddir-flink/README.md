@@ -56,25 +56,34 @@ Use a fresh runtime. The permanent manifest requires four Keep inputs.
 Older manifests and job rows cannot be upgraded in place.
 
 ```
-input state : ((List(int), List(int), List(int)), (List(int), List(int)));
-input entry : ((List(int), List(int), List(int)), (List(int), List(int)));
+input state : ((int, List(int)), List(int));
+input entry : ((int, List(int)), (List(int), List(int)));
 input meta : ((List(int), List(int), List(int)), (List(int), List(int)));
-input timer : ((List(int), List(int), List(int)), (List(int), List(int)));
-output flink_state = state + entry + timer;
-output flink_timer = timer | map(((o, n, _), (s, b)) -> ((o, n, b), s));
-output flink_entry = entry + timer | map(((o, n, k), (s, v)) -> ((o, n, k, s), v));
+input timer : ((int, List(int)), (List(int), List(int)));
+output flink_state = (state | map((k, v) -> (k, ([1, 0], v)))) + entry + timer;
+output flink_timer = timer | map(((i, _), (s, b)) -> ((i, b), s));
+output flink_entry = entry + timer | map(((i, k), (s, v)) -> ((i, k, s), v));
 output flink_meta = meta;
 ```
 
-The event log holds durable state. All four program outputs are query
-indexes. Only job sinks (Append) get SQL tables by default. Pass
-`--state-table` on installation and every restart to also publish
-`flink_state(operator, name, key, subkey, value)` for SQL inspection.
+The event log holds durable state. The runtime indexes these four outputs
+for queries. Only job sinks (Append) get SQL tables.
 
-Single values in the void namespace use `state`. Maps and namespaced
-state use `entry`, with a row per subkey. Timer rows store the serialized
-timer as the subkey and its one-second bucket as the value. Progress,
-serializers, watermarks and operator state live in `meta`.
+Each keyed state and timer queue has a positive integer ID. The worker
+records the assignment under the operator UID and state name in `meta`
+in the first commit that needs it. Assignments survive operator removal.
+Progress, serializers, watermarks and operator state also live in `meta`.
+
+Serialized bytes start with a byte count followed by unsigned big-endian
+words of up to seven bytes. The first word takes the short group. For
+example, the eight-byte key 1000000 in state 3 becomes
+`tuple(3,list(8,0,1000000))`. Metadata names and SQL columns keep their
+ordinary encoding.
+
+Scalar state in the void namespace uses `state`. The program supplies
+the packed void namespace `[1, 0]` in the shared index. Maps and
+namespaced state use `entry`, with one row per subkey. Timer rows store
+the serialized timer as the subkey and its one-second bucket as the value.
 
 Each advancing live cut runs with its own clock, timers and watermarks.
 Processing time and TTL use `upper - 1`. Already waiting cuts can share
@@ -122,20 +131,24 @@ and accumulates until its cut can advance beyond the last commit.
 
 ## Limits
 
-* A live cut stays whole. A cut can span more time than the host retains
-  behind a commit. Reading it again after a partial commit could lose
-  the beginning. The reader can also have one more cut in flight.
+* A live cut that joined several input times runs as one step for each
+  50,000 or more records. It splits only between times, and each part
+  commits at the time of its last record. The rows of one time stay
+  whole, because a commit that covers some of them has no input position
+  to resume from. The reader can also have one more cut in flight.
 * Groups flush at 64 steps, 50,000 input records or about 8 MiB of event
   data, checked between steps. Allow space for a whole step, its queues,
   the pending commit and changed state from both groups. Snapshot chunk
   size grows above 3.2 million rows.
 * `--cache-mb` sets an approximate shared keyed-state budget in MiB
   (default 256). Eviction follows successful commits. Zero evicts every
-  bucket once its last use is acknowledged. A separate 2 MiB Bloom filter can reject misses after eviction
-  for states created in this execution. Recovered states always consult
-  the host on a miss.
+  bucket once its last use is acknowledged. A separate 2 MiB Bloom filter
+  can reject misses after eviction for states created in this execution.
+  Recovered states always consult the host on a miss.
 * Stages read ahead one slice of 32,768 queued records while processing
-  the current slice. Slices do not advance clocks or split commits.
+  the current slice. A large first slice can start reading while upstream
+  operators are still producing records. Reads finish within the step.
+  Slices do not advance clocks or split commits.
   Up to six prefetches run concurrently, with up to 8,192 keys each
   (1,024 if the batch includes maps or namespaced state).
   Prefetch stops at 257 rows per state and key. Larger groups use point
@@ -143,7 +156,8 @@ and accumulates until its cut can advance beyond the last commit.
   empty map can load a whole group. `applyToKeyedState` and `getKeys` scan
   the requested state. TTL expires on access. Incremental cleanup is disabled.
 * Recovery reads metadata and the distinct timer buckets. Operator lists
-  and broadcast maps stay in memory. The timer heap loads buckets through
+  and broadcast maps stay in memory. Due queues read concurrently and
+  update their heaps on the worker thread. Each heap loads buckets through
   the current processing time or input watermark, including the rest of
   that second. A dense bucket or a large time jump can load many timers.
   An emptied future bucket may stay in the directory until due or restart.

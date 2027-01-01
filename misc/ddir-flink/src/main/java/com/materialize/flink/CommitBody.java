@@ -41,14 +41,9 @@ record CommitBody(ObjectMapper json, long after, long at, List<Host.Event> event
         if (row == null) {
           buffer.writeBytes(e.sink().data);
         } else {
-          buffer.ascii(row.key().prefix());
-          buffer.write(',');
-          buffer.list(row.key().bytes());
-          buffer.ascii(")\",\"val\":\"tuple(");
-          buffer.list(row.sub().data);
-          buffer.write(',');
-          buffer.list(row.value());
-          buffer.write(')');
+          row.key().write(buffer);
+          buffer.ascii("\",\"val\":\"");
+          row.writeValue(buffer, e.input());
         }
         buffer.write('"');
         if (e.diff() != 1) {

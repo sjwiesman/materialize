@@ -45,7 +45,7 @@ final class RowTable extends StateTable<Object, Object, Object> {
     this.cache = cache;
     this.fresh = fresh;
     committed = !fresh;
-    prefix = new Prefix(uid, "keyed:" + info.getName());
+    prefix = cache.queries.prefix(uid, "keyed:" + info.getName());
     if (info.getStateType() == org.apache.flink.api.common.state.StateDescriptor.Type.MAP
         || !((Object) info.getNamespaceSerializer() instanceof VoidNamespaceSerializer))
       cache.entries.add(prefix);
@@ -95,7 +95,7 @@ final class RowTable extends StateTable<Object, Object, Object> {
     if (groups == null) {
       for (var bucket : flight) track(bucket);
       if (committed) {
-        var rows = cache.queries.read(SCAN, List.of(address(Bytes.EMPTY).prefix() + ")"));
+        var rows = cache.queries.read(SCAN, List.of(Integer.toString(prefix.id())));
         for (var row : rows) track(cache.bucket(row.key(), true)).load(row);
       }
       groups = new HashMap<>();

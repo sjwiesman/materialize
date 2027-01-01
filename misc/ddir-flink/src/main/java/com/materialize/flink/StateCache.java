@@ -18,7 +18,8 @@ import org.apache.flink.core.memory.*;
 
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class StateCache {
-  private final LinkedHashMap<Key, Bucket> cache = new LinkedHashMap<>(16, .75f, true);
+  private static final int BATCH = 8192;
+  private final LinkedHashMap<Key, Bucket> cache = new LinkedHashMap<>(BATCH, .75f, true);
   final Set<Prefix> entries = new HashSet<>();
   private final Set<Prefix> fresh = new HashSet<>();
   private final Set<Prefix> evicted = new HashSet<>();
@@ -48,7 +49,22 @@ final class StateCache {
     return evicted.contains(prefix);
   }
 
+  private Runnable first;
+
+  boolean startFirst(Collection<Key> keys) {
+    if (first != null || keys.size() < BATCH) return false;
+    first = readAhead(keys);
+    return true;
+  }
+
+  private void finishFirst() {
+    if (first == null) return;
+    first.run();
+    first = null;
+  }
+
   void prefetch(Collection<Key> keys) {
+    finishFirst();
     readAhead(keys).run();
   }
 
@@ -56,7 +72,7 @@ final class StateCache {
     var missing = new ArrayList<Key>(keys.size());
     for (var key : keys) if (cache.get(key) == null) missing.add(key);
     var pending = new ArrayDeque<Runnable>();
-    int size = missing.stream().anyMatch(k -> entries.contains(k.label())) ? 1024 : 8192;
+    int size = missing.stream().anyMatch(k -> entries.contains(k.label())) ? 1024 : BATCH;
     for (int i = 0; i < missing.size(); i += size) {
       if (pending.size() == PARALLELISM) pending.removeFirst().run();
       var batch = missing.subList(i, Math.min(i + size, missing.size()));
@@ -76,22 +92,26 @@ final class StateCache {
     return () -> pending.forEach(Runnable::run);
   }
 
+  private Bucket create(Key key) {
+    var bucket = new Bucket(key);
+    bytes += bucket.weight;
+    return bucket;
+  }
+
   Bucket bucket(Key key, boolean empty) {
-    return cache.computeIfAbsent(
-        key,
-        k -> {
-          var created = new Bucket(k);
-          bytes += created.weight;
-          if (!empty) {
-            var rows = queries.read(PREFETCH, List.of(key.tuple()));
-            rows.forEach(created::load);
-            created.complete = rows.size() < 257;
-          }
-          return created;
-        });
+    if (empty) return cache.computeIfAbsent(key, this::create);
+    var bucket = cache.get(key);
+    if (bucket != null) return bucket;
+    var rows = queries.read(PREFETCH, List.of(key.tuple()));
+    bucket = create(key);
+    rows.forEach(bucket::load);
+    bucket.complete = rows.size() < 257;
+    cache.put(key, bucket);
+    return bucket;
   }
 
   void save(List<Host.Event> events) {
+    finishFirst();
     for (Cell cell : touched) cell.save(events);
     touched.clear();
   }
@@ -128,6 +148,7 @@ final class StateCache {
   final class Bucket {
     final Key key;
     private Cell single;
+    private Cell recent;
     private NavigableMap<Bytes, Cell> rows;
 
     Collection<Cell> cells() {
@@ -136,7 +157,10 @@ final class StateCache {
     }
 
     Cell find(Bytes sub) {
-      if (rows != null) return rows.get(sub);
+      if (rows != null) {
+        if (recent == null || !recent.sub.equals(sub)) recent = rows.get(sub);
+        return recent;
+      }
       return single != null && single.sub.equals(sub) ? single : null;
     }
 
@@ -154,6 +178,7 @@ final class StateCache {
     }
 
     void remove(Bytes sub) {
+      recent = null;
       if (rows == null) single = null;
       else {
         rows.remove(sub);
@@ -248,6 +273,7 @@ final class StateCache {
     }
 
     void save(List<Host.Event> events) {
+      finishFirst();
       byte[] next = present ? encode(serializer, value, nullable) : null;
       if (!Arrays.equals(before, next)) {
         String input = entries.contains(bucket.key.label()) ? "entry" : "state";

@@ -23,17 +23,12 @@ public class ProtocolTest {
   public void wireFormat() throws Exception {
     var mapper = new ObjectMapper();
     var plan = Runner.capture(WindowSums.class.getName());
-    var manifest = mapper.readTree(mapper.writeValueAsBytes(plan.manifest("derived", true)));
-    assertTrue(
-        mapper
-            .valueToTree(plan.manifest("derived", false))
-            .at("/outputs/derived/flink_state")
-            .isMissingNode());
+    var manifest = mapper.readTree(mapper.writeValueAsBytes(plan.manifest("derived")));
+    assertTrue(manifest.at("/outputs/derived/flink_state").isMissingNode());
     assertEquals("keep", manifest.at("/events/entry").asText());
     assertEquals("events", manifest.get("clock").asText());
     assertEquals("append", manifest.at("/events/running").asText());
     assertEquals("keep", manifest.at("/events/state").asText());
-    assertEquals("bytea", manifest.at("/outputs/derived/flink_state/3/1").asText());
     assertEquals("ts", manifest.at("/inputs/events/3/0").asText());
     var cut =
         mapper.readValue(
@@ -43,16 +38,15 @@ public class ProtocolTest {
             Host.Cut.class);
     assertEquals(41, cut.changes().get("events").get(0).time());
     assertEquals("keep", manifest.at("/events/meta").asText());
-    assertEquals("subkey", manifest.at("/outputs/derived/flink_state/3/0").asText());
     assertEquals(4, manifest.get("queries").size());
     var event =
         new Queries.Row(
-                new Queries.Key("uid", "v", new Bytes(new byte[] {-1})),
+                new Queries.Key(new Queries.Prefix(9), new Bytes(new byte[] {-1})),
                 new Bytes(new byte[] {1}),
                 new byte[] {0, 2})
-            .event("state", 1);
-    assertEquals("tuple(list(117,105,100),list(118),list(255))", event.key());
-    assertEquals("tuple(list(1),list(0,2))", event.val());
+            .event("entry", 1);
+    assertEquals("tuple(9,list(1,255))", event.key());
+    assertEquals("tuple(list(1,1),list(2,2))", event.val());
     var http = new HttpHost("http://localhost", "token");
     for (var keys : List.of(List.<String>of(), List.of(event.key(), event.key()))) {
       var query = new Host.Query(Queries.PREFETCH, "flink_state", keys, 41);
@@ -80,7 +74,7 @@ public class ProtocolTest {
     var row =
         Queries.parse(
             HttpHost.decode(mapper, mapper.writeValueAsBytes(answer), 41).get(0), Queries.KEY);
-    assertEquals(event, row.event("state", 1));
+    assertEquals(event, row.event("entry", 1));
   }
 
   @Test

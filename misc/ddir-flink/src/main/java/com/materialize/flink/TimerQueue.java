@@ -104,9 +104,8 @@ final class TimerQueue<
   void due(
       long time,
       Collection<Object> keys,
-      Queries queries,
-      String uid,
-      String label,
+      Queries.TimerReads reads,
+      Prefix prefix,
       TypeSerializer<?> serializer,
       Object operator) {
     T previous = peek();
@@ -114,30 +113,35 @@ final class TimerQueue<
     if (end > through) {
       var wanted = new ArrayList<String>();
       for (long bucket : buckets.subSet(through, false, end, true))
-        wanted.add(new Key(uid, label, new Bytes(StateRows.number(bucket))).tuple());
-      for (int i = 0; i < wanted.size(); i += 2048) {
-        for (var row : queries.read(TIMERS, wanted.subList(i, Math.min(i + 2048, wanted.size())))) {
-          T timer = (T) decode(serializer, row.value(), false);
-          if (edits.getOrDefault(timer, known.getOrDefault(timer, true))) super.add(timer);
-        }
-      }
-      // Earlier logical steps in this commit are not in the arrangement yet.
-      known.forEach(
-          (timer, present) -> {
-            if (present
-                && !edits.containsKey(timer)
-                && bucket(timer) > through
-                && bucket(timer) <= end) super.add(timer);
+        wanted.add(new Key(prefix, new Bytes(StateRows.number(bucket))).tuple());
+      reads.read(
+          wanted,
+          row -> {
+            T timer = (T) decode(serializer, row.value(), false);
+            if (edits.getOrDefault(timer, known.getOrDefault(timer, true))) super.add(timer);
           });
-      edits.forEach(
-          (timer, present) -> {
-            if (present && bucket(timer) > through && bucket(timer) <= end) super.add(timer);
-          });
-      buckets.headSet(end, true).clear();
-      through = end;
     }
-    if (operator != null && previous != peek() && peek() != null) wake(operator);
-    collect(1, time, keys);
+    reads.then(
+        () -> {
+          if (end > through) {
+            // Earlier logical steps in this commit are not in the arrangement yet.
+            known.forEach(
+                (timer, present) -> {
+                  if (present
+                      && !edits.containsKey(timer)
+                      && bucket(timer) > through
+                      && bucket(timer) <= end) super.add(timer);
+                });
+            edits.forEach(
+                (timer, present) -> {
+                  if (present && bucket(timer) > through && bucket(timer) <= end) super.add(timer);
+                });
+            buckets.headSet(end, true).clear();
+            through = end;
+          }
+          if (operator != null && previous != peek() && peek() != null) wake(operator);
+          collect(1, time, keys);
+        });
   }
 
   // Flink arms a processing-time callback only when registration changes the heap head.
@@ -195,7 +199,7 @@ final class TimerQueue<
     var wanted = new ArrayList<String>();
     var rows = new LinkedHashMap<String, Row>();
     var additions = new HashSet<String>();
-    var prefix = new Prefix(uid, label);
+    var prefix = queries.prefix(uid, label);
     edits.forEach(
         (timer, present) -> {
           var key = new Key(prefix, new Bytes(encode(keys, timer.getKey(), false)));

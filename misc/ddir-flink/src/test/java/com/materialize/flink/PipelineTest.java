@@ -114,7 +114,7 @@ public class PipelineTest {
     for (var options : CACHES)
       for (long target : List.of(2L, 3L, 4L, 5L)) {
         var probe =
-            new Queries.Key("model", "keyed:value", new Bytes(StateRows.number(11 + target)))
+            new Queries.Key(new Queries.Prefix(1), new Bytes(StateRows.number(11 + target)))
                 .tuple();
         for (boolean appended : List.of(false, true))
           for (boolean fail : List.of(false, true)) {
@@ -132,6 +132,41 @@ public class PipelineTest {
   }
 
   @Test
+  public void mergedCutsSplitBetweenTimes() throws Exception {
+    var env = environment();
+    var out = new MzSink("out", new Column("result", "text"));
+    WindowSums.source("events").stream(env)
+        .keyBy(r -> (Long) r.getField(0), Types.LONG)
+        .map(new ModelTest.Execute(), Types.ROW(Types.STRING))
+        .uid("model")
+        .sinkTo(out);
+    var plan = new Plan(env.getStreamGraph());
+    var single = new FakeHost();
+    var merged = new FakeHost();
+    single.empty(1);
+    merged.empty(1);
+    var all = new ArrayList<Host.Change>();
+    int id = 0;
+    for (long time = 2; time <= 5; time++) {
+      var changes = new ArrayList<Host.Change>();
+      // The third and fourth time only fill a part together.
+      int rows = time == 3 ? 10 : Worker.GROUP_ROWS + 10;
+      for (int i = 0; i < rows; i++, id++)
+        changes.add(
+            new Host.Change("tuple(" + id % 5000 + ",list(97),0," + id + ")", "tuple()", time, 1));
+      single.cuts.add(new Host.Cut(time + 1, Map.of("events", changes)));
+      all.addAll(changes);
+    }
+    single.cuts.add(new Host.Cut(8L, Map.of()));
+    merged.cuts.add(new Host.Cut(8L, Map.of("events", all)));
+    Worker.run(plan, OPTIONS, single);
+    Worker.run(plan, OPTIONS, merged);
+    assertEquals(7, merged.last);
+    assertEquals(single.values(out), merged.values(out));
+    assertEquals("the snapshot and three parts", 4, merged.commits);
+  }
+
+  @Test
   public void partialMapLoadsOverPendingTombstones() throws Exception {
     var env = environment();
     WindowSums.source("events").stream(env)
@@ -143,7 +178,7 @@ public class PipelineTest {
     var reference = new FakeHost();
     for (int i = 1; i <= 6; i++) reference.add(i, i, i);
     reference.restart(plan, false, CacheTest.ZERO);
-    var key = new Queries.Key("large", "keyed:m", new Bytes(new byte[] {0, 0, 0, 1}));
+    var key = new Queries.Key(new Queries.Prefix(1), new Bytes(new byte[] {0, 0, 0, 1}));
     String probe = key.entry(new Bytes(new byte[] {0}).append(StateRows.number(297)));
     for (var options : CACHES)
       for (boolean appended : List.of(false, true)) {
@@ -175,7 +210,9 @@ public class PipelineTest {
       queue.save("op", "timer", IntSerializer.INSTANCE, serializer, queries, changes);
       queue.committed();
       var due = new ArrayList<Object>();
-      queue.due(1000, due, queries, "op", "timer", serializer, null);
+      var reads = queries.new TimerReads();
+      queue.due(1000, due, reads, queries.prefix("op", "timer"), serializer, null);
+      reads.finish();
       assertEquals(List.of(42), due);
     }
   }

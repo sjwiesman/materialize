@@ -27,9 +27,10 @@ final class Ddir {
     return append(new StringBuilder(6 + 4 * bytes.length), bytes).toString();
   }
 
-  static String tuple(String prefix, byte[] bytes) {
-    var out = new StringBuilder(prefix.length() + 8 + 4 * bytes.length);
-    return append(out.append(prefix).append(','), bytes).append(')').toString();
+  static String packed(byte[] bytes) {
+    var out = new Wire(16 + bytes.length * 3);
+    out.packed(bytes);
+    return out.text();
   }
 
   private static StringBuilder append(StringBuilder out, byte[] bytes) {
@@ -95,10 +96,41 @@ final class Ddir {
     if (pos != text.length()) throw new IllegalArgumentException("Trailing data at " + pos);
   }
 
-  private String number() {
+  private int token() {
     int start = pos;
-    while (pos < text.length() && ",)".indexOf(text.charAt(pos)) < 0) pos++;
-    return text.substring(start, pos);
+    while (pos < text.length() && text.charAt(pos) != ',' && text.charAt(pos) != ')') pos++;
+    return start;
+  }
+
+  int integer() {
+    int start = token();
+    return Integer.parseInt(text, start, pos, 10);
+  }
+
+  private long bigint() {
+    int start = token();
+    return Long.parseLong(text, start, pos, 10);
+  }
+
+  byte[] packed() {
+    expect("list(");
+    int length = integer();
+    if (length < 0 || length > 7L * (text.length() - pos))
+      throw new IllegalArgumentException("Invalid packed length");
+    byte[] result = new byte[length];
+    for (int i = 0; i < length; ) {
+      expect(",");
+      long word = bigint();
+      int end = Wire.groupEnd(i, length);
+      for (int j = end - 1; j >= i; j--) {
+        result[j] = (byte) word;
+        word >>>= 8;
+      }
+      if (word != 0) throw new IllegalArgumentException("Invalid packed word");
+      i = end;
+    }
+    expect(")");
+    return result;
   }
 
   byte[] bytes() {
@@ -106,7 +138,7 @@ final class Ddir {
     var out = new ByteArrayOutputStream();
     if (!take(")")) {
       do {
-        int b = Integer.parseInt(number());
+        int b = integer();
         if (b < 0 || b > 255) throw new IllegalArgumentException("Invalid byte " + b);
         out.write(b);
       } while (take(","));
@@ -130,10 +162,11 @@ final class Ddir {
           switch (columns.get(i).type()) {
             case "text" -> string();
             case "bytea" -> bytes();
-            case "integer" -> Integer.valueOf(number());
-            case "bigint" -> Long.valueOf(number());
-            case "boolean" -> Integer.parseInt(number()) != 0;
-            case "double precision" -> Double.valueOf(number().replace("inf", "Infinity"));
+            case "integer" -> integer();
+            case "bigint" -> bigint();
+            case "boolean" -> integer() != 0;
+            case "double precision" ->
+                Double.valueOf(text.substring(token(), pos).replace("inf", "Infinity"));
             default -> throw new IllegalArgumentException("Unknown column type");
           };
       if (some) expect(")");

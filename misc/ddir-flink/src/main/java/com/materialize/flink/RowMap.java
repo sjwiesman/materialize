@@ -34,14 +34,17 @@ final class RowMap extends StateMap<Object, Object, Object> {
     return table.getMetaInfo().getStateType() == StateDescriptor.Type.MAP;
   }
 
-  private Bytes unit;
+  private Bytes encoded;
+  private Object namespace;
 
   private Bytes prefix(Object ns) {
-    if (ns == VoidNamespace.INSTANCE) {
-      if (unit == null) unit = new Bytes(encode(table.getNamespaceSerializer(), ns, false));
-      return unit;
+    var serializer = table.getNamespaceSerializer();
+    if (!serializer.isImmutableType()) return new Bytes(encode(serializer, ns, false));
+    if (!ns.equals(namespace)) {
+      encoded = new Bytes(encode(serializer, ns, false));
+      namespace = ns;
     }
-    return new Bytes(encode(table.getNamespaceSerializer(), ns, false));
+    return encoded;
   }
 
   private Cell cell(Object key, Object ns) {

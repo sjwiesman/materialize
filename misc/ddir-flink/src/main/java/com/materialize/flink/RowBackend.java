@@ -139,7 +139,14 @@ final class RowBackend implements StateBackend {
     return old.entries(uid, name).entrySet();
   }
 
-  void due(boolean event, long time, Collection<Object> keys, Object operator) {
+  void due(
+      boolean event,
+      long time,
+      Set<Queries.Key> wanted,
+      Object operator,
+      Queries.TimerReads reads) {
+    if (timers.isEmpty()) return;
+    var keys = new ArrayList<Object>();
     timers.forEach(
         (name, wrapper) -> {
           if (event == name.startsWith("_timer_state/event_"))
@@ -147,11 +154,14 @@ final class RowBackend implements StateBackend {
                 .due(
                     time,
                     keys,
-                    cache.queries,
-                    uid,
-                    "timer:" + name,
+                    reads,
+                    cache.queries.prefix(uid, "timer:" + name),
                     wrapper.getMetaInfo().getElementSerializer(),
                     event ? null : operator);
+        });
+    reads.then(
+        () -> {
+          if (!keys.isEmpty()) prefetch(keys.stream().map(this::prepare).toList(), wanted);
         });
   }
 
@@ -170,10 +180,6 @@ final class RowBackend implements StateBackend {
 
   Bytes prepare(Object key) {
     return key == null || tables.isEmpty() ? null : keyBytes(key);
-  }
-
-  void prefetchTimers(Collection<Object> keys, Set<Queries.Key> wanted) {
-    if (!keys.isEmpty()) prefetch(keys.stream().map(this::prepare).toList(), wanted);
   }
 
   void prefetch(Collection<Bytes> keys, Set<Queries.Key> wanted) {
@@ -208,6 +214,7 @@ final class RowBackend implements StateBackend {
     for (var wrapper : timers.values()) {
       var meta = wrapper.getMetaInfo();
       String label = "timer:" + meta.getName();
+      cache.queries.prefix(uid, label);
       rows.serializer(uid, label, meta.snapshot());
     }
     operators.save(rows);

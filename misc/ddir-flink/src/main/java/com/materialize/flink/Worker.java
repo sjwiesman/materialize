@@ -19,17 +19,9 @@ import org.apache.flink.types.*;
 final class Worker implements AutoCloseable {
   static final long DEFAULT_CACHE_MB = 256;
 
-  record Options(
-      String schema,
-      String job,
-      boolean existing,
-      boolean allowRemoved,
-      long cacheMb,
-      boolean stateTable) {
-    Options(String schema, String job, boolean existing, boolean allowRemoved, long cacheMb) {
-      this(schema, job, existing, allowRemoved, cacheMb, false);
-    }
+  static final int GROUP_ROWS = 50_000;
 
+  record Options(String schema, String job, boolean existing, boolean allowRemoved, long cacheMb) {
     Options(String schema, String job, boolean existing, boolean allowRemoved) {
       this(schema, job, existing, allowRemoved, DEFAULT_CACHE_MB);
     }
@@ -58,7 +50,7 @@ final class Worker implements AutoCloseable {
   }
 
   static void run(Plan plan, Options options, Host host, int chunkSize) throws Exception {
-    long last = host.start(plan.manifest(options.schema, options.stateTable));
+    long last = host.start(plan.manifest(options.schema));
     var queries = new Queries(host, last);
     try {
       execute(plan, options, host, queries, chunkSize);
@@ -166,21 +158,38 @@ final class Worker implements AutoCloseable {
               });
       long time = cut.upper() - 1;
       // The first live cuts can fall within the commit times used by the snapshot.
-      if (time > previous) {
-        pending.sort(Input.ORDER);
-        step(Progress.complete(time), pending);
-        for (var input : pending) rows = Math.addExact(rows, Math.abs(input.diff()));
-        pending.clear();
-        previous = time;
+      if (time <= previous) continue;
+      pending.sort(Input.ORDER);
+      // The host joins changes that waited into one cut. Splitting it at the times of its rows lets
+      // the commit of one part overlap with the next.
+      for (int start = 0, end; start < pending.size() || previous < time; start = end) {
+        end = part(pending, start, previous);
+        long at = end == pending.size() ? time : pending.get(end - 1).time();
+        var inputs = pending.subList(start, end);
+        step(Progress.complete(at), inputs);
+        for (var input : inputs) rows = Math.addExact(rows, Math.abs(input.diff()));
+        previous = at;
         steps++;
+        if (steps >= 64
+            || rows >= GROUP_ROWS
+            || groupBytes >= 8L * 1024 * 1024
+            || (at == time && !cursor.ready())) {
+          submit(host, previous);
+          steps = 0;
+          rows = 0;
+        }
       }
-      if (steps > 0
-          && (steps >= 64 || rows >= 50000 || groupBytes >= 8L * 1024 * 1024 || !cursor.ready())) {
-        submit(host, previous);
-        steps = 0;
-        rows = 0;
-      }
+      pending.clear();
     }
+  }
+
+  /** The end of the next part of a sorted cut. It never divides the rows of one time. */
+  private static int part(List<Input> pending, int start, long previous) {
+    int end = Math.min(start + GROUP_ROWS, pending.size());
+    while (end < pending.size()
+        && (pending.get(end - 1).time() <= previous
+            || pending.get(end).time() == pending.get(end - 1).time())) end++;
+    return end;
   }
 
   private Worker(Plan plan, Options options, StateRows state, Queries queries, Progress saved)
@@ -255,34 +264,46 @@ final class Worker implements AutoCloseable {
     return row;
   }
 
+  private void processingTimers(long clock, Set<Queries.Key> wanted, Queries.TimerReads timers) {
+    for (var stage : stages.values()) stage.prefetchTimers(clock, wanted, timers);
+  }
+
   private void step(Progress position, List<Input> pending) throws Exception {
     int first = events.size();
     long time = position.commit();
+    boolean split = position.total() > position.size();
+    var timers = cache.queries.new TimerReads();
+    var wanted = new LinkedHashSet<Queries.Key>();
+    if (!split) processingTimers(position.clock(), wanted, timers);
     for (var input : pending) {
       var out = outputs.get(plan.inputs.get(input.name()));
       long copies = input.diff() < 0 ? Math.negateExact(input.diff()) : input.diff();
       for (long i = 0; i < copies; i++)
         out.collect(new StreamRecord<>(i == copies - 1 ? input.row() : copy(input)));
     }
-    boolean split = position.total() > position.size();
     if (split) {
       for (var stage : stages.values()) stage.hold(true);
       runStages(time, false, position.partial());
       if (!position.partial()) {
         for (var stage : stages.values()) stage.hold(false);
+        processingTimers(position.clock(), wanted, timers);
       }
     }
     if (!position.partial()) {
-      advance(position.clock());
+      prefetch(wanted, timers);
+      task.clock.advance(position.clock());
+      task.drain();
       runStages(time, true, true);
     }
     StateRows next = new StateRows();
     next.put("", options.job, position.bytes());
     for (var stage : stages.values()) stage.save(time, next);
-    state.update(next, events);
+
     cache.queries.check();
     cache.save(events);
     for (var stage : stages.values()) stage.saveTimers(events);
+    cache.queries.saveIds(next);
+    state.update(next, events);
     for (int i = first; i < events.size(); i++) {
       var event = events.get(i);
       groupBytes += event.estimate();
@@ -290,23 +311,16 @@ final class Worker implements AutoCloseable {
     }
   }
 
-  private void advance(long time) throws Exception {
-    var wanted = new LinkedHashSet<Queries.Key>();
-    for (var stage : stages.values()) stage.prefetchTimers(time, wanted);
-    prefetch(wanted);
-    task.clock.advance(time);
-    task.drain();
-  }
-
-  private void prefetch(Set<Queries.Key> wanted) {
-    for (var stage : ready) stage.prefetch(wanted);
+  private void prefetch(Set<Queries.Key> wanted, Queries.TimerReads timers) {
+    for (var stage : ready) stage.prefetch(wanted, timers);
+    timers.finish();
     ready.clear();
     cache.prefetch(wanted);
   }
 
   private void runStages(long time, boolean tick, boolean prepare) throws Exception {
     for (var stage : stages.values()) {
-      if (!ready.isEmpty()) prefetch(new LinkedHashSet<>());
+      if (!ready.isEmpty()) prefetch(new LinkedHashSet<>(), cache.queries.new TimerReads());
       stage.run(task, time, tick, prepare);
       task.drain();
     }

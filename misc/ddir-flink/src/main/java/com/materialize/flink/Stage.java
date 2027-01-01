@@ -141,6 +141,11 @@ final class Stage implements AutoCloseable {
           Object key = selector == null ? null : selector.getKey(copy.getValue());
           Bytes bytes = backend.prepare(key);
           keys.add(bytes);
+          if (keys.size() == SLICE) {
+            var wanted = new LinkedHashSet<Queries.Key>(SLICE * 4 / 3 + 1);
+            backend.prefetch(keys.subList(prefetched, SLICE), wanted);
+            if (cache.startFirst(wanted)) prefetched = SLICE;
+          }
           ready.add(Stage.this);
           if (immutable && bytes != null) {
             queue.add(
@@ -171,18 +176,14 @@ final class Stage implements AutoCloseable {
       output.emitWatermark(new Watermark(generator.emitted()));
   }
 
-  void prefetchTimers(long time, Set<Queries.Key> wanted) {
-    var due = new ArrayList<Object>();
-    backend.due(false, time, due, operator);
-    backend.prefetchTimers(due, wanted);
+  void prefetchTimers(long time, Set<Queries.Key> wanted, Queries.TimerReads reads) {
+    backend.due(false, time, wanted, operator, reads);
   }
 
-  void prefetch(Set<Queries.Key> wanted) {
+  void prefetch(Set<Queries.Key> wanted, Queries.TimerReads reads) {
     long watermark = Arrays.stream(queuedMarks).min().orElseThrow();
     if (watermark > Arrays.stream(marks).min().orElseThrow()) {
-      var due = new ArrayList<Object>();
-      backend.due(true, watermark, due, operator);
-      backend.prefetchTimers(due, wanted);
+      backend.due(true, watermark, wanted, operator, reads);
     }
     int end = Math.min(keys.size(), SLICE);
     backend.prefetch(keys.subList(prefetched, end), wanted);

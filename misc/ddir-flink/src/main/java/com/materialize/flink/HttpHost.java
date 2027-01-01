@@ -74,8 +74,7 @@ final class HttpHost implements Host {
       throw new Retry(new IOException("Commit conflict or expired hold: " + response.statusCode()));
     if (response.statusCode() == 409 && path.equals("/program"))
       throw new IllegalStateException(
-          "Incompatible manifest. Check --state-table or install the split state layout in a fresh"
-              + " runtime");
+          "Incompatible manifest. Packed state requires a fresh runtime");
     check(response.statusCode(), response.body());
     return response.body();
   }

@@ -34,6 +34,7 @@ final class StateRows {
       if (entries.putIfAbsent(id, row.value()) != null)
         throw new IllegalStateException("Duplicate metadata " + k);
     }
+    queries.restoreIds(rows);
     return rows;
   }
 

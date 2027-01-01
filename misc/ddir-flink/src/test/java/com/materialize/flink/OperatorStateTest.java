@@ -67,7 +67,7 @@ public class OperatorStateTest {
                 .filter(e -> e.input().equals("meta"))
                 .filter(
                     e ->
-                        Queries.parse(new Host.Found(e.key(), e.val(), 1), Queries.KEY)
+                        Queries.parse(new Host.Found(e.key(), e.val(), 1), Queries.META)
                             .key()
                             .name()
                             .startsWith("list:"))

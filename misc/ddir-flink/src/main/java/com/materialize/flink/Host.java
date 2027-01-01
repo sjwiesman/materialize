@@ -21,9 +21,13 @@ interface Host {
 
     long estimate() {
       if (state == null) return 96L + sink.data.length;
+      long names =
+          state.key().label().meta() == null
+              ? 0
+              : 12L * (state.key().uid().length() + state.key().name().length());
       return 128L
-          + state.key().prefix().length()
-          + 4L * (state.key().bytes().length + state.sub().data.length + state.value().length);
+          + names
+          + 3L * (state.key().bytes().length + state.sub().data.length + state.value().length);
     }
 
     String key() {
@@ -33,9 +37,7 @@ interface Host {
     }
 
     String val() {
-      return state == null
-          ? "tuple()"
-          : "tuple(" + Ddir.bytes(state.sub().data) + "," + Ddir.bytes(state.value()) + ")";
+      return state == null ? "tuple()" : state.valueText(input);
     }
   }
 

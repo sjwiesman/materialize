@@ -59,7 +59,9 @@ class FakeHost implements Host {
   }
 
   private Found found(Event e) {
-    return new Found(e.key(), e.val(), e.diff());
+    String value = e.val();
+    if (e.input().equals("state")) value = "tuple(list(1,0)," + value + ")";
+    return new Found(e.key(), value, e.diff());
   }
 
   public synchronized List<Found> query(Query query) throws HttpHost.Retry {
@@ -81,7 +83,7 @@ class FakeHost implements Host {
             timers
                 .getOrDefault(key, Map.of())
                 .keySet()
-                .forEach(sub -> result.add(new Found(key, Ddir.bytes(sub.data), 1)));
+                .forEach(sub -> result.add(new Found(key, Ddir.packed(sub.data), 1)));
       }
       case Queries.META -> {
         assertEquals("flink_meta", query.index());
@@ -96,11 +98,11 @@ class FakeHost implements Host {
       case Queries.ENTRY -> {
         assertEquals("flink_entry", query.index());
         for (var key : params) {
-          var row = Queries.parse(new Found(key, "list()", 1), Queries.ENTRY);
+          var row = Queries.parse(new Found(key, "list(0)", 1), Queries.ENTRY);
           var event = group(row.key().tuple(), query.at()).get(row.sub());
           if (event != null && !event.input().equals("state"))
             result.add(
-                new Found(key, Ddir.bytes(Queries.parse(found(event), Queries.KEY).value()), 1));
+                new Found(key, Ddir.packed(Queries.parse(found(event), Queries.KEY).value()), 1));
         }
       }
       case Queries.SCAN -> {
@@ -110,7 +112,7 @@ class FakeHost implements Host {
         if (old) view.putAll(prior);
         view.forEach(
             (key, group) -> {
-              if (key.startsWith(wanted.substring(0, wanted.length() - 1) + ","))
+              if (key.startsWith("tuple(" + wanted + ","))
                 group.values().forEach(e -> result.add(found(e)));
             });
       }
@@ -217,8 +219,7 @@ class FakeHost implements Host {
       if (e.input().equals("timer")) {
         var row =
             Queries.parse(found(new Event(e.input(), e.sink(), e.state(), 1, 0)), Queries.KEY);
-        var key =
-            new Queries.Key(row.key().uid(), row.key().name(), new Bytes(row.value())).tuple();
+        var key = new Queries.Key(row.key().label(), new Bytes(row.value())).tuple();
         var bucket = timers.computeIfAbsent(key, k -> new TreeMap<>());
         if (e.diff() == 1) bucket.put(row.sub(), e);
         else bucket.remove(row.sub());

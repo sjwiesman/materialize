@@ -42,6 +42,41 @@ public class CacheTest {
     }
   }
 
+  private static final CountDownLatch firstSlice = new CountDownLatch(1);
+
+  @Test
+  public void firstSliceReadsWhileUpstreamIsRunning() throws Exception {
+    var env = environment();
+    WindowSums.source("events").stream(env)
+        .filter(
+            row -> {
+              if ((long) row.getField(3) == 33000)
+                assertTrue(firstSlice.await(5, TimeUnit.SECONDS));
+              return true;
+            })
+        .keyBy(r -> (Long) r.getField(0), Types.LONG)
+        .flatMap(new Count(), ONE)
+        .uid("count")
+        .sinkTo(OUT);
+    var plan = new Plan(env.getStreamGraph());
+    var host =
+        new FakeHost() {
+          public List<Found> query(Query q) throws HttpHost.Retry {
+            if (q.program().equals(Queries.PREFETCH)) firstSlice.countDown();
+            return super.query(q);
+          }
+        };
+    host.add(1, 0, 0);
+    Worker.run(plan, ZERO, host);
+    var changes = new ArrayList<Host.Change>();
+    for (int i = 0; i <= 33000; i++)
+      changes.add(new Host.Change("tuple(" + i + ",list(97),1," + i + ")", "tuple()", 2, 1));
+    host.cuts.add(new Host.Cut(3L, Map.of("events", changes)));
+    Worker.run(plan, ZERO, host);
+    assertEquals(List.of("+I[1]"), host.values(OUT));
+    assertEquals(33001, host.keys);
+  }
+
   @Test
   public void oneKeyAfterHundredThousand() throws Exception {
     var env = environment();
@@ -288,9 +323,9 @@ public class CacheTest {
     var host = new FakeHost();
     try (var queries = new Queries(host, 0)) {
       var cache = new StateCache(queries, 500);
-      var a = new Queries.Key("op", "v", new Bytes(new byte[] {1}));
-      var b = new Queries.Key("op", "v", new Bytes(new byte[] {2}));
-      var c = new Queries.Key("op", "v", new Bytes(new byte[] {3}));
+      var a = new Queries.Key(new Queries.Prefix(1), new Bytes(new byte[] {1}));
+      var b = new Queries.Key(new Queries.Prefix(1), new Bytes(new byte[] {2}));
+      var c = new Queries.Key(new Queries.Prefix(1), new Bytes(new byte[] {3}));
       cache.prefetch(List.of(a, b));
       cache.prefetch(List.of(a, c));
       cache.prefetch(List.of(b, a, c));
@@ -352,7 +387,7 @@ public class CacheTest {
       var cache = new StateCache(queries, 0);
       var keys = new ArrayList<Queries.Key>();
       for (int i = 0; i < 18000; i++)
-        keys.add(new Queries.Key("op", "v", new Bytes(StateRows.number(i))));
+        keys.add(new Queries.Key(new Queries.Prefix(1), new Bytes(StateRows.number(i))));
       cache.prefetch(keys);
       assertEquals(3, host.queries);
       assertEquals(18000, host.keys);
