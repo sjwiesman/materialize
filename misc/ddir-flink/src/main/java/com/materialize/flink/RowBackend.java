@@ -23,6 +23,7 @@ import org.apache.flink.runtime.state.heap.*;
 import org.apache.flink.runtime.state.metainfo.*;
 import org.apache.flink.runtime.state.v2.adaptor.AsyncKeyedStateBackendAdaptor;
 import org.apache.flink.runtime.state.v2.internal.InternalKeyedState;
+import org.apache.flink.streaming.api.windowing.assigners.*;
 
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class RowBackend implements StateBackend {
@@ -36,6 +37,23 @@ final class RowBackend implements StateBackend {
   private TypeSerializer keySerializer;
   private int groups;
   private final StateCache cache;
+
+  void checkEvictor(String name, WindowAssigner<?, ?> assigner) {
+    // The default TimeWindow [0,1) is ambiguous for one-millisecond windows.
+    // For wider fixed windows it proves the list was saved without a binding.
+    if (List.of(
+                TumblingEventTimeWindows.class,
+                TumblingProcessingTimeWindows.class,
+                SlidingEventTimeWindows.class,
+                SlidingProcessingTimeWindows.class)
+            .contains(assigner.getClass())
+        && (long) FlinkInternals.get(assigner, "size") > 1) {
+      var table = tables.get(name);
+      var serializer = table.getNamespaceSerializer();
+      table.invalidNamespace =
+          new Bytes(StateCache.encode(serializer, serializer.createInstance(), false));
+    }
+  }
 
   void finishRestore() {
     old = null;

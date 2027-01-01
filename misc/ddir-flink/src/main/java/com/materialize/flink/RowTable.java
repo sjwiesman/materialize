@@ -30,6 +30,7 @@ final class RowTable extends StateTable<Object, Object, Object> {
   private int nextGroup;
   private final boolean fresh;
   private boolean committed;
+  Bytes invalidNamespace;
 
   RowTable(
       InternalKeyContext<Object> context,
@@ -74,6 +75,9 @@ final class RowTable extends StateTable<Object, Object, Object> {
 
   private Bucket track(Bucket bucket) {
     if (bucket.pin()) {
+      if (invalidNamespace != null && bucket.find(invalidNamespace) != null)
+        throw new IllegalStateException(
+            "Shared evictor list under " + prefix + ". Rebuild from input.");
       active.add(bucket);
       groups = null;
     }

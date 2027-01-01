@@ -65,6 +65,7 @@ final class Plan {
           TimestampsAndWatermarksOperator.class,
           WindowOperator.class,
           EvictingWindowOperator.class,
+          AsyncStreamFlatMap.class,
           AsyncKeyedProcessOperator.class,
           StreamGroupedReduceAsyncStateOperator.class,
           AsyncKeyedCoProcessOperator.class,

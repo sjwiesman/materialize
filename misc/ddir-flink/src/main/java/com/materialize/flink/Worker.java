@@ -195,6 +195,7 @@ final class Worker implements AutoCloseable {
                 try {
                   action.run(lane);
                 } catch (Throwable e) {
+                  lane.failed = true;
                   if (async != null) async.failure.complete(e);
                   throw e;
                 }

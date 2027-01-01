@@ -83,6 +83,46 @@ eventually have one row per event with `answer = 2 * v`. The downstream
 keyed operator writes `counted(k, id, n)` with consecutive counts starting
 at one per key. Counts follow result arrival order.
 
+### Async totals
+
+[AsyncTotals](src/main/java/com/materialize/flink/AsyncTotals.java) uses
+state v2 in a keyed flat map and a five-second window reduction. The argument
+sets the parallelism of both keyed operators. Restart at another width to
+move open windows, timers and per-ID counts.
+
+```sh
+java -cp 'target/ddir-flink.jar:target/dependency/*' com.materialize.flink.Runner \
+  com.materialize.flink.AsyncTotals 4
+```
+
+Use append-only events, including duplicates. The source and timestamp
+operator run at width one. Keep each timestamp no more than 1,000 ms behind
+the largest sent so far across all keys. Finish with a zero-valued event on
+a fresh key at least 1,000 ms beyond the last window end. Wait for the next
+periodic watermark. These checks should return no rows. The final event
+counts as an occurrence and its window stays open.
+
+```sql
+WITH counts AS (
+  SELECT k, id, count(*) AS copies FROM events GROUP BY k, id
+), expected AS (
+  SELECT k, id, n FROM counts CROSS JOIN LATERAL generate_series(1, copies) AS g(n)
+)
+(SELECT * FROM expected EXCEPT ALL SELECT k, id, n FROM occurrences)
+UNION ALL
+(SELECT k, id, n FROM occurrences EXCEPT ALL SELECT * FROM expected);
+
+WITH sums AS (
+  SELECT k, (floor(ts / 5000.0)::bigint + 1) * 5000 AS window_end, sum(v) AS total
+  FROM events GROUP BY 1, 2
+), expected AS (
+  SELECT * FROM sums WHERE window_end <= (SELECT max(ts) - 1000 FROM events)
+)
+(SELECT * FROM expected EXCEPT ALL SELECT k, window_end, total FROM window_sums)
+UNION ALL
+(SELECT k, window_end, total FROM window_sums EXCEPT ALL SELECT * FROM expected);
+```
+
 ### CEP pairs
 
 [CepPairs](src/main/java/com/materialize/flink/CepPairs.java) takes the keyed
@@ -153,9 +193,7 @@ Assign stable UIDs to keyed, stateful, timestamp, process and multi-input
 operators, including the consumer of a union. Keep channel order stable across
 upgrades. Keep all mutable application state in Flink managed state. Use
 stateless timestamp assigners and built-in or serializable watermark
-generators. Async state uses Flink's synchronous adapter. The worker rejects
-state v2 descriptors with TTL because the adapter drops the expiry.
-Key selectors must be pure because prefetch also calls them.
+generators. Key selectors must be pure because prefetch also calls them.
 
 ## Idle inputs
 
@@ -221,6 +259,40 @@ prefetch, the worker fetches up to 4,097 rows once per cached shared buffer
 map and key. This can reread the first 257 rows. Larger maps still use
 point reads for missing entries.
 
+## Async state
+
+Use `enableAsyncState()` on keyed streams, connected keyed streams or interval
+joins. Supported Flink operators include keyed flat map, reduce, process and
+co-process (including declared functions), interval join and non-merging
+windows with or without eviction. Event-time and processing-time timers
+participate in the same step as their callbacks. Flink rejects merging
+async windows, including session windows.
+
+The worker runs Flink's synchronous adapter for keyed v2 value, list, map,
+reducing and aggregating state. Both synchronous methods and state futures
+work. Calls and callbacks run on the subtask thread and finish before the
+step commits. A callback failure aborts the step. A cache miss can block
+that thread, including a dependent lookup outside the prefetched part of a
+map. `--async-drain` affects external I/O only.
+
+Write portable jobs assuming per-key record order. A true async backend
+can interleave different keys and defer callbacks. Express dependencies
+with future chains and combinations. Avoid relying on immediate completion
+or the order of independent callbacks.
+
+You can switch async state on or off at restart. Match the function's state
+API to the operator and keep the UID, key selection, descriptor names, state
+kinds, namespaces and compatible serializers. The adapter uses the same
+keyed rows and timer queues as classic state. The worker rejects v2 descriptors
+with TTL because Flink 2.4 drops expiry during conversion.
+
+The worker binds the async evictor's list to Flink's declared window
+namespace. An unbound list shared across windows cannot be split back into
+its original windows. Rebuild any job that used an unbound async evictor
+from input. For standard sliding and tumbling windows wider than 1 ms,
+the worker rejects a shared default namespace when it reads the affected
+key. For 1 ms or custom windows it may be a valid namespace.
+
 ## Async I/O
 
 Use `AsyncDataStream.orderedWait`, `unorderedWait` or their `WithRetry`
@@ -250,7 +322,7 @@ exactly once. **External calls happen at least once** and may return
 different answers on replay. Retry counts and timeout clocks restart on
 recovery. Use idempotent services for external writes.
 
-When an async operator changes parallelism, the worker divides pending
+When an async I/O operator changes parallelism, the worker divides pending
 records into contiguous ranges and queues each new subtask's restored
 input watermark behind its range. This can delay watermarks. Even in
 ordered mode, a newer record for a key can overtake a pending one after
@@ -309,7 +381,7 @@ from the minimum saved maximum timestamp on rescale. Custom serializable
 generators can change width only if their saved bytes agree across subtasks.
 
 Each live step runs with its own clock, timers and watermarks.
-Processing time and TTL use the step's input position. This is
+Processing time and v1 TTL use the step's input position. This is
 `upper - 1` for the final part of a cut and the last row's time for
 earlier parts. Waiting steps can share one atomic commit. Events
 retain each step's time.
@@ -394,7 +466,7 @@ and accumulates until its cut can advance beyond the last commit.
   Initial prefetch stops at 257 rows per state and key. Larger groups use point
   reads for missing entries. Iteration, clear and checking an uncertain
   empty map can load a whole group. `applyToKeyedState` and `getKeys` scan
-  the requested state. TTL expires on access. Incremental cleanup is disabled.
+  the requested state. V1 TTL expires on access. Incremental cleanup is disabled.
 * Recovery reads metadata and the distinct timer buckets. Operator lists
   and broadcast maps stay in memory. Due queues read concurrently and
   update their heaps on the worker thread. Each heap loads buckets through

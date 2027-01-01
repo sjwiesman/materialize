@@ -221,22 +221,24 @@ public class IdlenessTest {
 
   @Test
   public void twoPortsRestoreAfterLaggingPortReturns() throws Exception {
-    var env = environment();
-    idle(env, "left")
-        .keyBy(r -> 1, Types.INT)
-        .connect(timed(env, "right").keyBy(r -> 1, Types.INT))
-        .process(new Both(), ONE)
-        .uid("both")
-        .sinkTo(OUT);
-    var host = quiet();
-    host.empty(4000);
-    host.add("left", 5000, 3, 20);
-    host.add("left", 6000, 4, 30);
-    host.restart(new Plan(env.getStreamGraph()), false);
-    assertEquals(
-        List.of("+I[" + Long.MIN_VALUE + "]", "+I[5000]", "+I[8000]", "+I[8000]"),
-        host.values(OUT));
-    assertEquals(4000, host.output.get(1).at());
+    for (boolean async : List.of(false, true)) {
+      var env = environment();
+      var both =
+          idle(env, "left")
+              .keyBy(r -> 1, Types.INT)
+              .connect(timed(env, "right").keyBy(r -> 1, Types.INT));
+      if (async) both.enableAsyncState();
+      both.process(new Both(), ONE).uid("both").sinkTo(OUT);
+      var host = quiet();
+      host.empty(4000);
+      host.add("left", 5000, 3, 20);
+      host.add("left", 6000, 4, 30);
+      host.restart(new Plan(env.getStreamGraph()), false);
+      assertEquals(
+          List.of("+I[" + Long.MIN_VALUE + "]", "+I[5000]", "+I[8000]", "+I[8000]"),
+          host.values(OUT));
+      assertEquals(4000, host.output.get(1).at());
+    }
   }
 
   @Test

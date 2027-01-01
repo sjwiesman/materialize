@@ -10,6 +10,7 @@
 package com.materialize.flink;
 
 import static com.materialize.flink.CepPairs.*;
+import static com.materialize.flink.FakeHost.event;
 import static com.materialize.flink.WorkerTest.*;
 import static org.apache.flink.cep.configuration.CEPCacheOptions.*;
 import static org.apache.flink.cep.nfa.aftermatch.AfterMatchSkipStrategy.*;
@@ -88,24 +89,6 @@ public class CepTest {
             .set(CEP_SHARED_BUFFER_EVENT_CACHE_SLOTS, n));
   }
 
-  static void add(FakeHost host, long at, Row... rows) {
-    var changes = new ArrayList<FakeHost.Change>();
-    for (var r : rows)
-      changes.add(
-          FakeHost.change(
-              (long) r.getField(0),
-              (String) r.getField(1),
-              (long) r.getField(2),
-              (long) r.getField(3),
-              at,
-              1));
-    host.cuts.add(new FakeHost.Batch(at + 1, Map.of("events", changes)));
-  }
-
-  static Row event(long id, long value, long ts) {
-    return Row.of(id, "a", value, ts);
-  }
-
   @Test
   public void restoreMidMatchAndLateOutput() throws Exception {
     for (boolean restart : List.of(false, true))
@@ -117,12 +100,12 @@ public class CepTest {
             Integer.valueOf(n),
             plan.graph.getJobConfiguration().get(CEP_SHARED_BUFFER_ENTRY_CACHE_SLOTS));
         var host = new FakeHost();
-        add(host, 1000, event(1, 1, 10));
-        add(host, 2000, event(2, 1, 20));
-        add(host, 3000, event(3, 2, 109));
-        add(host, 4000, event(4, 2, 110));
-        add(host, 5000, event(5, 2, 110));
-        add(host, 6000, event(6, 0, 200));
+        host.add(1000, event(1, 1, 10));
+        host.add(2000, event(2, 1, 20));
+        host.add(3000, event(3, 2, 109));
+        host.add(4000, event(4, 2, 110));
+        host.add(5000, event(5, 2, 110));
+        host.add(6000, event(6, 0, 200));
         if (restart) host.restart(plan, true, CacheTest.ZERO);
         else Worker.run(plan, CacheTest.ZERO, host);
         assertEquals(
@@ -136,10 +119,10 @@ public class CepTest {
   @Test
   public void exampleRescalesWhileBufferedAndMatching() throws Exception {
     var host = new FakeHost();
-    add(host, 1000, event(1, 1, 1000), event(1, 1, 1000), event(3, 2, 2400));
-    add(host, 2000, event(2, 1, 2000));
-    add(host, 3000, event(4, 2, 2000), event(5, 2, 6000));
-    add(host, 4000, event(6, 0, 8000));
+    host.add(1000, event(1, 1, 1000), event(1, 1, 1000), event(3, 2, 2400));
+    host.add(2000, event(2, 1, 2000));
+    host.add(3000, event(4, 2, 2000), event(5, 2, 6000));
+    host.add(4000, event(6, 0, 8000));
     host.empty(5000);
     for (int p : new int[] {2, 4, 1, 3, 2}) {
       host.limit = 1;
@@ -180,7 +163,7 @@ public class CepTest {
             .process(new BadEntry(), TIMEOUT.getTypeInfo())
             .uid("cep");
     var host = new FakeHost();
-    add(host, 1000, event(1, 1, 10), event(2, 2, 20));
+    host.add(1000, event(1, 1, 10), event(2, 2, 20));
     var plan = plan(env, out);
     var error = assertThrows(IllegalStateException.class, () -> Worker.run(plan, OPTIONS, host));
     assertEquals("CEP shared buffer state failed", error.getMessage());
@@ -268,8 +251,8 @@ public class CepTest {
           plan(
               env, cep.inProcessingTime().process(new Matches(), TIMEOUT.getTypeInfo()).uid("cep"));
       var host = new FakeHost();
-      add(host, 1000, event(1, 1, 1));
-      add(host, 1050, event(2, 2, 9000));
+      host.add(1000, event(1, 1, 1));
+      host.add(1050, event(2, 2, 9000));
       host.empty(1101);
       host.restart(plan, false, CacheTest.ZERO);
       assertEquals(List.of("+I[1, 2]"), host.values(PAIRS));
@@ -299,8 +282,8 @@ public class CepTest {
             .uid("time");
     var plan = plan(env, stream(input, noSkip(), false, false));
     var host = new FakeHost();
-    add(host, 1000, event(1, 1, 10));
-    add(host, 2000, Row.of(2L, "b", 2L, 20L));
+    host.add(1000, event(1, 1, 10));
+    host.add(2000, Row.of(2L, "b", 2L, 20L));
     host.restart(plan, false);
     assertEquals(List.of("+I[1, 2]"), host.values(PAIRS));
   }
@@ -342,7 +325,7 @@ public class CepTest {
                 env,
                 stream(periodic(WindowSums.source("events").stream(env)), skip, negative, keyed));
         var host = new FakeHost();
-        add(host, 1000, rows.toArray(Row[]::new));
+        host.add(1000, rows.toArray(Row[]::new));
         host.empty(2000);
         host.restart(plan, false, CacheTest.ZERO);
         var actual = new ArrayList<>(host.values(PAIRS));
@@ -381,7 +364,7 @@ public class CepTest {
   @Test
   public void pendingStartPrecedesIdleAndMatchingWatermark() throws Exception {
     var host = new FakeHost();
-    add(host, 1000, event(1, 1, 10));
+    host.add(1000, event(1, 1, 10));
     host.add("other", 2000, 2, 20);
     host.empty(4000);
     Worker.run(upstream(true), OPTIONS, host);
@@ -430,12 +413,12 @@ public class CepTest {
         for (int i = 0; i < starts.length; i++)
           starts[i] = Row.of((long) i, "k" + (i % count), 1L, (long) i + 1);
         for (int i = 0; i < count; i++) ends[i] = Row.of(1000L + i, "k" + i, 2L, 1000L + i);
-        add(host, 1000, starts);
+        host.add(1000, starts);
         Worker.run(plan, CacheTest.ZERO, host);
         host.resetCounts();
         host.reads = host.bytes = 0;
         host.history.clear();
-        add(host, 1050, ends);
+        host.add(1050, ends);
         Worker.run(plan, CacheTest.ZERO, host);
         assertEquals(512, host.values(PAIRS).size());
         assertEquals(

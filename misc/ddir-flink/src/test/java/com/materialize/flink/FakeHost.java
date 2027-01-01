@@ -13,6 +13,7 @@ import static org.junit.Assert.*;
 
 import java.nio.*;
 import java.util.*;
+import org.apache.flink.types.Row;
 
 class FakeHost implements Host {
   static final class Crash extends RuntimeException {}
@@ -399,6 +400,24 @@ class FakeHost implements Host {
     id = attempt;
     if (failure == Failure.AFTER) throw new Crash();
     return at;
+  }
+
+  void add(long at, Row... rows) {
+    var changes = new ArrayList<Change>();
+    for (var r : rows)
+      changes.add(
+          change(
+              (long) r.getField(0),
+              (String) r.getField(1),
+              (long) r.getField(2),
+              (long) r.getField(3),
+              at,
+              1));
+    cuts.add(new Batch(at + 1, Map.of("events", changes)));
+  }
+
+  static Row event(long id, long value, long ts) {
+    return Row.of(id, "a", value, ts);
   }
 
   void add(long time, long id, long ts) {

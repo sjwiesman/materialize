@@ -11,8 +11,11 @@ package com.materialize.flink;
 
 import java.nio.ByteBuffer;
 import java.util.*;
+import org.apache.flink.api.common.state.v2.State;
 import org.apache.flink.cep.operator.CepOperator;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.runtime.asyncprocessing.declare.state.StateWithDeclaredNamespace;
+import org.apache.flink.runtime.asyncprocessing.operators.windowing.AsyncEvictingWindowOperator;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.state.StateSnapshotContextSynchronousImpl;
 import org.apache.flink.streaming.api.graph.*;
@@ -21,6 +24,7 @@ import org.apache.flink.streaming.api.operators.async.AsyncWaitOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.io.RecordProcessorUtils;
 import org.apache.flink.streaming.runtime.operators.TimestampsAndWatermarksOperator;
+import org.apache.flink.streaming.runtime.operators.windowing.EvictingWindowOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.util.InstantiationUtil;
@@ -111,6 +115,19 @@ final class Stage implements AutoCloseable {
       cep.initialize(pattern, task.initializer(backend));
     } else operator.initializeState(task.initializer(backend));
     operator.open();
+    if (operator instanceof AsyncEvictingWindowOperator<?, ?, ?, ?> evicting) {
+      // Flink 2.4 leaves the evictor's list in the default namespace, so
+      // overlapping windows evict and clear one another's records.
+      var state = FlinkInternals.field(operator, "evictingWindowState");
+      state.set(
+          operator,
+          StateWithDeclaredNamespace.create(
+              (State) state.get(operator), FlinkInternals.get(operator, "windowDeclaredVariable")));
+      backend.checkEvictor(
+          evicting.getStateDescriptor().getStateId(), evicting.getWindowAssigner());
+    } else if (operator instanceof EvictingWindowOperator<?, ?, ?, ?> evicting) {
+      backend.checkEvictor(evicting.getStateDescriptor().getName(), evicting.getWindowAssigner());
+    }
     if (task.async != null) task.async.opened((AsyncWaitOperator<?, ?>) operator);
     if (uid == null && backend.hasOperatorState())
       throw new IllegalArgumentException("Set uid on " + node.getOperatorName());

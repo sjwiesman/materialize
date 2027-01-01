@@ -30,6 +30,7 @@ final class Lane implements AutoCloseable {
   private final Plan plan;
   final List<Input> pending = new ArrayList<>();
   private List<Host.Event> events = new ArrayList<>();
+  boolean failed;
   boolean resetValves;
   StateRows metadata;
   long bytes;
@@ -233,7 +234,11 @@ final class Lane implements AutoCloseable {
   }
 
   public void close() throws Exception {
-    var resources = new ArrayList<AutoCloseable>(stages.values());
+    var resources = new ArrayList<AutoCloseable>();
+    // A failed callback leaves its record in flight. Flink's async state operators
+    // wait for it forever on close unless the task has been cancelled.
+    if (failed) for (var task : tasks) resources.add(task::cancel);
+    resources.addAll(stages.values());
     resources.add(cache.queries);
     for (var task : tasks) resources.add(() -> task.cleanUp(null));
     org.apache.flink.util.IOUtils.closeAll(resources);
