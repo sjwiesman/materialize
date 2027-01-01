@@ -12,8 +12,6 @@ package com.materialize.flink;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
-import org.apache.flink.streaming.api.watermark.Watermark;
-import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.types.*;
 
 final class Worker implements AutoCloseable {
@@ -33,311 +31,412 @@ final class Worker implements AutoCloseable {
 
   private final Plan plan;
   private final Options options;
-  private final LocalTask task;
-  private final Map<Integer, Channels> outputs = new HashMap<>();
-  private final Map<Integer, Stage> stages = new LinkedHashMap<>();
-  private final Set<Stage> ready = new LinkedHashSet<>();
+  private final Host host;
+  private final Queries queries;
+  private StateRows state;
+  private final List<Lane> lanes = new ArrayList<>();
   private final ExecutorService writer = Executors.newSingleThreadExecutor();
+  private final ScheduledExecutorService renewal = Executors.newSingleThreadScheduledExecutor();
+  private final String holder = UUID.randomUUID().toString();
+  private volatile Exception expired;
+  private volatile Host.Position last;
   private CompletableFuture<Long> flight;
-  private long submitted;
-  private List<Host.Event> events = new ArrayList<>();
-  private long groupBytes;
-  private final StateRows state;
-  private final StateCache cache;
+  private Host.Position submitted;
+  private Host.Layout layout;
 
   static void run(Plan plan, Options options, Host host) throws Exception {
-    run(plan, options, host, 50000);
+    run(plan, options, host, GROUP_ROWS);
   }
 
   static void run(Plan plan, Options options, Host host, int chunkSize) throws Exception {
-    long last = host.start(plan.manifest(options.schema));
-    var queries = new Queries(host, last);
-    try {
-      execute(plan, options, host, queries, chunkSize);
-    } catch (Exception e) {
-      queries.check();
-      throw e;
-    } finally {
-      queries.close();
+    var last = host.start(plan.manifest(options.schema));
+    try (var worker = new Worker(plan, options, host, last)) {
+      try {
+        worker.execute(chunkSize);
+      } catch (Exception e) {
+        worker.queries.check();
+        for (var lane : worker.lanes) lane.check();
+        throw e;
+      }
     }
   }
 
-  private static void execute(Plan plan, Options options, Host host, Queries queries, int chunkSize)
-      throws Exception {
-    var state = StateRows.read(queries);
+  private Worker(Plan plan, Options options, Host host, Host.Position last) throws Exception {
+    this.plan = plan;
+    this.options = options;
+    this.host = host;
+    this.last = last;
+    host.hold(last.at(), holder);
+    queries = new Queries(host, last.at());
+  }
+
+  private void execute(int chunkSize) throws Exception {
+    renewal.scheduleWithFixedDelay(
+        () -> {
+          try {
+            host.hold(last.at(), holder);
+          } catch (Exception e) {
+            expired = e;
+          }
+        },
+        20,
+        20,
+        TimeUnit.SECONDS);
+    state = StateRows.read(queries);
+    plan.restoreMaxima(state);
     boolean resume = state.get("", options.job) != null;
     if (!resume && !state.data.isEmpty())
       throw new IllegalStateException("Host belongs to a different job");
     for (var key : state.data.keySet())
       if (!key.uid().isEmpty() && !plan.operators.contains(key.uid()) && !options.allowRemoved)
         throw new IllegalStateException("State for removed operator " + key.uid());
-    Progress saved = Progress.read(state.get("", options.job), queries.at);
+    Progress saved = Progress.read(state.get("", options.job), last.at());
     boolean parts = resume ? saved.partial() : options.existing;
-    Long from = parts ? null : Math.addExact(resume ? saved.input() : host.now(), 1);
-    try (var worker = new Worker(plan, options, state, queries, saved)) {
-      worker.open();
-      try (var cursor =
-          host.follow(plan.sources.values(), from, parts && resume ? saved.input() : null)) {
-        var pending = new ArrayList<Input>();
-        if (parts) worker.snapshot(host, cursor, saved, chunkSize, pending);
-        worker.live(host, cursor, pending);
+    Long from = parts ? null : Math.incrementExact(resume ? saved.input() : host.now());
+    for (int i = 0; i < plan.width; i++)
+      lanes.add(
+          new Lane(
+              i,
+              plan,
+              queries,
+              Math.multiplyExact(options.cacheMb, 1048576L) / plan.width,
+              saved == null ? last.at() : saved.clock()));
+    // Restore each operator's input watermarks before connecting its outputs.
+    var links = wire();
+    each(l -> l.open(state, resume ? Optional.of(last.at()) : Optional.empty()));
+    links.forEach(Runnable::run);
+    var current = Host.Layout.of(plan.frames, plan.sources.values());
+    layout = parts && resume ? new Host.Layout(saved.offsets().length, saved.by()) : current;
+    try (var cursor =
+        host.follow(plan.sources.values(), from, parts && resume ? saved.input() : null, layout)) {
+      if (parts) snapshot(cursor, saved, chunkSize);
+      if (layout.equals(current)) {
+        live(cursor);
+        return;
+      }
+    }
+    layout = current;
+    try (var cursor =
+        host.follow(plan.sources.values(), Math.incrementExact(saved.input()), null, layout)) {
+      live(cursor);
+    }
+  }
+
+  private List<Runnable> wire() throws Exception {
+    var links = new ArrayList<Runnable>();
+    for (var node : plan.order) {
+      var inputs =
+          lanes.stream().limit(node.getParallelism()).map(l -> l.inputs.get(node.getId())).toList();
+      for (int i = 0; i < node.getInEdges().size(); i++) {
+        var edge = node.getInEdges().get(i);
+        var producer = plan.graph.getStreamNode(edge.getSourceId());
+        boolean owned =
+            plan.sources.containsKey(producer.getId()) && producer.getOutEdges().size() == 1;
+        for (int j = 0; j < producer.getParallelism(); j++) {
+          var output = lanes.get(j).outputs.get(producer.getId());
+          var link =
+              new Channels.Link(
+                  edge.getOutputTag(),
+                  new Exchange(edge, node, i, j, producer.getParallelism(), owned, inputs));
+          links.add(() -> output.links.add(link));
+        }
+      }
+    }
+    return links;
+  }
+
+  private interface Action {
+    void run(Lane lane) throws Exception;
+  }
+
+  private static <T> T result(Future<T> future) throws Exception {
+    try {
+      return future.get();
+    } catch (ExecutionException e) {
+      if (e.getCause() instanceof Exception ex) throw ex;
+      if (e.getCause() instanceof Error error) throw error;
+      throw e;
+    }
+  }
+
+  private void each(Action action) throws Exception {
+    var jobs = new ArrayList<Future<Void>>();
+    for (var lane : lanes)
+      jobs.add(
+          lane.thread.submit(
+              () -> {
+                action.run(lane);
+                return null;
+              }));
+    // A failed snapshot must still wait for other threads to finish using their spill files.
+    Exception failure = null;
+    for (var job : jobs) {
+      try {
+        result(job);
+      } catch (Exception e) {
+        if (failure == null) failure = e;
+      }
+    }
+    if (failure != null) throw failure;
+  }
+
+  private List<Host.Cut> read(Host.Cursor cursor) throws Exception {
+    var work = new ArrayList<Future<Host.Cut>>();
+    for (int i = 0; i < layout.frames(); i++) {
+      var frame = cursor.next();
+      if (frame == null) {
+        if (i == 0) return List.of();
+        throw new HttpHost.Retry(new IOException("Incomplete cut"));
+      }
+      work.add(lanes.get(i % plan.frames).thread.submit(frame::decode));
+    }
+    var cuts = new ArrayList<Host.Cut>();
+    for (var job : work) {
+      var cut = result(job);
+      if (cut.upper() == null)
+        throw new IllegalStateException("Finished inputs have no finite commit position");
+      if (!cuts.isEmpty() && !cuts.get(0).upper().equals(cut.upper()))
+        throw new IllegalStateException("Frame upper mismatch");
+      cuts.add(cut);
+    }
+    return cuts;
+  }
+
+  private void distribute(List<Host.Cut> cuts) {
+    for (int i = 0; i < cuts.size(); i++) {
+      for (var changes : cuts.get(i).changes().entrySet()) {
+        var node = plan.graph.getStreamNode(plan.inputs.get(changes.getKey()));
+        var lane = lanes.get(i % node.getParallelism());
+        lane.pending.addAll(changes.getValue());
       }
     }
   }
 
-  private void snapshot(
-      Host host, Host.Cursor cursor, Progress saved, int minimum, List<Input> pending)
-      throws Exception {
-    try (var rows = new Snapshot(cursor, minimum)) {
-      rows.read();
-      if (saved != null && (saved.input() != rows.time || saved.total() != rows.total))
-        throw new IllegalStateException("Snapshot changed on resume");
-      long size = saved != null ? saved.size() : Math.max(minimum, 1 + (rows.total - 1) / 64);
-      long done = saved != null ? saved.done() : 0;
-      if (saved == null && rows.time <= cache.queries.at) {
-        if (rows.total > size)
-          throw new HttpHost.Retry(new IOException("Waiting for a snapshot after installation"));
-        pending.addAll(rows.take(rows.total, false));
-        return;
+  private void snapshot(Host.Cursor cursor, Progress saved, int minimum) throws Exception {
+    var runs = new ArrayList<Snapshot>();
+    for (int i = 0; i < layout.frames(); i++) runs.add(new Snapshot(cursor, minimum));
+    try {
+      long time = -1;
+      while (true) {
+        var cuts = read(cursor);
+        if (cuts.isEmpty()) throw new HttpHost.Retry(new IOException("Incomplete snapshot"));
+        long upper = cuts.get(0).upper();
+        if (cuts.stream().allMatch(c -> c.changes().isEmpty())) {
+          if (time != -1 && upper != time + 1) throw new IOException("Snapshot changed time");
+          time = upper - 1;
+          break;
+        }
+        if (time != -1 && upper != time) throw new IOException("Missing end of snapshot");
+        time = upper;
+        each(
+            l -> {
+              for (int i = l.index; i < runs.size(); i += lanes.size()) {
+                runs.get(i).add(cuts.get(i));
+              }
+            });
       }
-      long commit = saved == null ? rows.time : Math.incrementExact(cache.queries.at);
-      long chunks = Math.max(1, 1 + (rows.total - done - 1) / size);
-      if (chunks > 64 || Math.addExact(commit, chunks - 1) - rows.time > 100)
+      long start = time;
+      long[] offsets = saved == null ? new long[runs.size()] : saved.offsets().clone();
+      each(
+          l -> {
+            for (int i = l.index; i < runs.size(); i += lanes.size()) {
+              var run = runs.get(i);
+              run.finish(start);
+              if (offsets[i] > run.total)
+                throw new IllegalStateException("Snapshot changed on resume");
+              run.take(offsets[i], true);
+            }
+          });
+      long total = runs.stream().mapToLong(r -> r.total).reduce(0, Math::addExact);
+      if (saved != null && (saved.input() != time || saved.total() != total))
+        throw new IllegalStateException("Snapshot changed on resume");
+      long size = saved != null ? saved.size() : Math.max(minimum, 1 + (total - 1) / 64);
+      long done = saved != null ? saved.done() : 0;
+      long commit = saved == null ? time : Math.incrementExact(last.at());
+      long chunks = Math.max(1, 1 + (total - done - 1) / size);
+      if (chunks > 64 || Math.addExact(commit, chunks - 1) - time > 100)
         throw new IllegalStateException("Snapshot beyond retention margin");
-      rows.take(done, true);
+      if (commit <= last.at() && total > size)
+        throw new HttpHost.Retry(new IOException("Waiting for a snapshot after installation"));
       do {
-        long count = Math.min(size, rows.total - done);
-        var inputs = rows.take(count, false);
-        done += count;
-        var position =
+        long remaining = Math.min(size, total - done);
+        long[] counts = new long[runs.size()];
+        while (remaining > 0) {
+          int active = 0;
+          for (int i = 0; i < counts.length; i++) if (offsets[i] < runs.get(i).total) active++;
+          long quota = Math.max(1, remaining / active);
+          for (int i = 0; i < counts.length && remaining > 0; i++) {
+            long n = Math.min(Math.min(quota, remaining), runs.get(i).total - offsets[i]);
+            counts[i] += n;
+            remaining -= n;
+            offsets[i] += n;
+            done += n;
+          }
+        }
+        var batch = new Host.Cut[runs.size()];
+        each(
+            l -> {
+              for (int i = l.index; i < runs.size(); i += lanes.size()) {
+                Map<String, List<Input>> parts = new LinkedHashMap<>();
+                for (var row : runs.get(i).take(counts[i], false))
+                  parts.computeIfAbsent(row.name(), k -> new ArrayList<>()).add(row);
+                batch[i] = new Host.Cut(start, parts);
+              }
+            });
+        distribute(Arrays.asList(batch));
+        if (commit <= last.at()) return;
+        each(l -> l.pending.sort(Input.ORDER));
+        step(
             new Progress(
-                rows.time,
+                time,
                 commit,
                 done,
                 size,
-                rows.total,
-                done == rows.total ? rows.time : task.clock.absoluteTimeMillis());
-        step(position, inputs);
-        submit(host, commit);
+                total,
+                done == total ? time : lanes.get(0).clock.absoluteTimeMillis(),
+                layout.by(),
+                offsets));
+        submit(commit);
         acknowledge();
         commit++;
-      } while (done < rows.total);
+      } while (done < total);
+    } finally {
+      for (var run : runs) run.close();
     }
   }
 
-  private void live(Host host, Host.Cursor cursor, List<Input> pending) throws Exception {
-    Host.Cut cut;
-    long rows = 0;
+  private void live(Host.Cursor cursor) throws Exception {
+    long rows = 0, previous = last.at();
     int steps = 0;
-    long previous = cache.queries.at;
     while (true) {
       if (flight != null && !cursor.ready()) {
         cursor.awaitInputOr(flight);
         if (flight.isDone()) acknowledge();
       }
-      cut = cursor.next();
-      if (cut == null) {
+      var cuts = read(cursor);
+      if (cuts.isEmpty()) {
+        if (steps > 0) submit(previous);
         acknowledge();
         return;
       }
-      if (cut.upper() == null)
-        throw new IllegalStateException("Finished inputs have no finite commit position");
-      for (var changes : cut.changes().values()) {
-        for (var input : changes) {
-          if (input.diff() < 0) {
-            if (!cursor.decoders.get(input.name()).source().deletes)
-              throw new IllegalStateException(
-                  "Retraction on " + input.name() + " without withDeletes()");
-            input.row().setKind(RowKind.DELETE);
-          }
-          pending.add(input);
-        }
-      }
-      long time = cut.upper() - 1;
-      // The first live cuts can fall within the commit times used by the snapshot.
+      distribute(cuts);
+      long time = cuts.get(0).upper() - 1;
       if (time <= previous) continue;
-      pending.sort(Input.ORDER);
-      // The host joins changes that waited into one cut. Splitting it at the times of its rows lets
-      // the commit of one part overlap with the next.
-      for (int start = 0, end; start < pending.size() || previous < time; start = end) {
-        end = part(pending, start, previous);
-        long at = end == pending.size() ? time : pending.get(end - 1).time();
-        var inputs = pending.subList(start, end);
-        step(Progress.complete(at), inputs);
-        for (var input : inputs) rows = Math.addExact(rows, Math.abs(input.diff()));
+      each(
+          l -> {
+            for (var input : l.pending)
+              if (input.diff() < 0) {
+                if (!cursor.decoders.get(input.name()).source().deletes)
+                  throw new IllegalStateException(
+                      "Retraction on " + input.name() + " without withDeletes()");
+                input.row().setKind(RowKind.DELETE);
+              }
+            l.pending.sort(Input.ORDER);
+          });
+      while (previous < time) {
+        long at = boundary(previous, time);
+        step(Progress.complete(at));
+        for (var lane : lanes) rows = Math.addExact(rows, lane.processed);
         previous = at;
         steps++;
+        long bytes = lanes.stream().mapToLong(l -> l.bytes).sum();
         if (steps >= 64
             || rows >= GROUP_ROWS
-            || groupBytes >= 8L * 1024 * 1024
+            || bytes >= 8L * 1024 * 1024
             || (at == time && !cursor.ready())) {
-          submit(host, previous);
+          submit(at);
           steps = 0;
           rows = 0;
         }
       }
-      pending.clear();
     }
   }
 
-  /** The end of the next part of a sorted cut. It never divides the rows of one time. */
-  private static int part(List<Input> pending, int start, long previous) {
-    int end = Math.min(start + GROUP_ROWS, pending.size());
-    while (end < pending.size()
-        && (pending.get(end - 1).time() <= previous
-            || pending.get(end).time() == pending.get(end - 1).time())) end++;
-    return end;
-  }
-
-  private Worker(Plan plan, Options options, StateRows state, Queries queries, Progress saved)
-      throws Exception {
-    this.plan = plan;
-    this.options = options;
-    this.state = state;
-    long last = queries.at;
-    cache = new StateCache(queries, Math.multiplyExact(options.cacheMb, 1048576L));
-
-    long clock = saved == null ? last : saved.clock();
-
-    task =
-        new LocalTask(
-            plan.graph, new StepClock(clock), saved == null ? Optional.empty() : Optional.of(last));
-  }
-
-  private void open() throws Exception {
-    for (var node : plan.order) {
-      int id = node.getId();
-      var out = new Channels();
-      outputs.put(id, out);
-      if (plan.sinks.containsKey(id) || plan.sources.containsKey(id)) continue;
-      Stage stage = new Stage(node, task, out, state, cache);
-      stages.put(id, stage);
-      try {
-        stage.open(task, state);
-      } catch (Exception e) {
-        throw new IllegalStateException(
-            "Cannot initialize "
-                + node.getTransformationUID()
-                + " ("
-                + node.getOperatorName()
-                + "). Check state serializers and uid. "
-                + e.getMessage(),
-            e);
-      }
+  // Find a common boundary without merging the records onto the coordinator.
+  private long boundary(long previous, long time) {
+    long n = lanes.stream().mapToLong(l -> l.pending.size() - l.start).sum();
+    if (n <= GROUP_ROWS) return time;
+    long low = previous + 1, high = time;
+    while (low < high) {
+      long mid = low + (high - low) / 2;
+      long count = 0;
+      for (var lane : lanes) count += lane.end(mid) - lane.start;
+      if (count < GROUP_ROWS) low = mid + 1;
+      else high = mid;
     }
-
-    // Wire only after restoring each operator's input watermarks.
-    for (var node : plan.order) {
-      int id = node.getId();
-      for (int i = 0; i < node.getInEdges().size(); i++) {
-        var edge = node.getInEdges().get(i);
-        var sink = plan.sinks.get(id);
-        Channels.Target target =
-            sink == null
-                ? stages
-                    .get(id)
-                    .channel(
-                        i,
-                        ready,
-                        plan.sources.containsKey(edge.getSourceId())
-                            && plan.graph.getStreamNode(edge.getSourceId()).getOutEdges().size()
-                                == 1)
-                : new Channels.Target() {
-                  public void record(StreamRecord<?> r) {
-                    events.add(Ddir.event(sink, (Row) r.getValue()));
-                  }
-
-                  public void watermark(Watermark mark) {}
-                };
-        outputs.get(edge.getSourceId()).links.add(new Channels.Link(edge.getOutputTag(), target));
-      }
+    long next = time;
+    for (var lane : lanes) {
+      int end = lane.end(previous);
+      if (end < lane.pending.size()) next = Math.min(next, lane.pending.get(end).time());
     }
+    low = Math.max(low, next);
+    for (var lane : lanes) if (lane.end(low) < lane.pending.size()) return low;
+    return time;
   }
 
-  private Row copy(Input input) {
-    var row = Row.copy(input.row());
-    for (int i = 0; i < row.getArity(); i++)
-      if (row.getField(i) instanceof byte[] bytes) row.setField(i, bytes.clone());
-    return row;
+  private void drainSources() throws Exception {
+    each(
+        l -> {
+          for (int id : l.inputs.keySet()) l.drain(id);
+        });
   }
 
-  private void processingTimers(long clock, Set<Queries.Key> wanted, Queries.TimerReads timers) {
-    for (var stage : stages.values()) stage.prefetchTimers(clock, wanted, timers);
-  }
-
-  private void step(Progress position, List<Input> pending) throws Exception {
-    int first = events.size();
+  private void step(Progress position) throws Exception {
     long time = position.commit();
     boolean split = position.total() > position.size();
-    var timers = cache.queries.new TimerReads();
-    var wanted = new LinkedHashSet<Queries.Key>();
-    if (!split) processingTimers(position.clock(), wanted, timers);
-    for (var input : pending) {
-      var out = outputs.get(plan.inputs.get(input.name()));
-      long copies = input.diff() < 0 ? Math.negateExact(input.diff()) : input.diff();
-      for (long i = 0; i < copies; i++)
-        out.collect(new StreamRecord<>(i == copies - 1 ? input.row() : copy(input)));
-    }
+    each(l -> l.process(time));
+    drainSources();
     if (split) {
-      for (var stage : stages.values()) stage.hold(true);
+      each(l -> l.hold(true));
       runStages(time, false, position.partial());
-      if (!position.partial()) {
-        for (var stage : stages.values()) stage.hold(false);
-        processingTimers(position.clock(), wanted, timers);
-      }
+      if (!position.partial()) each(l -> l.hold(false));
     }
     if (!position.partial()) {
-      prefetch(wanted, timers);
-      task.clock.advance(position.clock());
-      task.drain();
+      each(l -> l.tick(position.clock()));
       runStages(time, true, true);
     }
-    StateRows next = new StateRows();
+    each(l -> l.save(time));
+    var next = new StateRows();
     next.put("", options.job, position.bytes());
-    for (var stage : stages.values()) stage.save(time, next);
-
-    cache.queries.check();
-    cache.save(events);
-    for (var stage : stages.values()) stage.saveTimers(events);
-    cache.queries.saveIds(next);
-    state.update(next, events);
-    for (int i = first; i < events.size(); i++) {
-      var event = events.get(i);
-      groupBytes += event.estimate();
-      events.set(i, event.timed(time));
-    }
-  }
-
-  private void prefetch(Set<Queries.Key> wanted, Queries.TimerReads timers) {
-    for (var stage : ready) stage.prefetch(wanted, timers);
-    timers.finish();
-    ready.clear();
-    cache.prefetch(wanted);
+    for (var lane : lanes) next.collect(lane.metadata, lane.index);
+    for (var node : plan.order)
+      if (node.getTransformationUID() != null)
+        state.retire(node.getTransformationUID(), node.getParallelism(), next);
+    queries.saveIds(next);
+    var changes = new ArrayList<Host.Event>();
+    state.update(next, changes);
+    lanes.get(0).metadata(changes, time);
   }
 
   private void runStages(long time, boolean tick, boolean prepare) throws Exception {
-    for (var stage : stages.values()) {
-      if (!ready.isEmpty()) prefetch(new LinkedHashSet<>(), cache.queries.new TimerReads());
-      stage.run(task, time, tick, prepare);
-      task.drain();
+    for (var node : plan.order) {
+      int id = node.getId();
+      if (plan.sources.containsKey(id)) continue;
+      each(
+          l -> {
+            l.drain(id);
+            l.run(id, time, tick, prepare);
+          });
     }
   }
 
-  private void submit(Host host, long time) throws Exception {
-    cache.queries.check();
+  private void submit(long time) throws Exception {
     acknowledge();
-    var batch = events;
-    long after = cache.queries.at;
-    events = new ArrayList<>();
-    groupBytes = 0;
-    cache.submitted();
-    for (var stage : stages.values()) stage.submitted();
-    submitted = time;
+    if (expired != null) throw expired;
+    var after = last;
+    submitted = new Host.Position(time, UUID.randomUUID().toString());
+    var frames = lanes.stream().map(l -> l.submit(after.at(), time)).toList();
+    var body = new CommitBody(after, submitted, holder, frames);
     flight =
         CompletableFuture.supplyAsync(
             () -> {
               try {
-                return host.commit(after, time, batch);
+                try {
+                  return host.commit(body);
+                } catch (HttpHost.Retry retry) {
+                  if (body.attempt().equals(host.status())) return body.attempt().at();
+                  throw retry;
+                }
               } catch (Exception e) {
                 throw new CompletionException(e);
               }
@@ -347,28 +446,25 @@ final class Worker implements AutoCloseable {
 
   private void acknowledge() throws Exception {
     if (flight == null) return;
-    long committed;
-    try {
-      committed = flight.get();
-    } catch (ExecutionException e) {
-      if (e.getCause() instanceof Exception cause) throw cause;
-      if (e.getCause() instanceof Error error) throw error;
-      throw e;
-    }
-    if (committed != submitted)
-      throw new IllegalStateException("Expected commit at " + submitted + " but got " + committed);
+    long committed = result(flight);
+    if (committed != submitted.at())
+      throw new IllegalStateException(
+          "Expected commit at " + submitted.at() + " but got " + committed);
     flight = null;
-    for (var stage : stages.values()) stage.committed();
-    cache.committed(committed);
+    last = submitted;
+    queries.at = committed;
+    each(l -> l.committed(committed));
   }
 
   public void close() throws Exception {
-    writer.shutdown();
-    if (flight != null) flight.handle((r, e) -> null).join();
     try {
-      for (var stage : stages.values()) stage.close();
+      if (flight != null) flight.handle((r, e) -> null).join();
+      each(Lane::close);
     } finally {
-      task.cleanUp(null);
+      renewal.shutdownNow();
+      writer.shutdownNow();
+      for (var lane : lanes) lane.thread.shutdownNow();
+      queries.close();
     }
   }
 }

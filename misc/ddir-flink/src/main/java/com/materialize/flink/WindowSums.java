@@ -29,6 +29,7 @@ public final class WindowSums {
             new Column("k", "text"),
             new Column("v", "bigint"),
             new Column("ts", "bigint"))
+        .by(1)
         .orderBy("ts");
   }
 
@@ -109,7 +110,7 @@ public final class WindowSums {
 
   public static void main(String[] args) throws Exception {
     var env = StreamExecutionEnvironment.getExecutionEnvironment();
-    env.setParallelism(1);
+    if (args.length > 0) env.setParallelism(Integer.parseInt(args[0]));
     build(env);
     env.execute("Window sums");
   }

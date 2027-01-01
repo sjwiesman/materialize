@@ -85,4 +85,55 @@ public class OperatorStateTest {
         assertThrows(IllegalArgumentException.class, () -> new Plan(env.getStreamGraph()));
     assertTrue(failure.getMessage(), failure.getMessage().contains("checkpoint listeners"));
   }
+
+  static class Partitions extends RichMapFunction<Row, Row> implements CheckpointedFunction {
+    transient ListState<Long> items, union;
+
+    public void initializeState(FunctionInitializationContext context) throws Exception {
+      var store = context.getOperatorStateStore();
+      items = store.getListState(new ListStateDescriptor<>("items", Types.LONG));
+      union = store.getUnionListState(new ListStateDescriptor<>("union", Types.LONG));
+    }
+
+    public void snapshotState(FunctionSnapshotContext context) throws Exception {
+      union.update(List.of((long) getRuntimeContext().getTaskInfo().getIndexOfThisSubtask()));
+    }
+
+    public Row map(Row row) throws Exception {
+      var task = getRuntimeContext().getTaskInfo();
+      if ((long) row.getField(0) == 1) {
+        int i = task.getIndexOfThisSubtask();
+        items.update(List.of(i * 2L, i * 2L + 1));
+        return Row.of(-1L);
+      }
+      var all = new TreeSet<Long>();
+      union.get().forEach(all::add);
+      assertEquals(Set.of(0L, 1L, 2L, 3L), all);
+      long mask = 0;
+      for (long bit : items.get()) mask += 1L << bit;
+      return Row.of(mask);
+    }
+  }
+
+  private Plan lists(int p) {
+    var env = environment();
+    WindowSums.source("events").stream(env)
+        .broadcast()
+        .map(new Partitions(), ONE)
+        .uid("lists")
+        .setParallelism(p)
+        .sinkTo(OUT);
+    return new Plan(env.getStreamGraph());
+  }
+
+  @Test
+  public void redistributeListsAndRestoreUnionOnEverySubtask() throws Exception {
+    var host = new FakeHost();
+    host.add(1, 1, 1);
+    Worker.run(lists(4), OPTIONS, host);
+    host.output.clear();
+    host.add(2, 2, 2);
+    Worker.run(lists(2), OPTIONS, host);
+    assertEquals(List.of("+I[170]", "+I[85]"), host.values(OUT).stream().sorted().toList());
+  }
 }

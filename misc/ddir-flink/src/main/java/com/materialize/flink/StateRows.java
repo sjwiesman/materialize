@@ -71,6 +71,124 @@ final class StateRows {
         out.getCopyOfBuffer());
   }
 
+  private static String scoped(int index, String name) {
+    return index == 0 ? name : "@" + index + "/" + name;
+  }
+
+  private static boolean shared(String name) {
+    return name.equals("serializer")
+        || name.equals("key serializer")
+        || name.startsWith("broadcast:")
+        || name.startsWith("union:")
+        || name.equals("max");
+  }
+
+  int width(String uid) {
+    var value = get(uid, "width");
+    return value == null ? 1 : Math.toIntExact(ByteBuffer.wrap(value).getLong());
+  }
+
+  StateRows restore(String uid, int index, int width, Exchange.Channel[] channels) {
+    var local = new StateRows();
+    if (uid == null) return local;
+    int previous = width(uid);
+    var lists = new TreeSet<String>();
+    for (var label : data.keySet()) {
+      if (!label.uid.equals(uid)) continue;
+      var raw = label.name;
+      var name = raw.startsWith("@") ? raw.substring(raw.indexOf('/') + 1) : raw;
+      if (name.startsWith("list:")) lists.add(name);
+      if (shared(name) || raw.equals(scoped(index % previous, name)))
+        local.data.put(new Label(uid, name), data.get(label));
+    }
+    for (var name : lists) {
+      boolean union = get(uid, "union:" + name) != null;
+      if (previous == width && !union) continue;
+      var merged = new TreeMap<Bytes, byte[]>();
+      long n = 0;
+      for (int i = 0; i < previous; i++)
+        for (var value : entries(uid, scoped(i, name)).values())
+          if (union || n++ % width == index) merged.put(new Bytes(number(merged.size())), value);
+      local.data.put(new Label(uid, name), merged);
+    }
+    var savedChannels = local.get(uid, "channels");
+    if (savedChannels != null && !Arrays.equals(savedChannels, Exchange.Channel.layout(channels))) {
+      var minima = new HashMap<Integer, Long>();
+      var marks = new HashMap<Exchange.Channel, Long>();
+      for (int i = 0; i < previous; i++) {
+        var edges = ByteBuffer.wrap(get(uid, scoped(i, "channels")));
+        var times = ByteBuffer.wrap(get(uid, scoped(i, "watermarks")));
+        while (edges.hasRemaining()) {
+          var channel = Exchange.Channel.read(edges);
+          long time = times.getLong();
+          minima.merge(channel.edge(), time, Math::min);
+          marks.merge(channel, time, Math::min);
+        }
+      }
+      // A new producer can inherit rows from any old producer on its edge.
+      var restored = ByteBuffer.allocate(channels.length * 8);
+      for (var channel : channels) {
+        if (!minima.containsKey(channel.edge()))
+          throw new IllegalStateException("Changed inputs for " + uid);
+        restored.putLong(marks.getOrDefault(channel, minima.get(channel.edge())));
+      }
+      local.data.remove(new Label(uid, "watermarks"));
+      local.put(uid, "watermarks", restored.array());
+    }
+    if (previous != width) {
+      local.put(uid, "redistributed", number(1));
+      for (String field : List.of("generator", "emitted", "deadline")) {
+        byte[] minimum = null;
+        for (int i = 0; i < previous; i++) {
+          byte[] value = get(uid, scoped(i, field));
+          if (value == null) continue;
+          if (field.equals("generator") && get(uid, "custom generator") != null) {
+            if (minimum != null && !Arrays.equals(value, minimum))
+              throw new IllegalStateException("Cannot redistribute custom generator for " + uid);
+          } else if (minimum != null
+              && ByteBuffer.wrap(value).getLong() >= ByteBuffer.wrap(minimum).getLong()) continue;
+          minimum = value;
+        }
+        if (minimum != null) {
+          local.data.remove(new Label(uid, field));
+          local.put(uid, field, minimum);
+        }
+      }
+    }
+    return local;
+  }
+
+  void collect(StateRows part, int index) {
+    part.data.forEach(
+        (label, values) -> {
+          var name = label.name;
+          if (name.equals("serializer")) {
+            var all = data.computeIfAbsent(label, k -> new TreeMap<>());
+            values.forEach(
+                (k, v) -> {
+                  var before = all.putIfAbsent(k, v);
+                  if (before != null && !Arrays.equals(before, v))
+                    throw new IllegalStateException("Different serializers for " + label.uid);
+                });
+            return;
+          }
+          if (index > 0 && shared(name)) return;
+          var target = new Label(label.uid, scoped(index, name));
+          data.put(target, values);
+          if (part.partial.contains(label)) partial.add(target);
+        });
+  }
+
+  void retire(String uid, int width, StateRows next) {
+    if (width >= width(uid)) return;
+    for (var label : data.keySet()) {
+      if (label.uid.equals(uid)
+          && label.name.startsWith("@")
+          && Integer.parseInt(label.name.substring(1, label.name.indexOf('/'))) >= width)
+        next.data.put(label, new TreeMap<>());
+    }
+  }
+
   void update(StateRows next, List<Host.Event> changes) {
     next.data.forEach(
         (label, values) -> {

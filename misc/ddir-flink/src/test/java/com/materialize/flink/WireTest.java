@@ -95,9 +95,21 @@ public class WireTest {
     assertArrayEquals(hex("1203ff"), event.key().data);
     assertArrayEquals(hex("0301050002"), event.val().data);
     var events = List.of(ENTRY.event("entry", -1).timed(44), event.timed(45));
+    var parts =
+        new CommitBody(
+                new Host.Position(42, "a"),
+                new Host.Position(45, "b"),
+                "h",
+                List.of(
+                    java.util.concurrent.CompletableFuture.completedFuture(
+                        CommitBody.encode(42, 45, events))))
+            .iterator();
+    assertArrayEquals(hex("0c0000002d012a0161016200012a0168"), parts.next());
     assertArrayEquals(
-        hex("2d012a00012a0105656e74727902000201031203ff050301050002000002031203ff050301050002"),
-        new CommitBody(42, 45, events).iterator().next());
+        hex("220000000105656e74727902000201031203ff050301050002000002031203ff050301050002"),
+        parts.next());
+    assertArrayEquals(hex("00000000010000000200000000000000"), parts.next());
+    assertFalse(parts.hasNext());
     assertArrayEquals(
         hex("01700105696e6465780169010677616e74656401031203ff01000129"),
         HttpHost.encode(new Host.Query("p", "i", List.of(event.key()), 41)));
@@ -151,21 +163,21 @@ public class WireTest {
     var source = WindowSums.source("events");
     var decoders = Map.of("events", new Input.Decoder(source, null));
     var stream = stream(hex(FRAME + "020000000000"));
-    var cut = HttpHost.frame(stream, decoders);
+    var cut = HttpHost.frame(stream, decoders).decode();
     assertEquals(42L, (long) cut.upper());
     assertEquals(1, cut.changes().size());
     var row = cut.changes().get("events").get(0);
     assertEquals(41, row.time());
     assertEquals(1, row.diff());
     assertEquals(Row.of(1L, "a", 2L, 0L), row.row());
-    assertNull(HttpHost.frame(stream, decoders).upper());
+    assertNull(HttpHost.frame(stream, decoders).decode().upper());
     for (int n = 0; n < hex(FRAME).length; n++) {
       var truncated = stream(Arrays.copyOf(hex(FRAME), n));
       assertThrows(HttpHost.Retry.class, () -> HttpHost.frame(truncated, decoders));
     }
     assertThrows(
         IllegalArgumentException.class,
-        () -> HttpHost.frame(stream(hex("03000000000000")), decoders));
+        () -> HttpHost.frame(stream(hex("03000000000000")), decoders).decode());
   }
 
   @Test
@@ -184,14 +196,16 @@ public class WireTest {
     var stream = stream(hex(emptyPart + oneRow + end));
     try (var cursor =
             new Host.Cursor(decoders) {
-              public Host.Cut next() throws Exception {
+              public Host.Frame next() throws Exception {
                 return HttpHost.frame(stream, decoders);
               }
 
               public void close() {}
             };
         var snapshot = new Snapshot(cursor, 1)) {
-      snapshot.read();
+      snapshot.add(cursor.next().decode());
+      snapshot.add(cursor.next().decode());
+      snapshot.finish(cursor.next().decode().upper() - 1);
       assertEquals(1, snapshot.total);
       assertEquals(Row.of(1L, "a", null, 0L), snapshot.take(1, false).get(0).row());
     }
@@ -208,5 +222,35 @@ public class WireTest {
     assertThrows(IllegalArgumentException.class, () -> reader("02").flag());
     assertThrows(IllegalArgumentException.class, () -> reader("01").unit());
     assertThrows(IllegalArgumentException.class, () -> reader("00000000000000").floating());
+  }
+
+  @Test
+  public void headerPrecedesEncodingAndEventTimesAreChecked() {
+    var pending = new java.util.concurrent.CompletableFuture<CommitBody.Frame>();
+    var body =
+        new CommitBody(
+            new Host.Position(42, "a"), new Host.Position(45, "b"), "h", List.of(pending));
+    var parts = body.iterator();
+    assertArrayEquals(hex("0c0000002d012a0161016200012a0168"), parts.next());
+    assertFalse(pending.isDone());
+    pending.complete(CommitBody.encode(42, 45, List.of()));
+    assertArrayEquals(hex("020000000000"), parts.next());
+    assertArrayEquals(hex("00000000010000000000000000000000"), parts.next());
+    for (long time : List.of(41L, 42L, 46L))
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> CommitBody.encode(42, 45, List.of(ENTRY.event("entry", 1).timed(time))));
+  }
+
+  @Test
+  public void frameHashVectors() {
+    var keys = List.of("", "00", "61", "6b6579");
+    int[] expected = {936, 722, 510, 810};
+    for (int i = 0; i < keys.size(); i++) {
+      var row = new FakeHost.Change(new Bytes(hex(keys.get(i))), 0, 1);
+      assertEquals(
+          expected[i],
+          FakeHost.frame(row, WindowSums.source("events"), new Host.Layout(1000, List.of()), 0));
+    }
   }
 }

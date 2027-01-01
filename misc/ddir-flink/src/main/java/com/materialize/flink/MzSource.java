@@ -22,6 +22,15 @@ public final class MzSource implements Source<Row, SourceSplit, Void> {
   final List<Column> columns;
   boolean deletes;
   int order = -1;
+  int by;
+
+  /** Route equal prefixes of this many columns to the same source subtask. */
+  public MzSource by(int fields) {
+    if (fields < 1 || fields > columns.size())
+      throw new IllegalArgumentException("Invalid prefix length");
+    by = fields;
+    return this;
+  }
 
   public MzSource(String name, Column... columns) {
     this.name = name;

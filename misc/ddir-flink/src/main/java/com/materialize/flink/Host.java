@@ -25,6 +25,31 @@ interface Host {
 
   record Query(String program, String index, List<Bytes> keys, long at) {}
 
+  record Position(long at, String id) {}
+
+  // Prefixes follow the same sorted input names as /changes, even on snapshot resume.
+  record Layout(int frames, List<Integer> by) {
+    static Layout of(int frames, Collection<MzSource> sources) {
+      if (sources.stream().noneMatch(s -> s.by > 0)) return new Layout(frames, List.of());
+      var prefixes =
+          sources.stream()
+              .sorted(Comparator.comparing(s -> s.name))
+              .map(s -> s.by == 0 ? s.columns.size() : s.by)
+              .toList();
+      return new Layout(frames, prefixes);
+    }
+
+    public Layout {
+      by = List.copyOf(by);
+      if (frames < 1 || by.stream().anyMatch(n -> n <= 0))
+        throw new IllegalArgumentException("Invalid frame layout");
+    }
+  }
+
+  interface Frame {
+    Cut decode() throws Exception;
+  }
+
   record Cut(Long upper, Map<String, List<Input>> changes) {}
 
   abstract class Cursor implements AutoCloseable {
@@ -42,18 +67,22 @@ interface Host {
       commit.handle((result, error) -> null).get();
     }
 
-    abstract Cut next() throws Exception;
+    abstract Frame next() throws Exception;
 
     public abstract void close() throws Exception;
   }
 
-  long start(Map<String, Object> manifest) throws Exception;
+  Position start(Map<String, Object> manifest) throws Exception;
 
   List<Queries.Row> query(Query query) throws Exception;
 
   long now() throws Exception;
 
-  Cursor follow(Collection<MzSource> sources, Long from, Long at) throws Exception;
+  Cursor follow(Collection<MzSource> sources, Long from, Long at, Layout layout) throws Exception;
 
-  long commit(long after, long at, List<Event> events) throws Exception;
+  Position status() throws Exception;
+
+  void hold(long at, String holder) throws Exception;
+
+  long commit(CommitBody body) throws Exception;
 }

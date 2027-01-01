@@ -31,6 +31,7 @@ final class RowBackend implements StateBackend {
   private final OperatorStates operators;
   private byte[] keySchema;
   private TypeSerializer keySerializer;
+  private int groups;
   private final StateCache cache;
 
   void finishRestore() {
@@ -68,6 +69,7 @@ final class RowBackend implements StateBackend {
         throw new IllegalStateException("Incompatible key serializer for " + uid);
     }
     keySerializer = serializer;
+    groups = backend.getNumberOfKeyGroups();
     tables = FlinkInternals.get(backend, "registeredKVStates");
     // StateTableFactory is package-private and is called even for lazily registered state.
     var factory = FlinkInternals.field(backend, "stateTableFactory");
@@ -120,7 +122,7 @@ final class RowBackend implements StateBackend {
           var info = new RegisteredPriorityQueueStateBackendMetaInfo(meta);
           TypeSerializer element = info.getElementSerializer();
           var queue = (TimerQueue) backend.create(name, element, true);
-          queue.restore(cache.queries.buckets(uid, "timer:" + name));
+          queue.restore(cache.queries.buckets(uid, "timer:" + name, backend.getKeyGroupRange()));
         }
         default -> {}
       }
@@ -175,7 +177,9 @@ final class RowBackend implements StateBackend {
 
   Bytes keyBytes(Object key) {
     if (key == currentKey && currentBytes != null) return currentBytes;
-    return new Bytes(StateCache.encode(keySerializer, key, false));
+    return Bytes.grouped(
+        KeyGroupRangeAssignment.assignToKeyGroup(key, groups),
+        StateCache.encode(keySerializer, key, false));
   }
 
   Bytes prepare(Object key) {

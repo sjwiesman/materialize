@@ -14,6 +14,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import java.io.*;
 import java.net.*;
 import java.net.http.*;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
@@ -59,14 +60,35 @@ final class HttpHost implements Host {
   }
 
   private void check(int code, String body) throws Retry {
-    if (code >= 500) throw new Retry(new IOException("Host " + code + " " + body));
+    if (code >= 500 || code == 429) throw new Retry(new IOException("Host " + code + " " + body));
     if (code / 100 != 2) throw new IllegalStateException("Host " + code + " " + body);
+  }
+
+  // Pulling the next frame on the HTTP thread can block the header behind its encoder.
+  private static HttpRequest.BodyPublisher events(CommitBody commit) {
+    return HttpRequest.BodyPublishers.fromPublisher(
+        subscriber -> {
+          var publisher = new SubmissionPublisher<ByteBuffer>(ForkJoinPool.commonPool(), 1);
+          publisher.subscribe(subscriber);
+          CompletableFuture.runAsync(
+              () -> {
+                try {
+                  for (var message : commit) {
+                    if (!publisher.hasSubscribers()) break;
+                    publisher.submit(ByteBuffer.wrap(message));
+                  }
+                  publisher.close();
+                } catch (Throwable e) {
+                  publisher.closeExceptionally(e);
+                }
+              });
+        });
   }
 
   private String call(String method, String path, Object body) throws Exception {
     var content =
         body instanceof CommitBody commit
-            ? HttpRequest.BodyPublishers.ofByteArrays(commit)
+            ? events(commit)
             : body == null
                 ? HttpRequest.BodyPublishers.noBody()
                 : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body));
@@ -74,7 +96,8 @@ final class HttpHost implements Host {
         send(
             request(path).timeout(Duration.ofMinutes(2)).method(method, content).build(),
             HttpResponse.BodyHandlers.ofString(UTF_8));
-    if ((response.statusCode() == 409 || response.statusCode() == 410) && path.equals("/events"))
+    if ((response.statusCode() == 409 || response.statusCode() == 410)
+        && (path.equals("/events") || path.equals("/hold")))
       throw new Retry(new IOException("Commit conflict or expired hold: " + response.statusCode()));
     if (response.statusCode() == 409 && path.equals("/program"))
       throw new IllegalStateException(
@@ -91,14 +114,29 @@ final class HttpHost implements Host {
     }
   }
 
-  public long start(Map<String, Object> manifest) throws Exception {
+  public Position start(Map<String, Object> manifest) throws Exception {
     call("PUT", "/program", manifest);
+    return status();
+  }
+
+  public Position status() throws Exception {
     while (true) {
-      var upper = responseTree(call("GET", "/status", null)).at("/running/upper");
+      var running = responseTree(call("GET", "/status", null)).path("running");
+      var upper = running.path("upper");
       if (upper.isNull()) throw new IllegalStateException("Host finished");
-      if (upper.isIntegralNumber() && upper.longValue() > 0) return upper.longValue() - 1;
+      if (upper.isIntegralNumber() && upper.longValue() > 0) {
+        var last = running.required("committed");
+        if (last.isNull()) return new Position(upper.longValue() - 1, "");
+        if (!last.path("at").isIntegralNumber() || !last.path("id").isTextual())
+          throw new IllegalStateException("Invalid commit position");
+        return new Position(last.get("at").longValue(), last.get("id").textValue());
+      }
       Thread.sleep(200);
     }
+  }
+
+  public void hold(long at, String holder) throws Exception {
+    call("POST", "/hold", Map.of("at", at, "holder", holder));
   }
 
   static byte[] encode(Query query) {
@@ -185,7 +223,7 @@ final class HttpHost implements Host {
     return decoders;
   }
 
-  static Cut frame(DataInputStream reader, Map<String, Input.Decoder> decoders) throws Retry {
+  static Frame frame(DataInputStream reader, Map<String, Input.Decoder> decoders) throws Retry {
     byte[] body;
     try {
       int n = Integer.reverseBytes(reader.readInt());
@@ -195,6 +233,10 @@ final class HttpHost implements Host {
     } catch (IOException e) {
       throw new Retry(e);
     }
+    return () -> decodeFrame(body, decoders);
+  }
+
+  static Cut decodeFrame(byte[] body, Map<String, Input.Decoder> decoders) {
     var in = new Wire.Reader(body);
     Long upper = in.flag() ? in.uint() : null;
     long base = upper == null ? 0 : upper;
@@ -221,11 +263,20 @@ final class HttpHost implements Host {
     return new Cut(upper, changes);
   }
 
-  public Cursor follow(Collection<MzSource> sources, Long from, Long at) throws Exception {
+  public Cursor follow(Collection<MzSource> sources, Long from, Long at, Layout layout)
+      throws Exception {
     var decoders = decoders(sources, responseTree(call("GET", "/inputs", null)));
     String path =
         "/changes?inputs="
             + URLEncoder.encode(String.join(",", decoders.keySet()), UTF_8)
+            + "&frames="
+            + layout.frames()
+            + (layout.by().isEmpty()
+                ? ""
+                : "&by="
+                    + layout.by().stream()
+                        .map(String::valueOf)
+                        .collect(java.util.stream.Collectors.joining(",")))
             + (from != null ? "&from=" + from : "&parts=true" + (at == null ? "" : "&at=" + at));
     var response = send(request(path).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
     if (response.statusCode() == 425) {
@@ -240,9 +291,9 @@ final class HttpHost implements Host {
     var reader = new DataInputStream(new BufferedInputStream(response.body()));
     return new Cursor(decoders) {
       private final ExecutorService readerThread = Executors.newSingleThreadExecutor();
-      private CompletableFuture<Cut> pending = readAhead();
+      private CompletableFuture<Frame> pending = readAhead();
 
-      private CompletableFuture<Cut> readAhead() {
+      private CompletableFuture<Frame> readAhead() {
         return CompletableFuture.supplyAsync(
             () -> {
               try {
@@ -262,9 +313,9 @@ final class HttpHost implements Host {
         return pending.isDone();
       }
 
-      public Cut next() throws Exception {
+      public Frame next() throws Exception {
         try {
-          Cut cut = pending.get();
+          Frame cut = pending.get();
           pending = readAhead();
           return cut;
         } catch (ExecutionException e) {
@@ -280,8 +331,7 @@ final class HttpHost implements Host {
     };
   }
 
-  public long commit(long after, long at, List<Event> events) throws Exception {
-    var body = new CommitBody(after, at, events);
+  public long commit(CommitBody body) throws Exception {
     String response = call("POST", "/events", body);
     try {
       var result = json.readTree(response);

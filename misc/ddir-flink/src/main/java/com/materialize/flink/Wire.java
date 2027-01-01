@@ -36,6 +36,14 @@ final class Wire {
     return Arrays.copyOf(buf, count);
   }
 
+  byte[] message() {
+    return ByteBuffer.allocate(Math.addExact(4, count))
+        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .putInt(count)
+        .put(buf, 0, count)
+        .array();
+  }
+
   Bytes finish() {
     return new Bytes(count == buf.length ? buf : toByteArray());
   }

@@ -9,52 +9,70 @@
 
 package com.materialize.flink;
 
+import java.nio.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
-record CommitBody(long after, long at, List<Host.Event> events) implements Iterable<byte[]> {
+record CommitBody(
+    Host.Position after,
+    Host.Position attempt,
+    String holder,
+    List<CompletableFuture<Frame>> frames)
+    implements Iterable<byte[]> {
+  record Frame(byte[] message, int events) {}
+
+  private static ByteBuffer buffer(int size) {
+    return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
+  }
+
+  private byte[] header() {
+    var out = new Wire(160);
+    out.uint(attempt.at());
+    out.some(after.at());
+    out.text(after.id());
+    out.text(attempt.id());
+    out.uint(0);
+    out.some(after.at());
+    out.text(holder);
+    return out.message();
+  }
+
+  static Frame encode(long after, long at, List<Host.Event> events) {
+    var names = new LinkedHashMap<String, Integer>();
+    for (var e : events) names.putIfAbsent(e.input(), names.size());
+    var out = new Wire(Math.max(256, Math.multiplyExact(16, events.size())));
+    out.uint(names.size());
+    names.keySet().forEach(out::text);
+    out.uint(events.size());
+    for (var e : events) {
+      if (e.at() <= after || e.at() > at)
+        throw new IllegalArgumentException("Event outside commit interval");
+      out.uint(names.get(e.input()));
+      out.uint(e.at() == at ? 0 : Math.incrementExact(at - e.at()));
+      out.integer(e.diff());
+      out.bytes(e.key().data);
+      out.bytes(e.val().data);
+    }
+    return new Frame(out.message(), events.size());
+  }
+
   public Iterator<byte[]> iterator() {
     return new Iterator<>() {
-      final Wire buffer = new Wire(65536);
-      final Map<String, Integer> names = new TreeMap<>();
       int index = -1;
+      long count;
 
       public boolean hasNext() {
-        return index < events.size();
-      }
-
-      private void header() {
-        buffer.uint(at);
-        buffer.some(after);
-        buffer.uint(0);
-        buffer.some(after);
-        for (var event : events) names.put(event.input(), 0);
-        buffer.uint(names.size());
-        int id = 0;
-        for (var entry : names.entrySet()) {
-          entry.setValue(id++);
-          buffer.text(entry.getKey());
-        }
-        buffer.uint(events.size());
-      }
-
-      private void event(Host.Event e) {
-        if (e.at() > at) throw new IllegalArgumentException("Event after commit");
-        buffer.uint(names.get(e.input()));
-        buffer.uint(e.at() == at ? 0 : Math.addExact(at - e.at(), 1));
-        buffer.integer(e.diff());
-        buffer.bytes(e.key().data);
-        buffer.bytes(e.val().data);
+        return index <= frames.size();
       }
 
       public byte[] next() {
         if (!hasNext()) throw new NoSuchElementException();
-        buffer.reset();
-        if (index < 0) {
-          header();
-          index = 0;
-        }
-        while (index < events.size() && buffer.size() < 65536) event(events.get(index++));
-        return buffer.toByteArray();
+        int i = index++;
+        if (i < 0) return header();
+        if (i == frames.size()) return buffer(16).putInt(0).putInt(i).putLong(count).array();
+        Frame frame = frames.get(i).join();
+        count = Math.addExact(count, frame.events);
+        return frame.message;
       }
     };
   }

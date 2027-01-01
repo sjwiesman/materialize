@@ -69,6 +69,7 @@ final class GeneratorState {
 
   void save(StateRows rows) throws Exception {
     Object generator = generator();
+    if (generator instanceof Serializable) rows.put(uid, "custom generator", StateRows.number(1));
     rows.put(uid, "deadline", StateRows.number(clock.deadline(operator)));
     rows.put(uid, "generator class", generator.getClass().getName().getBytes(UTF_8));
     rows.put(

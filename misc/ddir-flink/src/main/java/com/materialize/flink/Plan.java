@@ -9,6 +9,7 @@
 
 package com.materialize.flink;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.state.CheckpointListener;
@@ -16,6 +17,7 @@ import org.apache.flink.api.java.typeutils.runtime.RowSerializer;
 import org.apache.flink.runtime.asyncprocessing.operators.*;
 import org.apache.flink.runtime.asyncprocessing.operators.co.*;
 import org.apache.flink.runtime.asyncprocessing.operators.windowing.*;
+import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.graph.*;
 import org.apache.flink.streaming.api.operators.*;
@@ -67,6 +69,7 @@ final class Plan {
           AsyncWindowOperator.class,
           AsyncEvictingWindowOperator.class);
 
+  final org.apache.flink.api.common.JobID job;
   final StreamGraph graph;
   final List<StreamNode> order;
   final Map<Integer, MzSource> sources = new LinkedHashMap<>();
@@ -74,9 +77,44 @@ final class Plan {
   final Map<String, Integer> inputs = new TreeMap<>();
   final Set<String> operators = new HashSet<>();
 
+  int width = 1;
+  int frames = 1;
+
+  static int max(StreamNode node) {
+    int configured = node.getMaxParallelism();
+    return configured > 0
+        ? configured
+        : KeyGroupRangeAssignment.computeDefaultMaxParallelism(node.getParallelism());
+  }
+
+  void restoreMaxima(StateRows state) {
+    for (var node : order) {
+      String uid = node.getTransformationUID();
+      if (uid == null) continue;
+      var value = state.get(uid, "max");
+      if (value == null) continue;
+      int saved = Math.toIntExact(ByteBuffer.wrap(value).getLong());
+      KeyGroupRangeAssignment.checkParallelismPreconditions(saved);
+      if (node.getMaxParallelism() <= 0) node.setMaxParallelism(saved);
+      if (max(node) != saved || node.getParallelism() > saved)
+        throw new IllegalStateException("Incompatible maxParallelism for " + uid);
+    }
+  }
+
   Plan(StreamGraph graph) {
     this.graph = graph;
     order = graph.getStreamNodesSortedTopologicallyFromSources();
+    var jobGraph = graph.getJobGraph();
+    job = jobGraph.getJobID();
+    for (var vertex : jobGraph.getVertices()) {
+      var config = new StreamConfig(vertex.getConfiguration());
+      var chain = config.getTransitiveChainedTaskConfigsWithSelf(getClass().getClassLoader());
+      for (int id : chain.keySet()) {
+        var node = graph.getStreamNode(id);
+        node.setParallelism(vertex.getParallelism());
+        if (vertex.getMaxParallelism() > 0) node.setMaxParallelism(vertex.getMaxParallelism());
+      }
+    }
     Set<String> tables =
         new HashSet<>(
             List.of(
@@ -89,8 +127,10 @@ final class Plan {
                 "flink_meta",
                 "flink_entry"));
     for (var n : order) {
-      if (n.getParallelism() != 1)
-        throw new IllegalArgumentException("Set parallelism to one for " + n);
+      if (n.getParallelism() <= 0 || n.getParallelism() > max(n))
+        throw new IllegalArgumentException("Invalid parallelism for " + n);
+      KeyGroupRangeAssignment.checkParallelismPreconditions(max(n));
+      width = Math.max(width, n.getParallelism());
       var f = n.getOperatorFactory();
       if (f instanceof SourceOperatorFactory<?>) {
         if (!(FlinkInternals.get(f, "source") instanceof MzSource source))
@@ -106,6 +146,7 @@ final class Plan {
             || source.name.equals("timer")
             || source.name.equals("meta"))
           throw new IllegalArgumentException("Invalid or duplicate source " + source.name);
+        frames = Math.max(frames, n.getParallelism());
         sources.put(n.getId(), source);
       } else if (f instanceof SinkWriterOperatorFactory<?, ?> writer
           && writer.getSink() instanceof MzSink sink) {

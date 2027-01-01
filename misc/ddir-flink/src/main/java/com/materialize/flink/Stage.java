@@ -11,7 +11,6 @@ package com.materialize.flink;
 
 import java.nio.ByteBuffer;
 import java.util.*;
-import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.state.StateSnapshotContextSynchronousImpl;
@@ -33,6 +32,8 @@ final class Stage implements AutoCloseable {
   private final RowBackend backend;
   private final String uid;
   private final StreamNode node;
+  private final Exchange.Channel[] channels;
+  private final LocalTask task;
   private final StreamOperator operator;
   private final long[] marks;
   private GeneratorState generator;
@@ -41,13 +42,21 @@ final class Stage implements AutoCloseable {
   private final long[] queuedMarks;
   private final Channels output;
 
-  Stage(StreamNode node, LocalTask task, Channels output, StateRows old, StateCache cache)
+  Stage(
+      StreamNode node,
+      LocalTask task,
+      Channels output,
+      StateRows old,
+      StateCache cache,
+      Exchange.Channel[] channels)
       throws Exception {
     this.node = node;
+    this.channels = channels;
+    this.task = task;
     this.cache = cache;
     this.output = output;
     uid = node.getTransformationUID();
-    marks = new long[node.getInEdges().size()];
+    marks = new long[channels.length];
     Arrays.fill(marks, Long.MIN_VALUE);
     queuedMarks = marks.clone();
     StreamOperatorFactory factory = InstantiationUtil.clone(node.getOperatorFactory());
@@ -75,7 +84,7 @@ final class Stage implements AutoCloseable {
     backend = new RowBackend(uid, old, cache);
   }
 
-  void open(LocalTask task, StateRows old) throws Exception {
+  void open(StateRows old) throws Exception {
     operator.initializeState(task.initializer(backend));
     operator.open();
     if (uid == null && backend.hasOperatorState())
@@ -97,7 +106,7 @@ final class Stage implements AutoCloseable {
   }
 
   private int port(int index) {
-    return node.getInEdges().get(index).getTypeNumber() == 2 ? 2 : 1;
+    return node.getInEdges().get(channels[index].edge()).getTypeNumber() == 2 ? 2 : 1;
   }
 
   private long minimum(int port) {
@@ -119,9 +128,9 @@ final class Stage implements AutoCloseable {
     else ((TwoInputStreamOperator) operator).processWatermark2(next);
   }
 
-  Channels.Target channel(int index, Set<Stage> ready, boolean owned) {
+  Channels.Target channel(int index, Set<Stage> ready) throws Exception {
     int port = port(index);
-    TypeSerializer serializer = node.getTypeSerializersIn()[port - 1];
+
     ThrowingConsumer<StreamRecord<Object>, Exception> process =
         operator instanceof OneInputStreamOperator one
             ? RecordProcessorUtils.getRecordProcessor(one)
@@ -133,12 +142,12 @@ final class Stage implements AutoCloseable {
         node.getStateKeySerializer() != null && node.getStateKeySerializer().isImmutableType();
     org.apache.flink.api.java.functions.KeySelector selector =
         selectors == null || selectors.length < port ? null : selectors[port - 1];
+    if (selector != null) selector = InstantiationUtil.clone(selector);
+    var keySelector = selector;
     return new Channels.Target() {
       public void record(StreamRecord<?> record) throws Exception {
-        StreamRecord copy =
-            owned ? record : ((StreamRecord) record).copy(serializer.copy(record.getValue()));
         if (node.getStateKeySerializer() != null) {
-          Object key = selector == null ? null : selector.getKey(copy.getValue());
+          Object key = keySelector == null ? null : keySelector.getKey(record.getValue());
           Bytes bytes = backend.prepare(key);
           keys.add(bytes);
           if (keys.size() == SLICE) {
@@ -151,12 +160,12 @@ final class Stage implements AutoCloseable {
             queue.add(
                 () -> {
                   backend.hint(key, bytes);
-                  process.accept(copy);
+                  process.accept((StreamRecord) record);
                 });
             return;
           }
         }
-        queue.add(() -> process.accept(copy));
+        queue.add(() -> process.accept((StreamRecord) record));
       }
 
       public void watermark(Watermark mark) throws Exception {
@@ -190,7 +199,7 @@ final class Stage implements AutoCloseable {
     prefetched = end;
   }
 
-  void run(LocalTask task, long time, boolean tick, boolean prepare) throws Exception {
+  void run(long time, boolean tick, boolean prepare) throws Exception {
     for (int start = 0; start < queue.size(); start += SLICE) {
       int end = Math.min(start + SLICE, queue.size());
       Runnable fetch = null;
@@ -222,6 +231,9 @@ final class Stage implements AutoCloseable {
     var buf = ByteBuffer.allocate(8 * marks.length);
     for (long mark : marks) buf.putLong(mark);
     rows.put(uid, "watermarks", buf.array());
+    rows.put(uid, "channels", Exchange.Channel.layout(channels));
+    rows.put(uid, "max", StateRows.number(Plan.max(node)));
+    rows.put(uid, "width", StateRows.number(node.getParallelism()));
     if (generator != null) generator.save(rows);
     backend.save(rows);
   }

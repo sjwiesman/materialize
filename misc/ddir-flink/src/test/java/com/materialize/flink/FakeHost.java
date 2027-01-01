@@ -11,6 +11,7 @@ package com.materialize.flink;
 
 import static org.junit.Assert.*;
 
+import java.nio.*;
 import java.util.*;
 
 class FakeHost implements Host {
@@ -64,10 +65,23 @@ class FakeHost implements Host {
   final List<Batch> cuts = new ArrayList<>();
   private Map<String, Object> installed;
 
-  public long start(Map<String, Object> manifest) {
+  private String id = "", attempt;
+  final Set<String> attempts = new HashSet<>();
+  final Map<String, Long> holds = new HashMap<>();
+  final List<Layout> layouts = new ArrayList<>();
+
+  public synchronized Position status() {
+    return new Position(last, id);
+  }
+
+  public synchronized void hold(long at, String holder) {
+    holds.put(holder, at);
+  }
+
+  public Position start(Map<String, Object> manifest) {
     if (installed == null) installed = manifest;
     if (!installed.equals(manifest)) throw new IllegalStateException("409 manifest");
-    return last;
+    return status();
   }
 
   static Queries.Row found(Event e) {
@@ -154,9 +168,11 @@ class FakeHost implements Host {
   final List<Event> history = new ArrayList<>();
   int snapshots;
 
-  public Cursor follow(Collection<MzSource> sources, Long from, Long at) {
+  public Cursor follow(Collection<MzSource> sources, Long from, Long at, Layout layout) {
+    layouts.add(layout);
     var decoders = new HashMap<String, Input.Decoder>();
     for (var source : sources) decoders.put(source.name, new Input.Decoder(source, null));
+    var names = decoders.keySet().stream().sorted().toList();
     var lines = new ArrayList<Batch>();
     if (from == null) {
       long time = now();
@@ -191,28 +207,137 @@ class FakeHost implements Host {
         return group && it.hasNext();
       }
 
-      public Cut next() {
+      final Queue<Frame> pending = new ArrayDeque<>();
+
+      public Frame next() {
+        if (!pending.isEmpty()) return pending.remove();
         if (!it.hasNext()) return null;
         var cut = it.next();
-        var changes = new LinkedHashMap<String, List<Input>>();
+        var parts = new ArrayList<Map<String, List<Change>>>();
+        for (int i = 0; i < layout.frames(); i++) parts.add(new LinkedHashMap<>());
         cut.changes()
             .forEach(
                 (name, rows) -> {
-                  var inputs = new ArrayList<Input>(rows.size());
-                  changes.put(name, inputs);
-                  var decoder = decoders.get(name);
-                  assertNotNull(decoder);
+                  for (var part : parts) part.put(name, new ArrayList<>());
                   for (var row : rows) {
-                    assertTrue(row.time() < cut.upper() || (from == null && row.time() == now()));
                     if (from != null) assertTrue(row.time() >= from);
-                    inputs.add(decoder.decode(row.time(), row.key(), row.diff()));
+                    assertTrue(row.time() < cut.upper() || (from == null && row.time() == now()));
+                    int i =
+                        layout.frames() == 1
+                            ? 0
+                            : frame(row, decoders.get(name).source(), layout, names.indexOf(name));
+                    parts.get(i).get(name).add(row);
                   }
                 });
-        return new Cut(cut.upper(), changes);
+        for (int i = 0; i < parts.size(); i++) {
+          var out = new Wire(128);
+          out.some(cut.upper());
+          out.uint(parts.get(i).size());
+          parts
+              .get(i)
+              .forEach(
+                  (name, rows) -> {
+                    out.text(name);
+                    out.uint(rows.size());
+                    for (var row : rows) {
+                      out.integer(row.time() - cut.upper());
+                      out.integer(row.diff());
+                      out.bytes(row.key().data);
+                      out.bytes(Wire.UNIT.data);
+                    }
+                  });
+          int index = i;
+          pending.add(() -> decode(index, out.toByteArray(), decoders));
+        }
+        return pending.remove();
       }
 
       public void close() {}
     };
+  }
+
+  static int frame(Change row, MzSource source, Layout layout, int index) {
+    Bytes key = row.key();
+    if (!layout.by().isEmpty()) {
+      int fields = layout.by().get(index);
+      var prefix =
+          org.apache.flink.types.Row.project(
+              Ddir.row(key, source.columns, null),
+              java.util.stream.IntStream.range(0, fields).toArray());
+      key = Ddir.encode(source.columns.subList(0, fields), prefix);
+    }
+    long hash = 0xcbf29ce484222325L;
+    for (byte b : key.data) hash = (hash ^ (b & 255)) * 0x100000001b3L;
+    hash = (hash ^ (hash >>> 33)) * 0xff51afd7ed558ccdL;
+    hash = (hash ^ (hash >>> 33)) * 0xc4ceb9fe1a85ec53L;
+    hash ^= hash >>> 33;
+    return (int) (Math.multiplyHigh(hash, layout.frames()) + (hash < 0 ? layout.frames() : 0));
+  }
+
+  Cut decode(int index, byte[] bytes, Map<String, Input.Decoder> decoders) throws Exception {
+    return HttpHost.decodeFrame(bytes, decoders);
+  }
+
+  static Wire.Reader message(byte[] bytes) {
+    assertEquals(bytes.length - 4, ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt());
+    return new Wire.Reader(Arrays.copyOfRange(bytes, 4, bytes.length));
+  }
+
+  private final Object writer = new Object();
+
+  public long commit(CommitBody body) throws Exception {
+    var it = body.iterator();
+    var header = message(it.next());
+    long at = header.uint();
+    assertTrue(header.flag());
+    long after = header.uint();
+    var afterId = header.text();
+    var next = header.text();
+    assertFalse(next.isEmpty());
+    assertEquals(0, header.uint());
+    assertTrue(header.flag());
+    assertEquals(after, header.uint());
+    var holder = header.text();
+    assertFalse(holder.isEmpty());
+    header.end();
+    var events = new ArrayList<Event>();
+    int count = 0;
+    while (true) {
+      byte[] part = it.next();
+      var buf = ByteBuffer.wrap(part).order(ByteOrder.LITTLE_ENDIAN);
+      if (buf.getInt() == 0) {
+        assertEquals(count, buf.getInt());
+        assertEquals(events.size(), buf.getLong());
+        assertFalse(buf.hasRemaining());
+        assertFalse(it.hasNext());
+        break;
+      }
+      count++;
+      var in = message(part);
+      var names = new ArrayList<String>();
+      for (int n = in.count(); n > 0; n--) names.add(in.text());
+      for (int n = in.count(); n > 0; n--) {
+        var name = names.get(Math.toIntExact(in.uint()));
+        long before = in.uint(), diff = in.integer();
+        assertNotEquals(1, before);
+        events.add(
+            new Event(
+                name,
+                new Bytes(in.bytes()),
+                new Bytes(in.bytes()),
+                diff,
+                before == 0 ? at : at - before + 1));
+      }
+      in.end();
+    }
+    synchronized (writer) {
+      assertTrue(attempts.add(next));
+      if (!status().equals(new Position(after, afterId)))
+        throw new HttpHost.Retry(new java.io.IOException("409"));
+      attempt = next;
+      hold(after, holder);
+      return commit(after, at, events);
+    }
   }
 
   public synchronized long commit(long after, long at, List<Event> events) {
@@ -266,6 +391,7 @@ class FakeHost implements Host {
     commits++;
     history.addAll(events);
     last = at;
+    id = attempt;
     if (failure == Failure.AFTER) throw new Crash();
     return at;
   }

@@ -35,8 +35,9 @@ import org.apache.flink.util.SimpleUserCodeClassLoader;
 final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
   final StepClock clock;
 
-  LocalTask(StreamGraph graph, StepClock clock, Optional<Long> checkpoint) throws Exception {
-    super(environment(graph, checkpoint), clock);
+  LocalTask(Plan plan, StepClock clock, Optional<Long> checkpoint, StreamNode node, int index)
+      throws Exception {
+    super(environment(plan, checkpoint, node, index), clock);
     this.clock = clock;
   }
 
@@ -59,8 +60,10 @@ final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
             (proxy, method, args) -> call.apply(method.getName(), args)));
   }
 
-  private static Environment environment(StreamGraph graph, Optional<Long> checkpoint) {
-    JobID job = new JobID();
+  private static Environment environment(
+      Plan plan, Optional<Long> checkpoint, StreamNode node, int index) {
+    var graph = plan.graph;
+    var job = plan.job;
     var execution = ExecutionAttemptID.randomId();
     var metrics = UnregisteredMetricGroups.createUnregisteredTaskMetricGroup();
     var accumulators = new AccumulatorRegistry(job, execution);
@@ -116,7 +119,9 @@ final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
             case "getJobVertexId" -> execution.getJobVertexId();
             case "getExecutionId" -> execution;
             case "getJobInfo" -> new JobInfoImpl(job, graph.getJobName());
-            case "getTaskInfo" -> new TaskInfoImpl("worker", 128, 0, 1, 0);
+            case "getTaskInfo" ->
+                new TaskInfoImpl(
+                    node.getOperatorName(), Plan.max(node), index, node.getParallelism(), 0);
             case "getMetricGroup" -> metrics;
             case "getTaskStateManager" -> state;
             case "getTaskKvStateRegistry" -> registry;

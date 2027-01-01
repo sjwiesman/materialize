@@ -15,6 +15,7 @@ import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
+import org.apache.flink.runtime.state.KeyGroupRange;
 
 final class Queries implements AutoCloseable {
   private static final String INDEX = "input index : ((int, List(int)), (List(int), List(int))); ";
@@ -86,7 +87,8 @@ final class Queries implements AutoCloseable {
     }
   }
 
-  Prefix prefix(String uid, String name) {
+  synchronized Prefix prefix(String uid, String name) {
+    if (root != this) return root.prefix(uid, name);
     var label = new StateRows.Label(uid, "id:" + name);
     return ids.computeIfAbsent(
         label,
@@ -102,19 +104,34 @@ final class Queries implements AutoCloseable {
     assigned.clear();
   }
 
-  private Map<Prefix, NavigableSet<Long>> directory;
+  private Map<Prefix, List<Bytes>> directory;
 
-  NavigableSet<Long> buckets(String uid, String label) {
+  synchronized NavigableMap<Long, Set<Integer>> buckets(
+      String uid, String label, KeyGroupRange range) {
+    if (root != this) return root.buckets(uid, label, range);
     if (directory == null) {
       directory = new HashMap<>();
       for (var row : read(BUCKETS, List.of())) {
         var key = row.key();
-        directory
-            .computeIfAbsent(key.label(), k -> new TreeSet<>())
-            .add(ByteBuffer.wrap(key.bytes()).getLong());
+        directory.computeIfAbsent(key.label(), k -> new ArrayList<>()).add(key.key());
       }
     }
-    return directory.getOrDefault(prefix(uid, label), new TreeSet<>());
+    var result = new TreeMap<Long, Set<Integer>>();
+    for (var key : directory.getOrDefault(prefix(uid, label), List.of())) {
+      if (range.contains(key.group()))
+        result
+            .computeIfAbsent(ByteBuffer.wrap(key.data, 2, 8).getLong(), k -> new TreeSet<>())
+            .add(key.group());
+    }
+    return result;
+  }
+
+  private final Queries root;
+
+  Queries(Queries root) {
+    this.root = root;
+    this.host = root.host;
+    this.at = root.at;
   }
 
   private final Host host;
@@ -181,6 +198,7 @@ final class Queries implements AutoCloseable {
   }
 
   Queries(Host host, long at) {
+    this.root = this;
     this.host = host;
     this.at = at;
   }

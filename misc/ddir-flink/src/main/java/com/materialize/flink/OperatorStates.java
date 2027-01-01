@@ -42,6 +42,9 @@ final class OperatorStates {
           var info = new RegisteredOperatorStateBackendMetaInfo<>(meta);
           var list = FlinkInternals.create(PartitionableListState.class, info);
           lists.put(name, list);
+          if (old.get(uid, "redistributed") != null
+              || info.getAssignmentMode() == OperatorStateHandle.Mode.UNION)
+            used.add("list:" + name);
           for (var row : old.entries(uid, "list:" + name).entrySet())
             list.add(StateCache.decode(info.getPartitionStateSerializer(), row.getValue(), false));
         }
@@ -114,6 +117,8 @@ final class OperatorStates {
       var meta = list.getStateMetaInfo();
       String label = "list:" + meta.getName();
       rows.serializer(uid, label, meta.snapshot());
+      if (meta.getAssignmentMode() == OperatorStateHandle.Mode.UNION)
+        rows.put(uid, "union:" + label, StateRows.number(1));
       if (!used.remove(label)) continue;
       rows.data.put(new StateRows.Label(uid, label), new TreeMap<>());
       long index = 0;

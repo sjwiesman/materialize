@@ -112,7 +112,12 @@ public class PipelineTest {
     for (var options : CACHES)
       for (long target : List.of(2L, 3L, 4L, 5L)) {
         var probe =
-            new Queries.Key(new Queries.Prefix(1), new Bytes(StateRows.number(11 + target)))
+            new Queries.Key(
+                    new Queries.Prefix(1),
+                    Bytes.grouped(
+                        org.apache.flink.runtime.state.KeyGroupRangeAssignment.assignToKeyGroup(
+                            11L + target, 128),
+                        StateRows.number(11 + target)))
                 .tuple();
         for (boolean appended : List.of(false, true))
           for (boolean fail : List.of(false, true)) {
@@ -175,7 +180,12 @@ public class PipelineTest {
     var reference = new FakeHost();
     for (int i = 1; i <= 6; i++) reference.add(i, i, i);
     reference.restart(plan, false, CacheTest.ZERO);
-    var key = new Queries.Key(new Queries.Prefix(1), new Bytes(new byte[] {0, 0, 0, 1}));
+    var key =
+        new Queries.Key(
+            new Queries.Prefix(1),
+            Bytes.grouped(
+                org.apache.flink.runtime.state.KeyGroupRangeAssignment.assignToKeyGroup(1, 128),
+                new byte[] {0, 0, 0, 1}));
     Bytes probe = key.entry(new Bytes(new byte[] {0}).append(StateRows.number(297)));
     for (var options : CACHES)
       for (boolean appended : List.of(false, true)) {

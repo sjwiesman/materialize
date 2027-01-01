@@ -110,7 +110,7 @@ final class RowMap extends StateMap<Object, Object, Object> {
   public Iterator<StateEntry<Object, Object, Object>> iterator() {
     var result = new ArrayList<StateEntry<Object, Object, Object>>();
     for (var bucket : table.scan(group)) {
-      Object key = decode(table.getKeySerializer(), bucket.key.bytes(), false);
+      Object key = decode(table.getKeySerializer(), bucket.key.key().ungrouped(), false);
       Set<Object> seen = new HashSet<>();
       for (var cell : bucket.cells()) {
         if (!cell.present) continue;

@@ -125,7 +125,7 @@ public class BinaryStateTest {
       assertEquals(List.of("+I[110]", "+I[110]", "+I[220]", "+I[220]"), host.values(OUT));
       for (var e : host.history)
         if (e.input().equals("state")) {
-          assertArrayEquals(StateRows.number(5), FakeHost.found(e).key().bytes());
+          assertArrayEquals(StateRows.number(5), FakeHost.found(e).key().key().ungrouped());
           assertEquals(
               e.at() % 2 == 1, original.containsValue((long) FakeHost.found(e).key().label().id()));
           assertArrayEquals(FakeHost.found(e).value(), new Wire.Reader(e.val().data).list());

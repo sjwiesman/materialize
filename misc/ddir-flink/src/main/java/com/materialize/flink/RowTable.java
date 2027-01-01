@@ -96,15 +96,15 @@ final class RowTable extends StateTable<Object, Object, Object> {
       for (var bucket : flight) track(bucket);
       if (committed) {
         var rows = cache.queries.read(SCAN, List.of(prefix.encodedId()));
-        for (var row : rows) track(cache.bucket(row.key(), true)).load(row);
+        for (var row : rows)
+          if (keyContext.getKeyGroupRange().contains(row.key().key().group()))
+            track(cache.bucket(row.key(), true)).load(row);
       }
       groups = new HashMap<>();
       for (var bucket : active) {
         var key = bucket.key;
         bucket.complete = true;
-        Object decoded = decode(keySerializer, key.bytes(), false);
-        int index =
-            KeyGroupRangeAssignment.assignToKeyGroup(decoded, keyContext.getNumberOfKeyGroups());
+        int index = key.key().group();
         groups.computeIfAbsent(index, k -> new ArrayList<>()).add(bucket);
       }
     }

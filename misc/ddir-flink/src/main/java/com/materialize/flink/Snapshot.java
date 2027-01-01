@@ -20,35 +20,27 @@ final class Snapshot implements AutoCloseable {
   private final List<Input> buffer = new ArrayList<>();
   private final List<Run> runs = new ArrayList<>();
   private Run result;
-  long time, total;
+  private long time;
+  long total;
 
   Snapshot(Host.Cursor cursor, int runSize) {
     this.cursor = cursor;
     this.runSize = runSize;
   }
 
-  void read() throws Exception {
-    Long at = null;
-    while (true) {
-      var cut = cursor.next();
-      if (cut == null || cut.upper() == null) throw new IOException("Incomplete snapshot");
-      // Projection can cancel all rows in a named part. Only a cut without names ends it.
-      if (cut.changes().isEmpty()) {
-        time = cut.upper() - 1;
-        if (at != null && time != at) throw new IOException("Snapshot changed time");
-        break;
-      }
-      if (at == null) at = cut.upper();
-      if (!at.equals(cut.upper())) throw new IOException("Missing end of snapshot");
-      time = at;
-      for (var part : cut.changes().values()) {
-        for (var input : part) {
-          if (input.time() != time) throw new IOException("Wrong snapshot time");
-          buffer.add(input);
-          if (buffer.size() >= runSize) spill();
-        }
+  void add(Host.Cut part) throws IOException {
+    time = part.upper();
+    for (var inputs : part.changes().values()) {
+      for (var input : inputs) {
+        if (input.time() != part.upper()) throw new IOException("Wrong snapshot time");
+        buffer.add(input);
+        if (buffer.size() >= runSize) spill();
       }
     }
+  }
+
+  void finish(long at) throws IOException {
+    time = at;
     if (!buffer.isEmpty()) spill();
     while (runs.size() > 1) merge();
     if (!runs.isEmpty()) {

@@ -12,7 +12,6 @@ package com.materialize.flink;
 import static com.materialize.flink.WorkerTest.*;
 import static org.junit.Assert.*;
 
-import java.io.ByteArrayOutputStream;
 import java.util.*;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
@@ -370,20 +369,27 @@ public class RecoveryTest {
             .timed(44);
     var events = new ArrayList<>(Collections.nCopies(5000, event));
     events.add(state);
-    var bytes = new ByteArrayOutputStream();
-    int parts = 0;
-    for (var chunk : new CommitBody(42, 45, events)) {
-      bytes.write(chunk);
-      parts++;
-    }
-    assertTrue(parts > 1);
-    var body = new Wire.Reader(bytes.toByteArray());
-    assertEquals(45, body.uint());
-    assertTrue(body.flag());
-    assertEquals(42, body.uint());
-    assertEquals(0, body.uint());
-    assertTrue(body.flag());
-    assertEquals(42, body.uint());
+    var parts =
+        new CommitBody(
+                new Host.Position(42, "a"),
+                new Host.Position(45, "b"),
+                "h",
+                List.of(
+                    java.util.concurrent.CompletableFuture.completedFuture(
+                        CommitBody.encode(42, 45, events))))
+            .iterator();
+    var header = FakeHost.message(parts.next());
+    assertEquals(45, header.uint());
+    assertTrue(header.flag());
+    assertEquals(42, header.uint());
+    assertEquals("a", header.text());
+    assertEquals("b", header.text());
+    assertEquals(0, header.uint());
+    assertTrue(header.flag());
+    assertEquals(42, header.uint());
+    assertEquals("h", header.text());
+    header.end();
+    var body = FakeHost.message(parts.next());
     assertEquals(2, body.count());
     var names = List.of(body.text(), body.text());
     assertEquals(events.size(), body.count());

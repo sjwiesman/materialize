@@ -1,6 +1,6 @@
 # Flink DataStream on ddir-host
 
-This prototype runs one streaming job at parallelism one per DDIR runtime.
+This prototype runs one streaming job per DDIR runtime in a single JVM.
 It targets Java 17 and uses Flink 2.4.0 internals, including reflective access
 to heap state registries. Keep the Flink version pinned.
 
@@ -11,21 +11,23 @@ Use non-null values and millisecond timestamps. Set `MZ_DDIR_RUNTIME_URL` to the
 host's HTTP base URL and `MZ_DDIR_RUNTIME_TOKEN` to its bearer token.
 
 ```sh
-mvn package
+mvn package -o
 java -cp 'target/ddir-flink.jar:target/dependency/*' com.materialize.flink.Runner \
-  --schema public --job job com.materialize.flink.WindowSums
+  --schema public --job job com.materialize.flink.WindowSums 4
 ```
 
-The Maven tests include a local MiniCluster that needs loopback sockets.
+The example takes the parallelism as its optional argument, defaulting to one.
+Offline Maven requires the dependencies in the local repository.
+The local MiniCluster and HTTP tests need loopback sockets.
 After packaging, `docker build -t ddir-flink .` builds the same example.
 Pass both environment variables to the container. Mount extra job jars in
 `/app/jobs` and replace the default command with the runner options and main class.
 
 [WindowSums](src/main/java/com/materialize/flink/WindowSums.java) drops repeated
 IDs and writes each key's running count to `running(k, id, n)`. Five-second
-event-time windows write `window_sums(k, window_end, total)`. Send a later
-event at least one second beyond the window end to advance the watermark.
-An idle source does not finish the last window.
+event-time windows write `window_sums(k, window_end, total)`. Each source subtask
+needs an event at least one second beyond the window end to advance the
+watermark. An idle subtask can hold the window open.
 
 ## Write a job
 
@@ -36,7 +38,24 @@ Use `StreamExecutionEnvironment.getExecutionEnvironment()` and end with
 Fields follow column order. Supported types are `text`, `bigint`, `integer`,
 `boolean`, `double precision` and `bytea`. SQL NULL becomes Java null.
 
-Within a timestamp the worker orders by input name, optional source
+Set `env.setParallelism(P)` or set parallelism on individual operators.
+The worker uses Flink's JobGraph widths. Subtasks at the same index reuse
+one thread across stages. Each stage runs in parallel and exchanges records
+in memory using Flink's partitioners. A union keeps the channels of each
+input. Watermarks reach every connected channel, including empty ones.
+
+The number of input frames is the largest source parallelism. Frame i
+goes to source subtask i modulo its parallelism. By default the host hashes
+the whole encoded row, which works without assuming any particular key.
+Use `.by(F)` on MzSource to hash just the first F projected columns when
+updates for one entity must stay in time order. WindowSums uses `.by(1)`
+for the ID. Each source chooses its own F. Sources without a prefix use all
+projected columns.
+
+As in parallel Flink, records on different channels can interleave. A
+downstream `keyBy` routes a key to one owner but cannot reconstruct a
+total order across its inputs. Within one source subtask and timestamp
+the worker orders by input name, optional source
 `.orderBy("column")` with nulls first, then unsigned byte order of the
 encoded key. Multiplicities produce repeated records. Retractions fail unless
 the source opts into `.withDeletes()`. Sinks retract DELETE and UPDATE_BEFORE rows.
@@ -74,9 +93,10 @@ records the assignment under the operator UID and state name in `meta`
 in the first commit that needs it. Assignments survive operator removal.
 Progress, serializers, watermarks and operator state also live in `meta`.
 
-The worker sends binary events and queries and reads length-prefixed
-binary change frames. The reader decodes the next frame into Flink rows
-while the worker processes the current one. It gets column nullability
+The worker sends binary events and queries. One reader takes length-prefixed
+frames from the change stream. Source threads decode the frames in parallel.
+The coordinator checks the common upper and waits for every frame and subtask
+through each step before committing. The worker gets column nullability
 from `GET /inputs` because only nullable columns carry a sum lane.
 Each serialized byte array is a DDIR `List(int)`. Nonempty arrays use
 the raw byte form. See the [wire format](../../src/ddir-client/src/wire.rs).
@@ -85,6 +105,21 @@ Scalar state in the void namespace uses `state`. The program supplies
 the serialized void namespace `[0]` in the shared index. Maps and
 namespaced state use `entry`, with one row per subkey. Timer rows store
 the serialized timer as the subkey and its one-second bucket as the value.
+Keyed rows and timer buckets prefix the serialized key or bucket with a
+two-byte Flink key group. A restart can change parallelism up to the saved
+`maxParallelism`. Key groups move between owners without rewriting their rows.
+
+On rescale, ordinary operator list entries are distributed round-robin.
+On every restore, each subtask gets the concatenation of all union list
+partitions. Snapshot only the contributions each subtask owns. Otherwise
+the next restore includes repeated entries. Broadcast updates must produce
+the same map on every subtask regardless of arrival order. The worker saves
+one copy from subtask zero and restores it everywhere.
+
+Each channel retains its watermark. When producers change width, their
+successors start at the minimum on that edge. Built-in generators restart
+from the minimum saved maximum timestamp on rescale. Custom serializable
+generators can change width only if their saved bytes agree across subtasks.
 
 Each live step runs with its own clock, timers and watermarks.
 Processing time and TTL use the step's input position. This is
@@ -93,17 +128,21 @@ earlier parts. Waiting steps can share one atomic commit. Events
 retain each step's time.
 
 One background writer commits a group while the worker executes the next.
-Each commit sets `after` and `hold` to the previous acknowledged time L.
+Each subtask thread encodes its own events. The writer streams a header,
+one frame per thread and a trailer with the frame and event counts. It can
+send the header while encoders are running. Each commit names the previous
+acknowledged position L and its ID and holds L under a worker-specific ID.
 The worker reads at L and overlays both groups' changes, including deletions.
 It advances L between steps and waits for success before sending another
 commit. If input is idle it processes the reply immediately. Snapshot
 chunks wait for acknowledgement individually.
 
-A lost reply or competing commit discards both groups in memory. Recovery
-starts at durable progress. The host holds L for 60 seconds or until the
-next hold. Expired reads and holds restart the worker. State queries retry
-425 for up to two minutes and restart on 429. A 410 on the input stream
-is fatal.
+Every attempt gets a fresh random ID. After a conflict or lost reply, the
+worker accepts success only if `/status` shows that time and ID. Otherwise
+it restarts from durable progress. The worker renews its hold every 20
+seconds. Expired reads and holds restart the worker. State queries retry
+425 for up to two minutes. A 429 triggers recovery. A 410 on the input
+stream, invalid events (422) and oversized bodies (413) are fatal.
 
 Keep `--job` and the installed manifest stable. Incompatible serializers
 and migrations fail recovery. `--allow-removed` leaves missing operators'
@@ -112,7 +151,7 @@ state and metadata in the host. Reusing their UIDs restores that state.
 ## Initial snapshot and disk use
 
 By default the worker reads existing rows with `parts=true`. It sorts
-50,000-row runs under `java.io.tmpdir`, merges them and consolidates equal
+50,000-row runs per frame under `java.io.tmpdir`, merges them and consolidates equal
 rows before counting multiplicities. Allow roughly twice the snapshot's
 encoded key and input-name size plus record framing on local disk. Files
 are disposable and opened with delete-on-close. Recovery rebuilds them.
@@ -123,8 +162,10 @@ A snapshot at T commits in chunks of `max(50000, ceil(rows / 64))` records.
 Chunks become visible separately at T, T+1 and so on. Processing time
 stays frozen and watermarks and timers wait until the last chunk of a
 split snapshot. The job row records T, the commit time, records consumed,
-chunk size, total and clock. After a crash the worker requests the same T,
-checks the total and skips the committed prefix. Keep the input ordering
+chunk size, total, clock, per-source prefix lengths and a count for each frame.
+After a crash the worker requests the same T, frame count and prefix
+lengths, checks the total and skips each frame's committed prefix. When
+the snapshot ends it switches to the current source layout at T+1. Keep the input ordering
 and job code fixed throughout bootstrap. Before the first commit a retry
 can choose a newer snapshot.
 
@@ -138,13 +179,13 @@ and accumulates until its cut can advance beyond the last commit.
   50,000 or more records, plus any remainder. It splits only between
   times. The rows of one time stay whole because a partial commit has
   no input position to resume from. Each frame must fit in a Java byte
-  array (under 2 GiB).
+  array (under 2 GiB). The current host accepts up to 1,024 input frames.
 * Groups flush at 64 steps, 50,000 input records or about 8 MiB of event
   data, checked between steps. Allow space for a whole step, its queues,
   the pending commit and changed state from both groups. Snapshot chunk
   size grows above 3.2 million rows.
-* `--cache-mb` sets an approximate shared keyed-state budget in MiB
-  (default 256). Eviction follows successful commits. Zero evicts every
+* `--cache-mb` sets an approximate keyed-state budget in MiB
+  (default 256), divided evenly among subtask threads. Eviction follows successful commits. Zero evicts every
   bucket once its last use is acknowledged. A separate 2 MiB Bloom filter
   can reject misses after eviction for states created in this execution.
   Recovered states always consult the host on a miss.
@@ -152,7 +193,7 @@ and accumulates until its cut can advance beyond the last commit.
   the current slice. A large first slice can start reading while upstream
   operators are still producing records. Reads finish within the step.
   Slices do not advance clocks or split commits.
-  Up to six prefetches run concurrently, with up to 8,192 keys each
+  Each subtask thread runs up to six concurrent prefetches, with up to 8,192 keys each
   (1,024 if the batch includes maps or namespaced state).
   Prefetch stops at 257 rows per state and key. Larger groups use point
   reads for missing entries. Iteration, clear and checking an uncertain

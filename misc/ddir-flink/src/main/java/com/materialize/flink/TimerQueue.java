@@ -44,7 +44,8 @@ final class TimerQueue<
   private final Map<T, Boolean> known = new HashMap<>();
   private final Set<T> dirty = new HashSet<>();
   private final Set<T> unknown = new HashSet<>();
-  private NavigableSet<Long> buckets = new TreeSet<>();
+  private NavigableMap<Long, Set<Integer>> buckets = new TreeMap<>();
+  private final int groups;
   private long through = Long.MIN_VALUE;
   private long cleaned = Long.MIN_VALUE;
 
@@ -55,10 +56,15 @@ final class TimerQueue<
         128,
         context.getKeyGroupRange(),
         context.getNumberOfKeyGroups());
+    groups = context.getNumberOfKeyGroups();
   }
 
-  void restore(NavigableSet<Long> buckets) {
+  void restore(NavigableMap<Long, Set<Integer>> buckets) {
     this.buckets = buckets;
+  }
+
+  private int group(T timer) {
+    return KeyGroupRangeAssignment.assignToKeyGroup(timer.getKey(), groups);
   }
 
   private long bucket(T timer) {
@@ -68,7 +74,7 @@ final class TimerQueue<
   // Loaded timers report actual changes, which cancel in pairs. In an unloaded bucket
   // only the last intent matters, and an existing bucket needs an exact lookup at save.
   private void edit(T timer, boolean present) {
-    if (bucket(timer) > through && buckets.contains(bucket(timer))) unknown.add(timer);
+    if (bucket(timer) > through && buckets.containsKey(bucket(timer))) unknown.add(timer);
     if (unknown.contains(timer)) edits.put(timer, present);
     else if (bucket(timer) > through) {
       if (present) edits.put(timer, true);
@@ -112,8 +118,14 @@ final class TimerQueue<
     long end = Math.floorDiv(time, 1000);
     if (end > through) {
       var wanted = new ArrayList<Bytes>();
-      for (long bucket : buckets.subSet(through, false, end, true))
-        wanted.add(new Key(prefix, new Bytes(StateRows.number(bucket))).tuple());
+      buckets
+          .subMap(through, false, end, true)
+          .forEach(
+              (second, owners) -> {
+                for (int group : owners)
+                  wanted.add(
+                      new Key(prefix, Bytes.grouped(group, StateRows.number(second))).tuple());
+              });
       reads.read(
           wanted,
           row -> {
@@ -136,7 +148,7 @@ final class TimerQueue<
                 (timer, present) -> {
                   if (present && bucket(timer) > through && bucket(timer) <= end) super.add(timer);
                 });
-            buckets.headSet(end, true).clear();
+            buckets.headMap(end, true).clear();
             through = end;
           }
           if (operator != null && previous != peek() && peek() != null) wake(operator);
@@ -202,9 +214,11 @@ final class TimerQueue<
     var prefix = queries.prefix(uid, label);
     edits.forEach(
         (timer, present) -> {
-          var key = new Key(prefix, new Bytes(encode(keys, timer.getKey(), false)));
+          var key =
+              new Key(prefix, Bytes.grouped(group(timer), encode(keys, timer.getKey(), false)));
           var sub = new Bytes(encode(serializer, timer, false));
-          var row = new Row(key, sub, StateRows.number(bucket(timer)));
+          var row =
+              new Row(key, sub, Bytes.grouped(group(timer), StateRows.number(bucket(timer))).data);
           if (!unknown.contains(timer) || known.containsKey(timer)) {
             if (!unknown.contains(timer) || !Objects.equals(known.get(timer), present))
               events.add(row.event("timer", present ? 1 : -1));
@@ -230,7 +244,8 @@ final class TimerQueue<
           if (bucket(timer) > through) {
             dirty.add(timer);
             known.put(timer, present);
-            if (present) buckets.add(bucket(timer));
+            if (present)
+              buckets.computeIfAbsent(bucket(timer), k -> new TreeSet<>()).add(group(timer));
           }
         });
     edits.clear();

@@ -37,6 +37,22 @@ final class Bytes implements Comparable<Bytes> {
     return Arrays.compareUnsigned(data, b.data);
   }
 
+  static Bytes grouped(int group, byte[] value) {
+    byte[] result = new byte[value.length + 2];
+    result[0] = (byte) (group >>> 8);
+    result[1] = (byte) group;
+    System.arraycopy(value, 0, result, 2, value.length);
+    return new Bytes(result);
+  }
+
+  int group() {
+    return (data[0] & 255) << 8 | (data[1] & 255);
+  }
+
+  byte[] ungrouped() {
+    return Arrays.copyOfRange(data, 2, data.length);
+  }
+
   boolean startsWith(Bytes prefix) {
     return data.length >= prefix.data.length
         && Arrays.equals(data, 0, prefix.data.length, prefix.data, 0, prefix.data.length);
