@@ -225,10 +225,13 @@ pub struct Committed {
     pub id: String,
 }
 
+/// The latest time of a commit. The engine's times are signed, and one must follow it.
+pub const MAX_TIME: u64 = i64::MAX.cast_unsigned() - 1;
+
 /// What a commit has besides its events.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Header {
-    /// The earliest time to commit at.
+    /// The earliest time to commit at, which is at most [`MAX_TIME`].
     pub at: u64,
     /// Commits only if this is the time of the last commit, and then exactly at `at`. If it is later than
     /// the last commit, this waits for another one. The host works on such a commit while it
@@ -304,7 +307,8 @@ pub struct InputColumn {
 }
 
 /// Keeps every time from `at` on available to a [`Lookup`] or [`Query`], for [`HOLD_DURATION`] or until the next
-/// request like it by the same holder.
+/// request like it by the same holder. A holder's name has at most [`MAX_HOLDER_BYTES`], and there are at most
+/// [`MAX_HOLDERS`] at a time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hold {
@@ -312,6 +316,9 @@ pub struct Hold {
     #[serde(default)]
     pub holder: String,
 }
+
+pub const MAX_HOLDERS: usize = 1024;
+pub const MAX_HOLDER_BYTES: usize = 256;
 
 /// How long a [`Hold`] lasts, so that a client that is gone does not make the host's memory grow.
 pub const HOLD_DURATION: Duration = Duration::from_secs(60);

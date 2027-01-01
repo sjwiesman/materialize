@@ -37,6 +37,12 @@ use crate::value::{ColumnShapes, RowCodec};
 /// A part that reaches this size is finished. Persist cannot split parts.
 const PART_BYTES: usize = 32 << 20;
 
+/// What a row of the log takes besides its bytes.
+const ROW_BYTES: usize = 32;
+
+/// A part with a row of this size more than [`PART_BYTES`] still has offsets of 32 bits.
+const MAX_ROW_BYTES: usize = 1 << 30;
+
 /// What a program allows in its events.
 #[derive(Debug)]
 pub struct Intake {
@@ -155,6 +161,9 @@ impl Intake {
             let first = if chosen { intake.first(interval) } else { 0 };
             let events = Events::new(&body, at).map_err(malformed)?;
             let names = events.names.clone();
+            for name in &names {
+                intake.input(name)?;
+            }
             let mut inputs: Vec<_> = names.iter().map(|_| vec![]).collect();
             for event in events {
                 let (name, EventRow { at, key, val, diff }) = event.map_err(malformed)?;
@@ -163,11 +172,16 @@ impl Intake {
             }
             let mut merged = BTreeMap::<String, Vec<Update>>::new();
             for (name, updates) in names.into_iter().zip_eq(inputs) {
-                merged.entry(name).or_default().extend(updates);
+                merged.entry(name.into()).or_default().extend(updates);
             }
             intake.prepare(merged, interval)
         };
         self.run(read, interval).await
+    }
+
+    fn input(&self, input: &str) -> Result<&(Retention, ColumnShapes), HostError> {
+        let error = || HostError::InvalidEvent(format!("{input}: there is no such event input"));
+        self.inputs.get(input).ok_or_else(error)
     }
 
     /// The earliest time that an event can have.
@@ -229,11 +243,12 @@ impl Intake {
         };
         let mut stays = LogParts::default();
         for (input, mut updates) in inputs {
-            let (retention, shapes) = self
-                .inputs
-                .get(&input)
-                .ok_or_else(|| invalid(&input, anyhow!("there is no such event input")))?;
-            for Update { time, diff, .. } in &updates {
+            let (retention, shapes) = self.input(&input)?;
+            for Update { row, time, diff } in &updates {
+                let bytes = row.key.len() + row.val.len();
+                if bytes > MAX_ROW_BYTES {
+                    return Err(invalid(&input, anyhow!("a row has {bytes} bytes")));
+                }
                 // Sums of these must not overflow.
                 if i32::try_from(*diff).is_err() {
                     return Err(invalid(&input, anyhow!("an event has a diff of {diff}")));
@@ -341,6 +356,8 @@ pub(crate) fn ends(part: &Part, time: u64) -> Part {
 pub(crate) struct LogParts {
     schema: RelationDesc,
     builder: PartBuilder<SourceData, RelationDesc, (), UnitSchema>,
+    /// The size of what the builder has, roughly.
+    bytes: usize,
     finished: Vec<Part>,
     /// Takes one row after the other.
     data: SourceData,
@@ -352,6 +369,7 @@ impl Default for LogParts {
         LogParts {
             builder: PartBuilder::new(&schema, &UnitSchema),
             schema,
+            bytes: 0,
             finished: vec![],
             data: SourceData(Ok(Row::default())),
         }
@@ -368,8 +386,9 @@ impl LogParts {
         ]);
         self.builder
             .push(&self.data, &(), Timestamp::new(*time), *diff);
-        // This is not cheap enough to ask each time.
-        if self.builder.len() % 1024 == 0 && self.builder.goodbytes() >= PART_BYTES {
+        self.bytes += ROW_BYTES + name.len() + row.key.len() + row.val.len();
+        if self.bytes >= PART_BYTES {
+            self.bytes = 0;
             let part = self.builder.finish_and_replace(&self.schema, &UnitSchema);
             self.finished.push(part);
         }

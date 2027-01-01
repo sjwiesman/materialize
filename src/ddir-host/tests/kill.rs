@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+use futures::StreamExt;
 use futures::future::join_all;
 use http::{Method, StatusCode};
 use mz_build_info::build_info;
@@ -338,7 +339,9 @@ fn uuid() -> String {
 
 /// The events for a row `(id, value)`. Both columns of the appended row are nullable.
 fn copies(change: Change) -> [Event; 2] {
-    let Change { key, diff, .. } = change;
+    let Change {
+        key, time, diff, ..
+    } = change;
     let id = key.len() - {
         let mut rest = Input(&key);
         rest.int().unwrap();
@@ -346,7 +349,7 @@ fn copies(change: Change) -> [Event; 2] {
     };
     let appended = [&[1], &key[..id], &[1], &key[id..]].concat();
     let event = |input: &str, key, val| Event {
-        at: None,
+        at: Some(time),
         input: input.into(),
         key,
         val,
@@ -459,12 +462,60 @@ async fn a_parallel_client_is_exact_across_kills() {
     .await;
 
     let mut expected: Vec<_> = (2..STEPS)
-        .flat_map(|step| (0..ROWS).map(move |i| (row(step, i), 1)))
+        .flat_map(|step| (0..ROWS).map(move |i| (row(step, i), step, 1)))
         .collect();
     expected.sort();
     for (name, output) in outputs {
-        let mut rows = shard::snapshot(&client, &output, STEPS - 1).await.unwrap();
-        differential_dataflow::consolidation::consolidate(&mut rows);
-        assert!(rows == expected, "{name} is wrong");
+        // Nothing has compacted these, so the changes still have their times.
+        let mut changes = shard::follow(&client, &output, 0, true).await.unwrap();
+        let (mut history, mut reached) = (vec![], Some(0));
+        while reached.is_some_and(|reached| reached < STEPS) {
+            let (rows, upper) = changes.next().await.unwrap().unwrap();
+            history.extend(rows);
+            reached = upper;
+        }
+        differential_dataflow::consolidation::consolidate_updates(&mut history);
+        assert!(history == expected, "{name} is wrong");
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // spawns processes
+async fn commits_complete_while_others_ask() {
+    let Some((client, mut config, dir)) = setup().await else {
+        return;
+    };
+    let (_writer, _outputs) = copied(&client, &mut config, dir.path()).await;
+    let addr = dir.path().join("socket").display().to_string();
+    let _host = start(dir.path());
+    wait_for(&addr, |status| matches!(status, Status::Running { .. })).await;
+    // The host refuses these, but only after they took their turn.
+    let asking = (0..16).map(|_| {
+        let addr = addr.clone();
+        let task = mz_ore::task::spawn(|| "ask", async move {
+            let lookup = [&[1, 4][..], b"none", &[0], &[1]].concat();
+            loop {
+                let asked = request(&addr, TOKEN, Method::POST, "/lookup", lookup.clone());
+                let (code, error) = asked.await.unwrap();
+                let error = String::from_utf8_lossy(&error).into_owned();
+                assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+                assert!(error.contains("keeps no output"), "{error}");
+            }
+        });
+        task.abort_on_drop()
+    });
+    let _asking: Vec<_> = asking.collect();
+    for at in 2..300 {
+        let header = Header {
+            at,
+            wait: true,
+            ..Header::default()
+        };
+        let commit = write_commit(&header, &[]).unwrap();
+        let commit = request(&addr, TOKEN, Method::POST, "/events", commit);
+        let commit = tokio::time::timeout(Duration::from_secs(10), commit).await;
+        let (code, error) = commit.expect("the commit is stuck").unwrap();
+        let error = String::from_utf8_lossy(&error);
+        assert_eq!(code, StatusCode::OK, "{error}");
     }
 }

@@ -2287,6 +2287,29 @@ async fn commit_received(host: &mut Host, received: receive::Received) {
     host.commit_frames(frames, interval, id).await.unwrap();
 }
 
+#[mz_ore::test]
+fn large_rows_get_parts_of_their_own() {
+    let update = Update {
+        row: EncodedRow {
+            key: Bytes::from(vec![0; 1 << 20]),
+            val: Bytes::new(),
+        },
+        time: 1,
+        diff: 1,
+    };
+    let mut parts = LogParts::default();
+    for _ in 0..100 {
+        parts.push("state", &update);
+    }
+    assert_eq!(parts.finish().len(), 4);
+}
+
+fn uint(x: u64) -> Vec<u8> {
+    let mut out = vec![];
+    write_uint(&mut out, x);
+    out
+}
+
 fn blobs(dir: &std::path::Path) -> usize {
     let entries = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap());
     entries
@@ -2404,7 +2427,7 @@ async fn an_incomplete_commit_leaves_nothing() {
     );
     for after in [None, Some(0)] {
         let header = Header {
-            at: u64::MAX,
+            at: MAX_TIME + 1,
             after,
             ..Header::default()
         };
@@ -2414,6 +2437,12 @@ async fn an_incomplete_commit_leaves_nothing() {
                 .is_err()
         );
     }
+    // Names take more memory than their bytes, and these are as short as they can be.
+    let names = [&uint(1_000_000)[..], &vec![0; 1_000_000], &[0]].concat();
+    let len = u32::try_from(names.len()).unwrap().to_le_bytes();
+    let body = [header.to_binary().unwrap(), len.to_vec(), names].concat();
+    let error = received(&host, &body, 1 << 20).await.unwrap_err();
+    assert!(error.to_string().contains("names"), "{error}");
     // Every event takes memory, however short it is.
     let name = "state".repeat(1_000);
     let mut frame = [&[1][..], &[136, 39], name.as_bytes(), &[128, 128, 128, 16]].concat();
