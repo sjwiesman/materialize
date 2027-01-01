@@ -29,6 +29,8 @@ mod batch;
 pub mod changes;
 pub mod encoding;
 mod engine;
+mod field;
+mod functions;
 mod index;
 pub mod intake;
 mod live;

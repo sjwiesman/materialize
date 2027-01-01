@@ -21,16 +21,19 @@ use mz_repr::adt::jsonb::JsonbRef;
 use mz_repr::adt::numeric::{Numeric, munge_numeric};
 use mz_repr::{Datum, RelationDesc, Row, RowPacker, SqlColumnType, SqlScalarType, strconv};
 
+use crate::field::Kind;
 use crate::value;
 
 /// Stands for all columns together, as an object.
 const WHOLE_ROW: &str = "*";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Field {
     Column(usize),
     Text(usize),
     Json(usize),
+    /// What is at a path into a column.
+    Values(usize, Vec<String>, Kind),
     Row,
 }
 
@@ -62,7 +65,9 @@ impl Projection {
             let (name, typ) = match field {
                 Field::Column(i) => {
                     let typ = source.typ().column_types[*i].clone();
-                    if value::column_shape(&typ).is_none() {
+                    // A list may hold nulls, and its shape has no place for them.
+                    let list = matches!(typ.scalar_type, SqlScalarType::List { .. });
+                    if list || value::column_shape(&typ).is_none() {
                         bail!(
                             "column {} has type {:?}, which a program can only have as text or json",
                             source.get_name(*i),
@@ -76,6 +81,10 @@ impl Projection {
                     let typ = SqlScalarType::String.nullable(nullable);
                     (source.get_name(*i).clone(), typ)
                 }
+                Field::Values(i, _, kind) => (
+                    source.get_name(*i).clone(),
+                    kind.list_type().nullable(false),
+                ),
                 Field::Row => (WHOLE_ROW.into(), SqlScalarType::String.nullable(false)),
             };
             desc = desc.with_column(name, typ);
@@ -90,6 +99,12 @@ impl Projection {
         let mut packer = out.packer();
         for field in &self.fields {
             match *field {
+                Field::Values(i, ref path, ref kind) => {
+                    let typ = &self.source.typ().column_types[i].scalar_type;
+                    let mut json = Row::default();
+                    push_json(&mut json.packer(), datums[i], typ)?;
+                    kind.pack(json.unpack_first(), path, &mut packer);
+                }
                 Field::Column(i) => packer.push(datums[i]),
                 Field::Text(i) | Field::Json(i) if datums[i].is_null() => packer.push(Datum::Null),
                 Field::Text(i) => {
@@ -115,12 +130,26 @@ impl Projection {
 
 fn field(source: &RelationDesc, name: &str, typ: &str) -> Result<Field, anyhow::Error> {
     use SqlScalarType::{Int16, Int32, Int64};
+    // An analyzer can depend on the case of its definition.
+    let values = Kind::parse(typ);
     let typ = typ.to_lowercase();
     if name == WHOLE_ROW {
         if typ != "json" {
             bail!("the whole row {WHOLE_ROW} can only be json");
         }
         return Ok(Field::Row);
+    }
+    if let Some(kind) = values {
+        let kind = kind.map_err(|e| anyhow!("column {name}: {e}"))?;
+        // A column can have dots in its name, so the longest one that exists wins.
+        let ends = name.rmatch_indices('.').map(|(i, _)| i);
+        let found = std::iter::once(name.len()).chain(ends).find_map(|end| {
+            let (i, _) = source.get_by_name(&name[..end].into())?;
+            let path = name[end..].split('.').skip(1).map(String::from);
+            let kind = kind.clone().within(name[..end].split('.').count());
+            Some(Field::Values(i, path.collect(), kind))
+        });
+        return found.ok_or_else(|| anyhow!("the relation has no column {name}"));
     }
     let (i, actual) = source
         .get_by_name(&name.into())
@@ -343,6 +372,43 @@ mod tests {
                 Datum::String(whole),
             ]
         );
+    }
+
+    #[mz_ore::test]
+    fn nested_values_are_below_a_column() {
+        let nested = r#"{"values": "longs", "nested": 1}"#;
+        let deeper = r#"{"values": "longs", "nested": 2}"#;
+        let chosen = columns(&[
+            ("extra.n", nested),
+            ("extra.b.c", deeper),
+            ("extra.b", r#"{"values": {"parents": 1}}"#),
+        ]);
+        let (projection, _) = Projection::new(&source(), Some(&chosen)).unwrap();
+        let extra: mz_repr::adt::jsonb::Jsonb =
+            r#"[{"b": {"c": 1}}, {"n": 2, "b": [{}, {"c": 3}]}]"#
+                .parse()
+                .unwrap();
+        let mut row = Row::default();
+        let mut packer = row.packer();
+        packer.extend([Datum::String("x"), Datum::Null, Datum::Null, Datum::True]);
+        packer.extend([Datum::from(1.5), extra.as_ref().into_datum()]);
+        let row = projection.apply(&row).unwrap();
+        let lists = |datum: Datum| -> Vec<Vec<i64>> {
+            let lists = datum.unwrap_list().iter();
+            lists
+                .map(|list| {
+                    list.unwrap_list()
+                        .iter()
+                        .map(|x| x.unwrap_int64())
+                        .collect()
+                })
+                .collect()
+        };
+        let datums = row.unpack();
+        assert_eq!(lists(datums[0]), [vec![], vec![2]]);
+        assert_eq!(lists(datums[1]), [vec![1], vec![], vec![3]]);
+        let parents = datums[2].unwrap_list().iter().map(|x| x.unwrap_int64());
+        assert_eq!(parents.collect::<Vec<_>>(), [0, 1, 1]);
     }
 
     #[mz_ore::test]

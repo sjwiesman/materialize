@@ -141,6 +141,8 @@ fn next_time() -> Result<LinearOp, anyhow::Error> {
 }
 
 pub fn parse(source: &str) -> Result<Program, anyhow::Error> {
+    // The parser only finds functions that are there before it runs.
+    crate::functions::register();
     // The parser reports syntax errors by panicking.
     let parse = || lower_tree_at_width(pipe::parse(source), [], ROOT_WIDTH);
     mz_ore::panic::catch_unwind_str(parse)

@@ -449,6 +449,12 @@ pub fn column_shape(typ: &SqlColumnType) -> Option<Shape> {
         | SqlScalarType::Int64 => Shape::Int,
         SqlScalarType::Float64 => Shape::Float,
         SqlScalarType::String | SqlScalarType::Bytes => Shape::List(Box::new(Shape::Int)),
+        SqlScalarType::List {
+            ref element_type, ..
+        } => {
+            let element = (**element_type).clone().nullable(false);
+            Shape::List(Box::new(column_shape(&element)?))
+        }
         _ => return None,
     };
     Some(if typ.nullable {
@@ -464,15 +470,35 @@ fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>, typ: &SqlColumnType) {
     }
     match datum {
         Datum::Null => out.push(0),
-        Datum::True => write_int(out, 1),
-        Datum::False => write_int(out, 0),
-        Datum::Int16(x) => write_int(out, x.into()),
-        Datum::Int32(x) => write_int(out, x.into()),
-        Datum::Int64(x) => write_int(out, x),
         Datum::Float64(x) => out.extend_from_slice(&x.to_le_bytes()),
         Datum::String(x) => write_byte_list(out, x.as_bytes()),
         Datum::Bytes(x) => write_byte_list(out, x),
-        other => unreachable!("{other:?} in a column of type {typ:?}"),
+        Datum::List(list) => {
+            let element = typ.scalar_type.unwrap_list_element_type();
+            let element = element.clone().nullable(false);
+            if column_shape(&element) == Some(Shape::Int) {
+                let ints: Vec<_> = list.iter().map(datum_int).collect();
+                write_ints(out, &ints);
+                return;
+            }
+            write_header(out, list.iter().count());
+            for datum in list.iter() {
+                write_datum(out, datum, &element);
+            }
+        }
+        other => write_int(out, datum_int(other)),
+    }
+}
+
+/// The integer of a datum whose column has the shape of one.
+fn datum_int(datum: Datum<'_>) -> i64 {
+    match datum {
+        Datum::True => 1,
+        Datum::False => 0,
+        Datum::Int16(x) => x.into(),
+        Datum::Int32(x) => x.into(),
+        Datum::Int64(x) => x,
+        other => unreachable!("{other:?} in a column of integers"),
     }
 }
 
@@ -512,6 +538,42 @@ fn read_bytes<'a>(input: &mut Input<'a>) -> Result<&'a [u8], anyhow::Error> {
 mod tests {
     use super::*;
     use crate::encoding::check_row;
+
+    #[mz_ore::test]
+    fn lists_have_their_canonical_form() {
+        let list = |element: SqlScalarType| SqlScalarType::List {
+            element_type: Box::new(element),
+            custom_id: None,
+        };
+        let text = |text| Datum::String(text);
+        let mut row = Row::default();
+        let mut packer = row.packer();
+        packer.push_list([Datum::Int64(1), Datum::Int64(255)]);
+        packer.push_list([Datum::Int64(1), Datum::Int64(256)]);
+        packer.push_list([Datum::True, Datum::False]);
+        packer.push_list([Datum::from(0.5)]);
+        packer.push_list([text("a"), text("")]);
+        packer.push_list_with(|packer| {
+            packer.push_list([Datum::Int64(7)]);
+            packer.push_list(std::iter::empty::<Datum>());
+        });
+        packer.push_list(std::iter::empty::<Datum>());
+        let elements = [
+            SqlScalarType::Int64,
+            SqlScalarType::Int64,
+            SqlScalarType::Bool,
+            SqlScalarType::Float64,
+            SqlScalarType::String,
+            list(SqlScalarType::Int64),
+            SqlScalarType::String,
+        ];
+        for (datum, element) in row.iter().zip_eq(elements) {
+            let typ = list(element).nullable(false);
+            let mut bytes = vec![];
+            write_datum(&mut bytes, datum, &typ);
+            crate::encoding::check_value(&bytes, &column_shape(&typ).unwrap()).unwrap();
+        }
+    }
 
     #[mz_ore::test]
     fn jsonb_columns_take_any_shape() {

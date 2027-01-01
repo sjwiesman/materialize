@@ -161,6 +161,17 @@ pub struct Manifest {
     /// name `*` with the type `json` is an object of the whole row. A collection that is not here
     /// gives all of its columns with their own types.
     ///
+    /// These types take every scalar that a column holds, in order, however deeply its arrays nest
+    /// it. The name can go on after the column with `.field` for each level of a `jsonb` object.
+    /// Nulls and values that do not fit are left out.
+    ///
+    /// * `terms`, as text. `terms(lowercase)` folds case, `terms(n)` leaves out what is longer than
+    ///   `n` characters, and `terms(paths)` spells each scalar of an object as `path=value` and
+    ///   again as `=value`.
+    /// * `tokens(analyzer)`, as [`Values::Tokens`] with this analyzer.
+    /// * `longs`, `doubles`, and `dates` in milliseconds since the Unix epoch.
+    /// * An [`Extract`] as JSON, which can do more than these.
+    ///
     /// The host does not read a collection that the program does not declare, and only serves its
     /// changes to clients. The key of a change is a tuple of all columns, and the value is `()`.
     #[serde(default)]
@@ -179,6 +190,101 @@ pub struct Manifest {
     pub queries: BTreeSet<String>,
     #[serde(default)]
     pub clock: Clock,
+}
+
+/// What a program takes from a field of each document, as a list of values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extract {
+    pub values: Values,
+    /// How many names of the path lead to nested documents. There is then a list for each of those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<usize>,
+    /// What an explicit null counts as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null: Option<serde_json::Value>,
+}
+
+/// How [`Extract`] reads what is at a path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Values {
+    /// Scalars as text, after an optional analyzer that makes one token of each.
+    Terms {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normalizer: Option<String>,
+        /// Leaves out what has more characters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        /// Whether to spell each as `path=value` and again as `=value`.
+        #[serde(default)]
+        paths: bool,
+    },
+    /// The texts of a `completion` field, which are alone or the `input` of an object, after an
+    /// analyzer that makes one token of each.
+    Completions {
+        analyzer: String,
+    },
+    /// The tokens of an `mz_text_analysis::Analyzer`, given by its definition. A token has a zero
+    /// before its term if it is at the position of the one before it. An empty token is a position
+    /// without a term, and a zero alone separates two texts.
+    Tokens {
+        analyzer: String,
+    },
+    /// How many positions the tokens of each scalar take.
+    Counts {
+        analyzer: String,
+    },
+    Longs,
+    /// Integers from 0 to 2^64, moved down by 2^63.
+    Unsigned,
+    /// Rounded to a multiple of one over `scale`, if there is one.
+    Doubles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f64>,
+    },
+    /// Milliseconds since the Unix epoch.
+    Dates,
+    /// IPv6 addresses as 32 hexadecimal digits, with IPv4 ones mapped into them.
+    Ips,
+    /// The latitude and longitude of each point, or its x and y.
+    Points {
+        cartesian: bool,
+    },
+    /// Shapes as text.
+    Shapes,
+    /// The least and greatest value of each range.
+    Ranges(Bounds),
+    /// The names in an object with a positive number for each.
+    FeatureNames,
+    /// The numbers of [`Values::FeatureNames`], in the same order.
+    FeatureValues,
+    /// The name in a join field, which is all of it or in an object.
+    JoinName,
+    /// The parent in a join field.
+    JoinParent,
+    /// For each nested document, the position of the one around it, whose path has this many names.
+    /// Without one these are zeros.
+    Parents(Option<usize>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bounds {
+    Longs,
+    Doubles,
+    Dates,
+    Ips,
+}
+
+impl Extract {
+    pub fn new(values: Values) -> Self {
+        Extract {
+            values,
+            nested: None,
+            null: None,
+        }
+    }
 }
 
 /// What makes time pass for a program.
