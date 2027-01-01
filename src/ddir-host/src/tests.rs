@@ -12,9 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use differential_dataflow::consolidation::consolidate_updates;
-use futures::future::join_all;
-use mz_ddir_client::wire::{write_byte_list, write_int};
-use mz_ddir_client::{Answer, Lookup, Query};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+use itertools::Itertools;
+use mz_ddir_client::Header;
+use mz_ddir_client::wire::{write_byte_list, write_events, write_int};
+use mz_ddir_client::{Answer, Cut, Lookup, Query};
 use mz_ore::metrics::MetricsRegistry;
 use mz_persist_client::Diagnostics;
 use mz_persist_client::PersistLocation;
@@ -29,6 +32,8 @@ use mz_storage_types::sources::SourceData;
 use mz_txn_wal::txns::TxnsHandle;
 
 use super::*;
+use crate::changes::Frames;
+use crate::encoding::check_row;
 
 const CLAIMS: &str = include_str!("../tests/testdata/claims.ddp");
 
@@ -975,14 +980,33 @@ async fn followed() -> (Host, changes::Reader, impl Sized) {
     (host, outputs, history)
 }
 
+type Cuts = BoxStream<'static, Result<Cut, HostError>>;
+
+/// A stream with one frame.
+fn cuts(messages: BoxStream<'static, Result<changes::Messages, HostError>>) -> Cuts {
+    let cut = |messages: changes::Messages| {
+        let message = messages.into_iter().exactly_one().unwrap();
+        Cut::from_binary(&message.slice(4..)).unwrap()
+    };
+    messages.map_ok(cut).boxed()
+}
+
+async fn follow(
+    reader: &changes::Reader,
+    side: changes::Side,
+    names: &[&str],
+    from: Option<u64>,
+) -> Result<Cuts, HostError> {
+    let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+    let messages = reader.follow(side, &names, from, Frames::default());
+    Ok(cuts(messages.await?))
+}
+
 /// The changes to `available` that `cuts` completes before `until`.
 async fn available(outputs: &changes::Reader, from: Option<u64>) -> Vec<(u64, Bytes, i64)> {
-    use futures::StreamExt;
-    let names = ["decisions".to_string(), "available".to_string()];
-    let mut cuts = outputs
-        .follow(changes::Side::Outputs, &names, from)
-        .await
-        .unwrap();
+    let names = ["decisions", "available"];
+    let cuts = follow(outputs, changes::Side::Outputs, &names, from);
+    let mut cuts = cuts.await.unwrap();
     let mut changes = vec![];
     let mut seen = Some(0);
     while seen < Some(11) {
@@ -1020,19 +1044,16 @@ async fn changes_start_from_contents_or_a_time() {
         available(&outputs, Some(0)).await,
         owned(&[&first[..], &middle[..], &last[..]].concat())
     );
-    let unknown = outputs
-        .follow(changes::Side::Outputs, &["nothing".into()], None)
-        .await;
+    let unknown = follow(&outputs, changes::Side::Outputs, &["nothing"], None).await;
     assert!(matches!(unknown, Err(HostError::InvalidRead(_))));
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
 #[cfg_attr(miri, ignore)] // too slow
 async fn changes_do_not_wait_until_they_are_durable() {
-    use futures::StreamExt;
     let (mut host, outputs, _history) = followed().await;
-    let names = ["decisions".to_string(), "available".to_string()];
-    let follow = || outputs.follow(changes::Side::Outputs, &names, Some(11));
+    let names = ["decisions", "available"];
+    let follow = || follow(&outputs, changes::Side::Outputs, &names, Some(11));
     let (mut prompt, mut slow) = (follow().await.unwrap(), follow().await.unwrap());
     let claim = |id: u64| Event {
         at: None,
@@ -1041,7 +1062,6 @@ async fn changes_do_not_wait_until_they_are_durable() {
         val: encoded("0"),
         diff: 1,
     };
-    assert_eq!(prompt.next().await.unwrap().unwrap().upper, Some(11));
     // More steps than a slow follower can catch up with from memory.
     for id in 11..=200 {
         host.commit(vec![claim(id)], id).await.unwrap();
@@ -1321,7 +1341,6 @@ async fn events_can_have_consecutive_times() {
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
 #[cfg_attr(miri, ignore)] // too slow
 async fn client_responds_at_the_time_of_a_change() {
-    use futures::StreamExt;
     let client = client().await;
     let limits = collection(&[
         ("account", SqlScalarType::String, false),
@@ -1359,10 +1378,8 @@ async fn client_responds_at_the_time_of_a_change() {
     let limit = |n| Row::pack_slice(&[Datum::String("a"), Datum::Int64(n)]);
     writer.append(vec![], Some(5)).await.unwrap();
     let mut host = Host::start(&client, config).await.unwrap();
-    let mut cuts = reader
-        .follow(changes::Side::Inputs, &["limits".into()], None)
-        .await
-        .unwrap();
+    let cuts = follow(&reader, changes::Side::Inputs, &["limits"], None);
+    let mut cuts = cuts.await.unwrap();
     // The change that lets the claim through is at 7, and nothing says so but the stream.
     let updates = vec![(limit(10), 7, 1)];
     writer.append(updates, Some(20)).await.unwrap();
@@ -1905,8 +1922,8 @@ async fn undeclared_collections_are_streams() {
     host.settle(7).await.unwrap();
 
     let names = ["bids".to_string()];
-    let mut follow = reader.follow(changes::Side::Inputs, &names, None);
-    let mut all = follow.await.unwrap();
+    let all = follow(&reader, changes::Side::Inputs, &["bids"], None);
+    let mut all = all.await.unwrap();
     let cut = all.next().await.unwrap().unwrap();
     let keys = |cut: &mz_ddir_client::Cut| -> Vec<_> {
         let changes = cut.changes.get("bids").into_iter().flatten();
@@ -1917,9 +1934,15 @@ async fn undeclared_collections_are_streams() {
     let second = encoded("tuple(2,inject(1,list(97)))");
     assert_eq!(keys(&cut), [(first, 4), (second.clone(), 4)]);
 
-    follow = reader.follow(changes::Side::Inputs, &names, Some(2));
-    let cut = follow.await.unwrap().next().await.unwrap().unwrap();
+    let later = follow(&reader, changes::Side::Inputs, &["bids"], Some(2));
+    let cut = later.await.unwrap().next().await.unwrap().unwrap();
     assert_eq!(keys(&cut), [(second, 3)]);
+
+    // A stream says nothing before it has something new.
+    let none = follow(&reader, changes::Side::Inputs, &["bids"], Some(5)).await;
+    let mut none = none.unwrap();
+    let wait = tokio::time::timeout(Duration::from_millis(300), none.next());
+    assert!(wait.await.is_err());
 
     // One row leaves and many come before the contents are read, and one more comes after them.
     let mut rows = vec![(row(1, Datum::Null), 5, -1)];
@@ -1927,7 +1950,8 @@ async fn undeclared_collections_are_streams() {
     rows.push((row(0, Datum::Null), 8, 1));
     writer.append(rows, Some(9)).await.unwrap();
     for _ in 0..2 {
-        let mut parts = reader.parts(&names, Some(7)).await.unwrap();
+        let parts = reader.parts(&names, Some(7), Frames::default());
+        let mut parts = cuts(parts.await.unwrap());
         let (mut contents, mut count) = (vec![], 0);
         let end = loop {
             let cut = parts.next().await.unwrap().unwrap();
@@ -1949,8 +1973,57 @@ async fn undeclared_collections_are_streams() {
         let added = encoded("tuple(0,inject(0,tuple()))");
         assert_eq!((later.upper, keys(&later)), (Some(9), vec![(added, 8)]));
     }
-    let early = reader.parts(&names, Some(9)).await;
+    let early = reader.parts(&names, Some(9), Frames::default()).await;
     assert!(matches!(early.map(drop), Err(HostError::TooNew)));
+
+    // The frames have the same rows as one alone, in order, and each stays in its own.
+    let expected = follow(&reader, changes::Side::Inputs, &["bids"], Some(6)).await;
+    let expected = expected.unwrap().next().await.unwrap().unwrap();
+    let key = |change: &mz_ddir_client::Change| change.key.clone();
+    for (count, by) in [
+        (1, vec![]),
+        (3, vec![]),
+        (3, vec![1]),
+        (40, vec![2]),
+        (2, vec![0]),
+    ] {
+        let count = NonZero::new(count).unwrap();
+        let first_by = by.first().copied();
+        let frames = Frames { count, by };
+        let all = reader.follow(changes::Side::Inputs, &names, Some(6), frames);
+        let messages = all.await.unwrap().next().await.unwrap().unwrap();
+        let mut rows = vec![];
+        for (i, message) in messages.iter().enumerate() {
+            let mut cut = Cut::from_binary(&message.slice(4..)).unwrap();
+            assert_eq!(cut.upper, expected.upper);
+            let changes = cut.changes.remove("bids").unwrap_or_default();
+            assert!(changes.is_sorted_by_key(|change| (change.time, key(change))));
+            for change in &changes {
+                let mut rest = Input(&change.key);
+                rest.int().unwrap();
+                let first = change.key.len() - rest.0.len();
+                let hashed = match first_by {
+                    Some(0) => &[],
+                    Some(1) => &change.key[..first],
+                    _ => &change.key[..],
+                };
+                assert_eq!(mz_ddir_client::wire::frame(hashed, count.get()), i);
+            }
+            rows.extend(changes);
+        }
+        assert_eq!(messages.len(), count.get());
+        rows.sort_by_key(|change| (change.time, key(change)));
+        assert_eq!(rows, expected.changes["bids"]);
+    }
+    let too_many = Frames {
+        by: vec![3],
+        ..Frames::default()
+    };
+    let wrong = reader.follow(changes::Side::Inputs, &names, None, too_many);
+    assert!(matches!(
+        wrong.await.map(drop),
+        Err(HostError::InvalidRead(_))
+    ));
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -2120,4 +2193,251 @@ fn rows_have_one_form() {
         &[254, 255, 255, 255, 255, 255, 255, 255, 255, 1],
         &list(Shape::Int),
     );
+}
+
+/// A program that has each kind of event, and what its outputs hold in a directory.
+const KINDS: &str = "input state : (int, int); input pulse : (int, int);
+    output kept = state; output pulsed = pulse;";
+
+async fn kinds(dir: &std::path::Path, consensus: &str) -> (PersistClient, Config) {
+    let registry = MetricsRegistry::new();
+    let cache = PersistClientCache::new(PersistConfig::new_for_tests(), &registry, |_, _| {
+        mz_persist_client::rpc::PubSubClientConnection::noop()
+    });
+    let location = PersistLocation {
+        blob_uri: format!("file://{}", dir.display()).parse().unwrap(),
+        consensus_uri: consensus.parse().unwrap(),
+    };
+    let client = cache.open(location).await.unwrap();
+    let mut config = config(KINDS, &[]);
+    config.clock = Clock::Events;
+    config.events = BTreeMap::from([
+        ("state".into(), Retention::Keep),
+        ("pulse".into(), Retention::Pulse),
+        ("appended".into(), Retention::Append),
+    ]);
+    let columns = [
+        ("a", SqlScalarType::Int64, false),
+        ("b", SqlScalarType::Int64, false),
+    ];
+    for name in ["kept", "pulsed"] {
+        config.outputs.insert(name.into(), collection(&columns));
+    }
+    let columns = columns.map(|(name, typ, _)| (name, typ, true));
+    config
+        .outputs
+        .insert("appended".into(), collection(&columns));
+    (client, config)
+}
+
+/// One event of each kind for every `id`, and a pulse before the time of the commit.
+fn of_each_kind(ids: std::ops::Range<i64>, at: u64) -> Vec<Event> {
+    let event = |own, input: &str, key: Vec<u8>, val: Vec<u8>| Event {
+        at: own,
+        input: input.into(),
+        key: key.into(),
+        val: val.into(),
+        diff: 1,
+    };
+    let int = |x| {
+        let mut out = vec![];
+        write_int(&mut out, x);
+        out
+    };
+    let mut events = vec![];
+    for id in ids {
+        events.push(event(None, "state", int(id), int(1)));
+        events.push(event(None, "pulse", int(id), int(1)));
+        events.push(event(Some(at - 1), "pulse", int(id), int(2)));
+        let row = [vec![1], int(id), vec![1], int(3)].concat();
+        events.push(event(None, "appended", row, vec![0]));
+    }
+    events
+}
+
+fn message(header: &Header, frames: &[Vec<Event>]) -> Vec<u8> {
+    let mut out = header.to_binary().unwrap();
+    for frame in frames {
+        out.extend(write_events(frame, header.at).unwrap());
+    }
+    out.extend([0; 4]);
+    out.extend(u32::try_from(frames.len()).unwrap().to_le_bytes());
+    let events: usize = frames.iter().map(Vec::len).sum();
+    out.extend(u64::try_from(events).unwrap().to_le_bytes());
+    out
+}
+
+/// Receives a message that comes in pieces of this size.
+async fn received(
+    host: &Host,
+    message: &[u8],
+    size: usize,
+) -> Result<receive::Received, HostError> {
+    let pieces = message.chunks(size).map(Bytes::copy_from_slice);
+    let pieces: Vec<_> = pieces.map(Ok::<_, anyhow::Error>).collect();
+    let body = futures::stream::iter(pieces);
+    receive::receive(&host.intake(), &receive::Memory::default(), body).await
+}
+
+async fn commit_received(host: &mut Host, received: receive::Received) {
+    let receive::Arrived::Frames(frames, interval) = received.events else {
+        panic!("the client chose the time");
+    };
+    let id = received.header.id;
+    host.commit_frames(frames, interval, id).await.unwrap();
+}
+
+fn blobs(dir: &std::path::Path) -> usize {
+    let entries = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap());
+    entries
+        .map(|entry| match entry.file_type().unwrap().is_dir() {
+            true => blobs(&entry.path()),
+            false => 1,
+        })
+        .sum()
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn a_commit_in_frames_is_one_commit() {
+    let mut histories = vec![];
+    for framed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, config) = kinds(dir.path(), "mem://").await;
+        install(&client, config.log, 0, String::new())
+            .await
+            .unwrap();
+        let mut host = Host::start(&client, config.clone()).await.unwrap();
+        let mut ready = None;
+        for step in 0..4_u64 {
+            let (after, at) = (step * 10, step * 10 + 10);
+            let ids = |from: i64| from..from + 5_000;
+            // The same rows come in consecutive steps, so that the end of one pulse meets the next.
+            let frames = [
+                ids(0),
+                ids(5_000),
+                0..0,
+                ids(10_000 + 5_000 * step.cast_signed()),
+            ];
+            let frames = frames.map(|ids| of_each_kind(ids, at));
+            if !framed {
+                host.commit(frames.concat(), at).await.unwrap();
+                continue;
+            }
+            let header = Header {
+                at,
+                after: Some(after),
+                id: format!("step {step}"),
+                ..Header::default()
+            };
+            // Each is prepared before the one that it follows is committed.
+            let next = received(&host, &message(&header, &frames), 70_000)
+                .await
+                .unwrap();
+            if let Some(previous) = ready.replace(next) {
+                commit_received(&mut host, previous).await;
+            }
+        }
+        if let Some(last) = ready {
+            commit_received(&mut host, last).await;
+            let last = Committed {
+                at: 40,
+                id: "step 3".into(),
+            };
+            assert_eq!(host.last().unwrap(), last);
+            host.settle(40).await.unwrap();
+            drop(host);
+            host = Host::start(&client, config.clone()).await.unwrap();
+            assert_eq!(host.last().unwrap(), last);
+        }
+        host.commit(vec![], 41).await.unwrap();
+        assert_eq!(host.last().unwrap().id, "");
+        host.settle(41).await.unwrap();
+        let mut history = vec![];
+        for output in config.outputs.values() {
+            history.push(self::history(&client, output).await);
+        }
+        histories.push(history);
+    }
+    assert!(histories[0].iter().all(|history| history.len() >= 20_000));
+    assert!(histories[0] == histories[1]);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn an_incomplete_commit_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (client, config) = kinds(dir.path(), "mem://").await;
+    let host = Host::start(&client, config.clone()).await.unwrap();
+    let header = Header {
+        at: 10,
+        after: Some(0),
+        ..Header::default()
+    };
+
+    let small = message(&header, &[of_each_kind(0..2, 10), of_each_kind(2..3, 10)]);
+    for size in [1, 3, 1_000] {
+        received(&host, &small, size).await.unwrap().discard().await;
+        for len in 0..small.len() {
+            let result = received(&host, &small[..len], size).await;
+            assert!(matches!(result, Err(HostError::InvalidEvent(_))), "{len}");
+        }
+        let longer = [&small[..], &[0]].concat();
+        assert!(received(&host, &longer, size).await.is_err());
+    }
+    let mut wrong = small.clone();
+    *wrong.last_mut().unwrap() += 1;
+    assert!(received(&host, &wrong, 1_000).await.is_err());
+    for own in [0, 1] {
+        let mut events = of_each_kind(0..1, 10);
+        events[0].at = Some(own);
+        let result = received(&host, &message(&header, &[events]), 1_000).await;
+        assert_eq!(result.is_err(), own == 0, "the last commit was at 0");
+    }
+
+    let mut extreme = of_each_kind(0..1, 10);
+    extreme[1].diff = i64::MIN;
+    assert!(
+        received(&host, &message(&header, &[extreme]), 1_000)
+            .await
+            .is_err()
+    );
+    for after in [None, Some(0)] {
+        let header = Header {
+            at: u64::MAX,
+            after,
+            ..Header::default()
+        };
+        assert!(
+            received(&host, &message(&header, &[]), 1_000)
+                .await
+                .is_err()
+        );
+    }
+    // Every event takes memory, however short it is.
+    let name = "state".repeat(1_000);
+    let mut frame = [&[1][..], &[136, 39], name.as_bytes(), &[128, 128, 128, 16]].concat();
+    frame.resize(frame.len() + (5 << 25), 0);
+    let len = u32::try_from(frame.len()).unwrap().to_le_bytes();
+    let body = [header.to_binary().unwrap(), len.to_vec(), frame].concat();
+    let result = received(&host, &body, 1 << 20).await;
+    assert!(
+        matches!(result, Err(HostError::Memory { alone: true })),
+        "{result:?}"
+    );
+
+    // These are large enough to be stored before the end.
+    let before = blobs(dir.path());
+    let frames = [
+        of_each_kind(0..40_000, 10),
+        of_each_kind(40_000..80_000, 10),
+    ];
+    let large = message(&header, &frames);
+    let complete = received(&host, &large, 1 << 20).await.unwrap();
+    assert!(blobs(dir.path()) > before);
+    complete.discard().await;
+    assert_eq!(blobs(dir.path()), before);
+    let result = received(&host, &large[..large.len() - 1], 1 << 20).await;
+    assert!(result.is_err());
+    assert_eq!(blobs(dir.path()), before);
 }

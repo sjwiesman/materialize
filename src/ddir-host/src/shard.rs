@@ -12,12 +12,14 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use futures::StreamExt;
+use futures::future::join_all;
 use futures::stream::{self, BoxStream};
 use mz_ddir_client::Collection;
 use mz_persist_client::read::{Listen, ListenEvent, ReadHandle, Since};
 use mz_persist_client::write::WriteHandle;
 use mz_persist_client::{Diagnostics, PersistClient, ShardId};
 use mz_persist_types::codec_impls::UnitSchema;
+use mz_persist_types::part::Part;
 use mz_persist_types::txn::TxnsCodec;
 use mz_repr::{Row, Timestamp};
 use mz_storage_types::StorageDiff;
@@ -101,7 +103,7 @@ pub async fn reader(
 }
 
 /// Rows with their times, and what is complete with them.
-pub type Batch = Result<(Vec<(Row, u64, i64)>, Upper), HostError>;
+pub type Updates = Result<(Vec<(Row, u64, i64)>, Upper), HostError>;
 
 /// Streams a collection from `start`, and only what comes later unless `contents` is set. The
 /// contents come at `start`. Fails with [`HostError::TooOld`] if the shard is compacted past it.
@@ -110,7 +112,7 @@ pub async fn follow(
     collection: &Collection,
     start: u64,
     contents: bool,
-) -> Result<BoxStream<'static, Batch>, HostError> {
+) -> Result<BoxStream<'static, Updates>, HostError> {
     let too_old =
         |since: Since<Timestamp>| HostError::TooOld(from_antichain(&since.0).unwrap_or(u64::MAX));
     let mut reader = reader(client, collection).await?;
@@ -214,7 +216,7 @@ struct Follower {
 }
 
 impl Follower {
-    async fn next(&mut self) -> Batch {
+    async fn next(&mut self) -> Updates {
         if let Some(txns) = &mut self.txns {
             while self.read_to <= self.upper {
                 let _ = txns.update_ge(&self.upper).await;
@@ -293,16 +295,89 @@ pub async fn snapshot(
         .collect()
 }
 
-pub async fn appender(
+/// A batch of this size is worth a blob of its own.
+pub const BATCH_BYTES: usize = 1 << 18;
+
+type Writer = WriteHandle<SourceData, (), Timestamp, StorageDiff>;
+
+/// Rows that are stored, but not in any shard yet. Dropping one leaves them in the blob store.
+pub type Batch = mz_persist_client::batch::Batch<SourceData, (), Timestamp, StorageDiff>;
+
+async fn writer(
     client: &PersistClient,
     Collection { shard, desc, .. }: &Collection,
-) -> Result<Appender, anyhow::Error> {
+) -> Result<Writer, anyhow::Error> {
     let desc = Arc::new(desc.clone());
-    let mut writer = client
-        .open_writer(*shard, desc, Arc::new(UnitSchema), diagnostics(*shard))
-        .await?;
+    let writer = client.open_writer(*shard, desc, Arc::new(UnitSchema), diagnostics(*shard));
+    Ok(writer.await?)
+}
+
+pub async fn appender(
+    client: &PersistClient,
+    collection: &Collection,
+) -> Result<Appender, anyhow::Error> {
+    let mut writer = writer(client, collection).await?;
     let upper = from_antichain(writer.fetch_recent_upper().await);
     Ok(Appender { writer, upper })
+}
+
+/// Stores rows that an [`Appender`] adds to the shard later.
+#[derive(Debug)]
+pub struct Batches(Writer);
+
+impl Batches {
+    pub async fn new(
+        client: &PersistClient,
+        collection: &Collection,
+    ) -> Result<Self, anyhow::Error> {
+        Ok(Batches(writer(client, collection).await?))
+    }
+
+    /// Stores parts if that is worth a batch, and returns the others. They must only have times in
+    /// `[lower, upper)`, and the append can end before `upper` if they do.
+    pub async fn build(
+        &self,
+        parts: &mut Vec<Part>,
+        lower: u64,
+        upper: Upper,
+    ) -> Result<Option<Batch>, anyhow::Error> {
+        if parts.iter().map(Part::goodbytes).sum::<usize>() < BATCH_BYTES {
+            return Ok(None);
+        }
+        let parts = std::mem::take(parts);
+        Ok(Some(build(&self.0, parts, Some(lower), upper).await?))
+    }
+}
+
+/// What goes into a batch of its own. Batches are written at the same time, and each is a blob.
+fn groups(parts: Vec<Part>) -> Vec<Vec<Part>> {
+    let mut groups = vec![];
+    let (mut group, mut bytes) = (vec![], 0);
+    for part in parts {
+        bytes += part.goodbytes();
+        group.push(part);
+        if bytes >= BATCH_BYTES {
+            groups.push(std::mem::take(&mut group));
+            bytes = 0;
+        }
+    }
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
+}
+
+async fn build(
+    writer: &Writer,
+    parts: Vec<Part>,
+    lower: Upper,
+    upper: Upper,
+) -> Result<Batch, anyhow::Error> {
+    let mut builder = writer.builder(to_antichain(lower));
+    for part in parts {
+        builder.add_part(part).await?;
+    }
+    Ok(builder.finish(to_antichain(upper)).await?)
 }
 
 /// The row of an update, or the error that stands in its place.
@@ -313,7 +388,7 @@ pub fn row(data: SourceData) -> Result<Row, HostError> {
 /// The only writer of a shard. A second one makes [`Appender::append`] fail.
 #[derive(Debug)]
 pub struct Appender {
-    writer: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+    writer: Writer,
     upper: Upper,
 }
 
@@ -340,6 +415,39 @@ impl Appender {
                 expected: self.upper,
                 found: from_antichain(&mismatch.current),
             })?;
+        self.upper = upper;
+        Ok(())
+    }
+
+    /// Durably adds batches, whose lower is [`Appender::upper`] and whose upper is `upper` or later, along
+    /// with some parts. Everything becomes visible at once.
+    pub async fn append_batches(
+        &mut self,
+        mut batches: Vec<Batch>,
+        parts: Vec<Part>,
+        upper: Upper,
+    ) -> Result<(), HostError> {
+        let groups = groups(parts).into_iter();
+        let built = groups.map(|parts| build(&self.writer, parts, self.upper, upper));
+        for batch in join_all(built).await {
+            batches.push(batch?);
+        }
+        let mut all: Vec<_> = batches.iter_mut().collect();
+        let (expected, new) = (to_antichain(self.upper), to_antichain(upper));
+        let appended = self
+            .writer
+            .compare_and_append_batch(&mut all, expected, new, true)
+            .await
+            .map_err(anyhow::Error::from)?;
+        if let Err(mismatch) = appended {
+            // Nothing refers to these, and nobody else knows them.
+            join_all(batches.into_iter().map(Batch::delete)).await;
+            return Err(HostError::Fenced {
+                shard: self.writer.shard_id(),
+                expected: self.upper,
+                found: from_antichain(&mismatch.current),
+            });
+        }
         self.upper = upper;
         Ok(())
     }

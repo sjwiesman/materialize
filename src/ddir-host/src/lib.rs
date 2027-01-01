@@ -30,10 +30,12 @@ pub mod changes;
 pub mod encoding;
 mod engine;
 mod index;
+pub mod intake;
 mod live;
 pub mod metrics;
 pub mod program;
 mod projection;
+pub mod receive;
 mod save;
 pub mod shard;
 pub mod value;
@@ -46,28 +48,31 @@ use std::thread;
 use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
 use futures::StreamExt;
+use futures::future::join_all;
 use mz_ddir_client::wire::{Input, write_uint};
 use mz_ddir_client::{
-    Bytes, Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output,
-    Retention,
+    Bytes, Clock, Collection, Committed, Event, Found, InputColumn, InputDesc, Lookup, Manifest,
+    Output, Retention,
 };
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
 use mz_persist_client::{PersistClient, ShardId};
 use mz_repr::{Datum, Row};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
-use crate::encoding::{EncodedRow, check_row, check_value};
+use crate::encoding::{EncodedRow, check_value};
 pub use crate::engine::Asker;
 use crate::engine::{Changes, Completed, Engine, Feed, Format, Update};
 use crate::index::Index;
+use crate::intake::{Ends, LogParts};
+pub use crate::intake::{Frame, Intake, Interval};
 pub use crate::live::Live;
 use crate::live::Step;
 use crate::metrics::Metrics;
 use crate::program::{Replay, Saved};
 use crate::save::Saver;
-use crate::shard::{Appender, Upper, from_antichain, meet, passed, reached, row};
-use crate::value::{ColumnShapes, RowCodec, plain_shapes};
+use crate::shard::{Appender, Batch, Batches, Upper, from_antichain, meet, passed, reached, row};
+use crate::value::{RowCodec, plain_shapes};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -132,6 +137,15 @@ pub enum HostError {
     /// A read needs a time that the outputs have not reached.
     #[error("the outputs have not reached that time")]
     TooNew,
+    /// The events of a commit, or of all at the moment, take more memory than there is for them.
+    #[error("the events take too much memory{}", if *.alone { "" } else { " at the moment" })]
+    Memory {
+        /// Whether there is never enough for this commit.
+        alone: bool,
+    },
+    /// The rest of a commit has not come for long.
+    #[error("the events have stopped coming")]
+    Stalled,
     /// Too many queries wait already.
     #[error("too many queries are waiting")]
     Busy,
@@ -181,8 +195,7 @@ pub struct Host {
     completed: Option<(Upper, Results)>,
     /// The sink of each program output. The last one takes the state.
     routes: BTreeMap<String, usize>,
-    /// The outputs that events change without the program.
-    appends: BTreeMap<String, RowCodec>,
+    intake: Arc<Intake>,
     #[cfg(test)]
     crash: Option<Crash>,
 }
@@ -200,33 +213,82 @@ struct Running {
 #[derive(Debug)]
 struct Log {
     appender: Appender,
-    inputs: BTreeMap<String, (Retention, ColumnShapes)>,
-    /// The pulses at the time just before the shard's upper. The next append ends them. Doing that
-    /// at once would take the upper past the next time, and no event could have that time.
-    pulses: Vec<(String, EncodedRow, i64)>,
-    /// How many threads pack rows.
-    threads: usize,
+    /// What ends the pulses at the time just before the shard's upper. The next append has this. Ending
+    /// them at once would take the upper past the next time, and no event could have that time.
+    ends: Ends,
+    /// Is only in the log if it had an id.
+    last: Option<Committed>,
 }
 
 impl Log {
-    /// Records updates and ends the earlier pulses. Returns everything that this recorded.
+    /// Records frames and ends the earlier pulses. Returns everything that the program has to see.
     async fn append(
         &mut self,
-        mut updates: Vec<(String, Update)>,
+        frames: Vec<Frame>,
         upper: Upper,
-    ) -> Result<Vec<(String, Update)>, HostError> {
-        let time = self.appender.upper().ok_or(HostError::Finished)?;
-        for (input, row, diff) in self.pulses.drain(..) {
-            let diff = -diff;
-            updates.push((input, Update { row, time, diff }));
+        last: Option<Committed>,
+    ) -> Result<(BTreeMap<String, Vec<Update>>, BTreeMap<String, Changes>), HostError> {
+        let lower = self.appender.upper().ok_or(HostError::Finished)?;
+        let Ends {
+            mut batches,
+            mut parts,
+            mut updates,
+        } = std::mem::take(&mut self.ends);
+        let mut ends = Ends::default();
+        let mut appended = BTreeMap::<_, Changes>::new();
+        for frame in frames {
+            batches.extend(frame.batch);
+            parts.extend(frame.parts);
+            ends.extend(frame.ends);
+            for (input, more) in frame.updates {
+                updates.entry(input).or_default().extend(more);
+            }
+            for (output, rows) in frame.appended {
+                appended.entry(output).or_default().extend(rows);
+            }
         }
-        let rows = in_parallel(&updates, self.threads, |(input, update)| {
-            let row = pack_named(input, &update.row);
-            Ok((row, update.time, update.diff))
-        });
-        self.appender.append(rows?, upper).await?;
-        Ok(updates)
+        let mut names = LogParts::default();
+        if last.is_some() {
+            for (committed, diff) in [(&self.last, -1), (&last, 1)] {
+                if let Some(committed) = committed
+                    && !committed.id.is_empty()
+                {
+                    let row = commit_row(committed);
+                    let time = upper.map_or(lower, |upper| upper - 1);
+                    names.push(MANIFEST, &Update { row, time, diff });
+                }
+            }
+        }
+        parts.extend(names.finish());
+        if let Err(e) = self.appender.append_batches(batches, parts, upper).await {
+            // The log has nothing of these, whatever happened to the rest.
+            join_all(ends.batches.into_iter().map(Batch::delete)).await;
+            return Err(e);
+        }
+        self.ends = ends;
+        if last.is_some() {
+            self.last = last;
+        }
+        Ok((updates, appended))
     }
+}
+
+/// The row of the log for the last commit, which has the name of the manifest and another key.
+fn commit_row(Committed { at, id }: &Committed) -> EncodedRow {
+    let mut val = vec![];
+    write_uint(&mut val, *at);
+    val.extend_from_slice(id.as_bytes());
+    EncodedRow {
+        key: Bytes::from_static(COMMITTED),
+        val: val.into(),
+    }
+}
+
+fn read_commit_row(row: &EncodedRow) -> Result<Committed, anyhow::Error> {
+    let mut val = Input(&row.val);
+    let at = val.uint()?;
+    let id = std::str::from_utf8(val.0)?.into();
+    Ok(Committed { at, id })
 }
 
 #[derive(Debug)]
@@ -360,7 +422,7 @@ impl Host {
         }
 
         let appender = shard::appender(client, &log).await?;
-        let updates = read_log(client, &log, begin, appender.upper()).await?;
+        let (updates, last) = read_log(client, &log, begin, appender.upper()).await?;
         for label in config.events.keys() {
             if !appends.contains_key(label) {
                 pending.insert(label.clone(), Feed::default());
@@ -410,14 +472,30 @@ impl Host {
                 packed.map_err(|e| anyhow!("the log has an invalid row for {label}: {e:#}"))?;
             sinks[routes[&label]].pending.extend(packed);
         }
-        let pulses = pulses.into_iter().filter(|(_, diff)| *diff != 0);
+        let mut ends = Ends::default();
+        let mut parts = LogParts::default();
+        // One that has not ended is from just before the upper.
+        let time = appender.upper().unwrap_or(0);
+        for ((input, row), diff) in pulses.into_iter().filter(|(_, diff)| *diff != 0) {
+            let diff = -diff;
+            let update = Update { row, time, diff };
+            parts.push(&input, &update);
+            if config.events[&input] == Retention::Pulse {
+                ends.updates.entry(input).or_default().push(update);
+            }
+        }
+        ends.parts = parts.finish();
+        let intake = Arc::new(Intake {
+            inputs,
+            appends,
+            log: Batches::new(client, &log).await?,
+            start,
+            threads: Semaphore::new(thread::available_parallelism().map_or(1, usize::from)),
+        });
         let log = Log {
             appender,
-            inputs,
-            pulses: pulses
-                .map(|((input, row), diff)| (input, row, diff))
-                .collect(),
-            threads,
+            ends,
+            last,
         };
 
         let (tx, progress) = mpsc::channel(16);
@@ -486,7 +564,7 @@ impl Host {
             running: None,
             completed: None,
             routes,
-            appends,
+            intake,
             #[cfg(test)]
             crash: None,
         };
@@ -515,85 +593,104 @@ impl Host {
     /// If this fails with anything but [`HostError::InvalidEvent`], the events may or may not be
     /// recorded. A client that retries must put an id in its events for the program to recognize.
     pub async fn commit(&mut self, events: Vec<Event>, at: u64) -> Result<u64, HostError> {
-        let invalid = |e: String| HostError::InvalidEvent(e);
-        let log = &mut self.log;
-        let upper = log.appender.upper().ok_or(HostError::Finished)?;
-        let time = at.max(upper).max(self.start);
+        let (frames, interval) = self.prepare(events, at).await?;
+        self.commit_frames(frames, interval, String::new()).await?;
+        Ok(interval.at)
+    }
 
-        // The log is replayed at each restart, so a row that the program cannot read must stay out.
-        let mut rows = BTreeMap::<_, Vec<_>>::new();
-        for event in events {
-            if event.at.is_some_and(|at| at > time) {
-                return Err(invalid(format!(
-                    "an event is later than its commit at {time}"
-                )));
-            }
-            let own = event.at.map_or(time, |at| at.max(upper).max(self.start));
-            let row = EncodedRow {
-                key: event.key,
-                val: event.val,
-            };
-            rows.entry(event.input)
-                .or_default()
-                .push((row, own, event.diff));
+    /// Chooses the time of a commit, and prepares it for [`Host::commit_frames`].
+    pub async fn prepare(
+        &self,
+        mut events: Vec<Event>,
+        at: u64,
+    ) -> Result<(Vec<Frame>, Interval), HostError> {
+        let interval = self.interval(at)?;
+        let first = self.intake.first(interval);
+        for event in &mut events {
+            event.at = event.at.map(|at| at.max(first));
         }
-        let mut updates = vec![];
-        let mut pulses = vec![];
-        let mut appended = vec![];
-        for (input, rows) in rows {
-            let (retention, shapes) = log
-                .inputs
-                .get(&input)
-                .ok_or_else(|| invalid(format!("no event input {input:?}")))?;
-            if let Some(codec) = self.appends.get(&input) {
-                let sink = self.routes[&input];
-                let packed = in_parallel(&rows, self.threads, |(row, time, diff)| {
-                    Ok((sink, (codec.decode(row)?, *time, *diff)))
-                });
-                appended.extend(packed.map_err(|e| invalid(format!("{input}: {e:#}")))?);
-            } else {
-                in_parallel(&rows, self.threads, |(row, _, _)| check_row(row, shapes))
-                    .map_err(|e| invalid(format!("{input}: {e:#}")))?;
-            }
-            for (row, own, diff) in rows {
-                if matches!(retention, Retention::Pulse | Retention::Append) {
-                    if own < time {
-                        let row = row.clone();
-                        let (time, diff) = (own + 1, -diff);
-                        updates.push((input.clone(), Update { row, time, diff }));
-                    } else {
-                        pulses.push((input.clone(), row.clone(), diff));
-                    }
-                }
-                let time = own;
-                updates.push((input.clone(), Update { row, time, diff }));
-            }
+        let share = events.len().div_ceil(self.threads).max(THREAD_ROWS);
+        let mut shares = vec![];
+        while events.len() > share {
+            shares.push(events.split_off(events.len() - share));
+        }
+        shares.push(events);
+        Ok((self.intake.frames(shares, interval).await?, interval))
+    }
+
+    /// The same for the frames of a message, whose header says `at`.
+    pub async fn prepare_messages(
+        &self,
+        frames: Vec<Bytes>,
+        at: u64,
+    ) -> Result<(Vec<Frame>, Interval), HostError> {
+        let interval = self.interval(at)?;
+        let frames = frames.into_iter();
+        let frames = frames.map(|frame| self.intake.read(frame, at, interval, true));
+        Ok((intake::all(join_all(frames).await).await?, interval))
+    }
+
+    /// The times of a commit at `at` or later.
+    fn interval(&self, at: u64) -> Result<Interval, HostError> {
+        let lower = self.log.appender.upper().ok_or(HostError::Finished)?;
+        let at = at.max(lower).max(self.start);
+        if at == u64::MAX {
+            return Err(HostError::InvalidEvent(format!("no time follows {at}")));
+        }
+        Ok(Interval { lower, at })
+    }
+
+    /// Durably records frames for an interval that starts at [`Host::committed`] plus one. Nothing of
+    /// them is visible before, and all of it is after. The `id` may be empty.
+    pub async fn commit_frames(
+        &mut self,
+        frames: Vec<Frame>,
+        interval: Interval,
+        id: String,
+    ) -> Result<(), HostError> {
+        let Interval { lower, at } = interval;
+        let others = frames.iter().any(|frame| frame.interval != interval);
+        if others || self.log.appender.upper() != Some(lower) {
+            join_all(frames.into_iter().map(Frame::discard)).await;
+            return Err(anyhow!("the frames are for another time than that of the log").into());
         }
         #[cfg(test)]
         if matches!(self.crash, Some(Crash::BeforeLog)) {
             return Err(anyhow!("crash").into());
         }
         let timer = self.metrics.log.start_timer();
-        let updates = log.append(updates, Some(time + 1)).await?;
+        let last = Some(Committed { at, id });
+        let (updates, appended) = self.log.append(frames, Some(at + 1), last).await?;
         timer.observe_duration();
-        log.pulses = pulses;
         #[cfg(test)]
         if matches!(self.crash, Some(Crash::AfterLog)) {
             return Err(anyhow!("crash").into());
         }
         self.feed(updates);
-        for (sink, update) in appended {
-            self.sinks[sink].pending.push(update);
+        for (output, rows) in appended {
+            self.sinks[self.routes[&output]].pending.extend(rows);
         }
-        Ok(time)
+        Ok(())
     }
 
-    fn feed(&mut self, updates: Vec<(String, Update)>) {
-        for (input, update) in updates {
-            if self.appends.contains_key(&input) {
-                continue;
-            }
-            self.pending.entry(input).or_default().updates.push(update);
+    /// Prepares frames for [`Host::commit_frames`].
+    pub fn intake(&self) -> Arc<Intake> {
+        Arc::clone(&self.intake)
+    }
+
+    /// The time of [`Host::committed`], with the id of the last commit.
+    pub fn last(&self) -> Result<Committed, HostError> {
+        let id = self.log.last.as_ref().map(|last| last.id.clone());
+        Ok(Committed {
+            at: self.committed()?,
+            id: id.unwrap_or_default(),
+        })
+    }
+
+    fn feed(&mut self, updates: BTreeMap<String, Vec<Update>>) {
+        for (input, updates) in updates {
+            let pending = self.pending.entry(input).or_default();
+            pending.updates.extend(updates);
         }
     }
 
@@ -610,7 +707,7 @@ impl Host {
             return Ok(());
         }
         let timer = self.metrics.log.start_timer();
-        let updates = self.log.append(vec![], upper).await?;
+        let (updates, _) = self.log.append(vec![], upper, None).await?;
         timer.observe_duration();
         self.feed(updates);
         Ok(())
@@ -670,7 +767,7 @@ impl Host {
             if time > self.start {
                 self.advance(time).await?;
             }
-        } else if self.log.inputs.is_empty() && !self.collections.is_empty() {
+        } else if self.intake.inputs.is_empty() && !self.collections.is_empty() {
             self.close_log(None).await?;
         }
         self.process().await
@@ -705,8 +802,8 @@ impl Host {
         }
 
         let mut feeds = std::mem::take(&mut self.pending);
-        let labels = self.log.inputs.keys();
-        for label in labels.filter(|label| !self.appends.contains_key(*label)) {
+        let (labels, appends) = (self.intake.inputs.keys(), &self.intake.appends);
+        for label in labels.filter(|label| !appends.contains_key(*label)) {
             feeds.entry(label.clone()).or_default().upper = log;
         }
         let results = self.engine.step(feeds);
@@ -1022,6 +1119,9 @@ const THREAD_ROWS: usize = 1024;
 /// The input name of the log's manifest, which no program can use for an input.
 const MANIFEST: &str = "";
 
+/// The key of the log's row that has the last [`Committed`]. That of the manifest itself is empty.
+const COMMITTED: &[u8] = b"committed";
+
 /// The name of the state's row that has the time the program first started, which no saved
 /// collection has.
 const ORIGIN: &str = "";
@@ -1058,7 +1158,7 @@ pub async fn installed(client: &PersistClient, log: ShardId) -> Result<Option<St
     };
     for (row, _) in shard::snapshot(client, &log, as_of).await? {
         let (input, row) = unpack_named(&row);
-        if input == MANIFEST {
+        if input == MANIFEST && row.key.is_empty() {
             let manifest = String::from_utf8(row.val.into());
             return Ok(Some(manifest.context("the manifest is not text")?));
         }
@@ -1176,20 +1276,29 @@ async fn restore(
     )?)
 }
 
-/// Reads the log's events up to its `upper`, moving those before `start` to it.
+/// Reads the log's events up to its `upper`, moving those before `start` to it, and its last
+/// [`Committed`].
 async fn read_log(
     client: &PersistClient,
     log: &Collection,
     start: u64,
     upper: Upper,
-) -> Result<Vec<(String, Update)>, HostError> {
+) -> Result<(Vec<(String, Update)>, Option<Committed>), HostError> {
     // The log is empty if it has not reached `start`, since commits start after it.
     if !passed(upper, start) {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     }
     let mut events = read_named(client, log, start, upper).await?;
-    events.retain(|(input, _)| input != MANIFEST);
-    Ok(events)
+    // A host that is on its way out can have committed since.
+    events.retain(|(_, update)| passed(upper, update.time));
+    let own = events.extract_if(.., |(input, _)| input == MANIFEST);
+    let mut ids = BTreeMap::<EncodedRow, i64>::new();
+    for (_, Update { row, diff, .. }) in own.filter(|(_, update)| update.row.key == COMMITTED) {
+        *ids.entry(row).or_default() += diff;
+    }
+    let last = ids.iter().find(|(_, diff)| **diff != 0);
+    let last = last.map(|(row, _)| read_commit_row(row)).transpose()?;
+    Ok((events, last))
 }
 
 /// Reads the named rows of the log or the state up to `upper` or a little later, moving updates

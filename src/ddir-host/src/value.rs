@@ -319,6 +319,27 @@ impl RowCodec {
 
     /// The DDIR row of a Materialize row.
     pub fn encode(&self, row: &Row) -> Result<EncodedRow, HostError> {
+        let mut out = vec![];
+        let (middle, _) = self.write(row, &mut out, None)?;
+        let bytes = Bytes::from(out);
+        Ok(EncodedRow {
+            key: bytes.slice(..middle),
+            val: bytes.slice(middle..),
+        })
+    }
+
+    pub fn arity(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Writes the DDIR row of a Materialize row. Returns where the key ends, and where the first `by`
+    /// columns end, or the key without that.
+    pub fn write(
+        &self,
+        row: &Row,
+        out: &mut Vec<u8>,
+        by: Option<usize>,
+    ) -> Result<(usize, usize), HostError> {
         let projected;
         let row = match &self.projection {
             Some(projection) => {
@@ -328,8 +349,8 @@ impl RowCodec {
             }
             None => row,
         };
-        let mut out = vec![];
         let mut fields = row.iter().zip_eq(&self.columns);
+        let (mut written, mut prefix) = (0, out.len());
         let mut group = |group: Group| {
             if group.arity() == 0 {
                 out.push(0);
@@ -338,20 +359,20 @@ impl RowCodec {
                 if typ.scalar_type == SqlScalarType::Jsonb {
                     let json = JsonbRef::from_datum(datum).to_serde_json();
                     let value = from_json(json, shape).expect("written by `decode`");
-                    value.write(&mut out);
+                    value.write(out);
                 } else {
-                    write_datum(&mut out, datum, typ);
+                    write_datum(out, datum, typ);
+                }
+                written += 1;
+                if by == Some(written) {
+                    prefix = out.len();
                 }
             }
             out.len()
         };
         let middle = group(self.key);
         group(self.val);
-        let bytes = Bytes::from(out);
-        Ok(EncodedRow {
-            key: bytes.slice(..middle),
-            val: bytes.slice(middle..),
-        })
+        Ok((middle, if by.is_some() { prefix } else { middle }))
     }
 
     /// Packs a DDIR row as a Materialize row. Fails if it does not fit the shapes, or a value is out of

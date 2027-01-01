@@ -19,13 +19,17 @@
 //! | `text` | `bytes` in UTF-8 |
 //! | `option T` | the `uint` 0, or the `uint` 1 and a `T` |
 //! | `list T` | the number of elements as a `uint`, and each `T` |
+//! | `message` | the length in four bytes, and that many bytes. Integers of four or eight bytes have the lowest first |
 //!
 //! ```text
-//! POST /events    events  = at: uint, after: option uint, wait: uint, hold: option uint,
-//!                           names: list text, events: list event
+//! POST /events    commit  = header: message, (frame: message) ..., end
+//!                 end     = four bytes of 0, frames: four bytes, events: eight bytes
+//!                 header  = at: uint, after: option uint, after_id: text, id: text, wait: uint,
+//!                           hold: option uint, holder: text
+//!                 frame   = names: list text, events: list event
 //!                 event   = input: uint, before: uint, diff: int, key: bytes, val: bytes
 //! GET /events     kept    = at: uint, events: list (input: text, diff: int, key: bytes, val: bytes)
-//! GET /changes    changes = (length: four bytes, the lowest first, cut: that many bytes) ...
+//! GET /changes    changes = (cut: message) ...
 //!                 cut     = upper: option uint, changes: list (text, list change)
 //!                 change  = time: int, diff: int, key: bytes, val: bytes
 //! POST /query     query   = program: text, inputs: list (text, text),
@@ -35,9 +39,25 @@
 //!                 found   = list (list (diff: int, val: bytes))
 //! ```
 //!
-//! The `input` of an event is a position in `names`. Its `before` is 0 for an event at the time of the
-//! commit, or else one more than how long before the message's `at` it is. The `time` of a change is
-//! relative to the cut's `upper`, or to 0 without one.
+//! The `input` of an event is a position in the frame's `names`. Its `before` is 0 for an event at the
+//! time of the commit, or else one more than how long before the header's `at` it is. The `time` of a
+//! change is relative to the cut's `upper`, or to 0 without one. An empty text stands for none.
+//!
+//! # Frames
+//!
+//! A frame can be read and written without the others, so that several threads can do that.
+//!
+//! The end of a commit has the number of its frames and of all their events. Without it, nothing
+//! commits.
+//!
+//! With `frames=N`, each cut consists of N messages with the same `upper`, the first for frame 0. Those
+//! without changes come too. A row is always in the same frame, which [`frame`] tells from its key, or
+//! with `by=F` from the bytes of its first F columns. Several inputs need an F for each, with commas
+//! between them. Within a frame, the changes to an input are in
+//! order of time, key and value. There is no order between frames.
+//!
+//! With `parts=true`, the contents come as cuts whose `upper` is their time, and each of those has changes in
+//! some frame. Their order can differ each time. The first cut after them has no changes.
 //!
 //! # Keys and values
 //!
@@ -61,7 +81,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, bail, ensure};
 use hyper::body::Bytes;
 
-use crate::{Answer, Change, Cut, Event, Events, Found, Kept, Lookup, Query};
+use crate::{Answer, Change, Cut, Event, Found, Header, Kept, Lookup, Query};
 
 pub fn write_uint(out: &mut Vec<u8>, mut x: u64) {
     while x >= 128 {
@@ -168,73 +188,188 @@ impl<'a> Input<'a> {
     }
 }
 
-impl Events {
-    /// Fails if an event is later than `at`.
+impl Header {
+    /// The whole message, with its length.
     pub fn to_binary(&self) -> Result<Vec<u8>, anyhow::Error> {
-        let mut out = vec![];
+        let mut out = vec![0; 4];
         write_uint(&mut out, self.at);
         write_option(&mut out, self.after);
+        write_bytes(&mut out, self.after_id.as_bytes());
+        write_bytes(&mut out, self.id.as_bytes());
         write_uint(&mut out, u64::from(self.wait));
         write_option(&mut out, self.hold);
-        let mut names = BTreeMap::new();
-        for event in &self.events {
-            names.insert(event.input.as_str(), 0);
-        }
-        write_len(&mut out, names.len());
-        for (position, (name, at)) in names.iter_mut().enumerate() {
-            write_bytes(&mut out, name.as_bytes());
-            *at = position;
-        }
-        write_len(&mut out, self.events.len());
-        for event in &self.events {
-            write_len(&mut out, names[event.input.as_str()]);
-            let before = match event.at {
-                Some(at) => {
-                    let before = self.at.checked_sub(at).context("an event is too late")?;
-                    before.checked_add(1).context("an event is too early")?
-                }
-                None => 0,
-            };
-            write_uint(&mut out, before);
-            write_int(&mut out, event.diff);
-            write_bytes(&mut out, &event.key);
-            write_bytes(&mut out, &event.val);
-        }
+        write_bytes(&mut out, self.holder.as_bytes());
+        finish_message(&mut out)?;
         Ok(out)
     }
 
+    /// Without its length.
     pub fn from_binary(body: &Bytes) -> Result<Self, anyhow::Error> {
         let mut input = Input(body);
-        let at = input.uint()?;
-        let after = input.option()?;
-        let wait = input.flag()?;
-        let hold = input.option()?;
+        let header = Header {
+            at: input.uint()?,
+            after: input.option()?,
+            after_id: input.text()?,
+            id: input.text()?,
+            wait: input.flag()?,
+            hold: input.option()?,
+            holder: input.text()?,
+        };
+        input.end()?;
+        Ok(header)
+    }
+}
+
+/// A frame of a commit at `at`, with its length. Fails if an event is later than that.
+pub fn write_events(events: &[Event], at: u64) -> Result<Vec<u8>, anyhow::Error> {
+    let mut out = vec![0; 4];
+    let mut names = BTreeMap::new();
+    for event in events {
+        names.insert(event.input.as_str(), 0);
+    }
+    write_len(&mut out, names.len());
+    for (position, (name, slot)) in names.iter_mut().enumerate() {
+        write_bytes(&mut out, name.as_bytes());
+        *slot = position;
+    }
+    write_len(&mut out, events.len());
+    for event in events {
+        write_len(&mut out, names[event.input.as_str()]);
+        let before = match event.at {
+            Some(own) => {
+                let before = at.checked_sub(own).context("an event is too late")?;
+                before.checked_add(1).context("an event is too early")?
+            }
+            None => 0,
+        };
+        write_uint(&mut out, before);
+        write_int(&mut out, event.diff);
+        write_bytes(&mut out, &event.key);
+        write_bytes(&mut out, &event.val);
+    }
+    finish_message(&mut out)?;
+    Ok(out)
+}
+
+/// The events of a frame, in order. Each comes with the position of its input in `names`.
+pub struct Events<'a> {
+    pub names: Vec<String>,
+    input: Input<'a>,
+    body: &'a Bytes,
+    at: u64,
+    left: usize,
+}
+
+impl<'a> Events<'a> {
+    /// Takes a frame of a commit at `at`, without its length.
+    pub fn new(body: &'a Bytes, at: u64) -> Result<Self, anyhow::Error> {
+        let mut input = Input(body);
         let names = (0..input.count()?).map(|_| input.text());
         let names = names.collect::<Result<Vec<_>, _>>()?;
-        let count = input.count()?;
-        let mut events = Vec::with_capacity(count);
-        for _ in 0..count {
-            let name = names.get(usize::try_from(input.uint()?)?);
-            let name = name.context("an event has no input")?;
-            let before = input.uint()?.checked_sub(1);
-            let own = before.map(|before| at.checked_sub(before).context("an event is too early"));
-            events.push(Event {
-                at: own.transpose()?,
-                input: name.clone(),
-                diff: input.int()?,
-                key: input.bytes(body)?,
-                val: input.bytes(body)?,
-            });
-        }
-        input.end()?;
+        let left = input.count()?;
         Ok(Events {
+            names,
+            input,
+            body,
             at,
-            after,
-            wait,
-            hold,
-            events,
+            left,
         })
     }
+
+    /// How many events are left.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    fn read(&mut self) -> Result<(usize, EventRow), anyhow::Error> {
+        let name = usize::try_from(self.input.uint()?)?;
+        ensure!(name < self.names.len(), "an event has no input");
+        let before = self.input.uint()?.checked_sub(1);
+        let own = before.map(|before| {
+            let own = self.at.checked_sub(before);
+            own.context("an event is too early")
+        });
+        let row = EventRow {
+            at: own.transpose()?,
+            diff: self.input.int()?,
+            key: self.input.bytes(self.body)?,
+            val: self.input.bytes(self.body)?,
+        };
+        Ok((name, row))
+    }
+}
+
+impl Iterator for Events<'_> {
+    type Item = Result<(usize, EventRow), anyhow::Error>;
+
+    /// After an error the rest has no meaning.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            let end = std::mem::replace(&mut self.input, Input(&[])).end();
+            return end.err().map(Err);
+        }
+        self.left -= 1;
+        Some(self.read())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, None)
+    }
+}
+
+/// An [`Event`] without its input.
+#[derive(Clone, Debug)]
+pub struct EventRow {
+    pub at: Option<u64>,
+    pub key: Bytes,
+    pub val: Bytes,
+    pub diff: i64,
+}
+
+/// Reads a frame of a commit at `at`, without its length.
+pub fn read_events(body: &Bytes, at: u64) -> Result<Vec<Event>, anyhow::Error> {
+    let events = Events::new(body, at)?;
+    let names = events.names.clone();
+    let events = events.map(|event| {
+        let (name, EventRow { at, key, val, diff }) = event?;
+        Ok(Event {
+            at,
+            input: names[name].clone(),
+            key,
+            val,
+            diff,
+        })
+    });
+    events.collect()
+}
+
+/// What the end of a commit has after its four bytes of 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub frames: u32,
+    pub events: u64,
+}
+
+impl Totals {
+    pub const LEN: usize = 12;
+
+    pub fn read(bytes: [u8; Self::LEN]) -> Self {
+        let (frames, events) = bytes.split_at(4);
+        Totals {
+            frames: u32::from_le_bytes(frames.try_into().expect("four")),
+            events: u64::from_le_bytes(events.try_into().expect("eight")),
+        }
+    }
+}
+
+/// A commit with one frame.
+pub fn write_commit(header: &Header, events: &[Event]) -> Result<Vec<u8>, anyhow::Error> {
+    let mut out = header.to_binary()?;
+    out.extend(write_events(events, header.at)?);
+    out.extend([0; 4]);
+    out.extend(1u32.to_le_bytes());
+    out.extend(u64::try_from(events.len())?.to_le_bytes());
+    Ok(out)
 }
 
 impl Query {
@@ -317,26 +452,89 @@ impl Answer {
     }
 }
 
-impl Cut {
-    /// With its length in front. Fails if that does not fit.
-    pub fn to_binary(&self) -> Result<Vec<u8>, anyhow::Error> {
-        let mut out = vec![0; 4];
-        write_option(&mut out, self.upper);
-        let base = self.upper.unwrap_or(0);
-        write_len(&mut out, self.changes.len());
-        for (name, changes) in &self.changes {
-            write_bytes(&mut out, name.as_bytes());
-            write_len(&mut out, changes.len());
-            for change in changes {
-                write_int(&mut out, change.time.wrapping_sub(base).cast_signed());
-                write_int(&mut out, change.diff);
-                write_bytes(&mut out, &change.key);
-                write_bytes(&mut out, &change.val);
-            }
+/// A [`Change`] that is somewhere else. The order is that of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChangeRef<'a> {
+    pub time: u64,
+    pub key: &'a [u8],
+    pub val: &'a [u8],
+    pub diff: i64,
+}
+
+/// Does the same as [`Cut::to_binary`].
+pub fn write_cut<'a, 'b>(
+    upper: Option<u64>,
+    changes: impl ExactSizeIterator<Item = (&'a str, impl ExactSizeIterator<Item = ChangeRef<'b>>)>,
+) -> Result<Vec<u8>, anyhow::Error> {
+    let mut out = vec![0; 4];
+    write_option(&mut out, upper);
+    let base = upper.unwrap_or(0);
+    write_len(&mut out, changes.len());
+    for (name, changes) in changes {
+        write_bytes(&mut out, name.as_bytes());
+        write_len(&mut out, changes.len());
+        for ChangeRef {
+            time,
+            key,
+            val,
+            diff,
+        } in changes
+        {
+            write_int(&mut out, time.wrapping_sub(base).cast_signed());
+            write_int(&mut out, diff);
+            write_bytes(&mut out, key);
+            write_bytes(&mut out, val);
         }
-        let len = u32::try_from(out.len() - 4).context("a cut has more than 4 GiB")?;
-        out[..4].copy_from_slice(&len.to_le_bytes());
-        Ok(out)
+    }
+    finish_message(&mut out)?;
+    Ok(out)
+}
+
+/// Puts the length into the first four bytes.
+fn finish_message(out: &mut [u8]) -> Result<(), anyhow::Error> {
+    let len = u32::try_from(out.len() - 4).context("a message has more than 4 GiB")?;
+    out[..4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+/// Which of some frames has the rows with these bytes.
+///
+/// The hash is FNV-1a with 64 bits, followed by the finalizer of MurmurHash3, since the frame depends
+/// on the highest bits. A client that saves its progress by frame relies on this to stay the same.
+pub fn frame(bytes: &[u8], frames: usize) -> usize {
+    let step = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    let mut hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325, step);
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^= hash >> 33;
+    let frames = u128::try_from(frames).expect("fits");
+    let frame = (u128::from(hash) * frames) >> 64;
+    usize::try_from(frame).expect("less than the frames")
+}
+
+impl Cut {
+    /// The whole message, with its length. Fails if that does not fit.
+    pub fn to_binary(&self) -> Result<Vec<u8>, anyhow::Error> {
+        let changes = self.changes.iter().map(|(name, changes)| {
+            let changes = changes.iter().map(
+                |Change {
+                     key,
+                     val,
+                     time,
+                     diff,
+                 }| {
+                    let (key, val) = (&**key, &**val);
+                    ChangeRef {
+                        time: *time,
+                        key,
+                        val,
+                        diff: *diff,
+                    }
+                },
+            );
+            (name.as_str(), changes)
+        });
+        write_cut(self.upper, changes)
     }
 
     /// Without its length.
@@ -452,6 +650,22 @@ pub fn read_found(body: &Bytes) -> Result<Vec<Vec<Found>>, anyhow::Error> {
 mod tests {
     use super::*;
 
+    /// A client that saves its progress by frame relies on these. They come from another implementation.
+    #[mz_ore::test]
+    fn frames_stay_the_same() {
+        let all: Vec<_> = (0..=255).collect();
+        let cases: [(&[u8], [usize; 3]); 5] = [
+            (b"", [0, 6, 936]),
+            (&[0], [0, 5, 722]),
+            (b"a", [0, 3, 510]),
+            (b"key", [0, 5, 810]),
+            (&all, [0, 0, 126]),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!([1, 7, 1000].map(|frames| frame(bytes, frames)), expected);
+        }
+    }
+
     /// Every message round trips, and no part of one is a message.
     #[mz_ore::test]
     fn messages_round_trip() {
@@ -462,17 +676,20 @@ mod tests {
             val: Bytes::new(),
             diff,
         };
-        let events = Events {
+        let header = Header {
             at: 1 << 40,
             after: Some(7),
+            after_id: "é".into(),
+            id: String::new(),
             wait: true,
             hold: None,
-            events: vec![
-                event(None, "b", i64::MIN),
-                event(Some(1 << 40), "a", 1),
-                event(Some(0), "b", i64::MAX),
-            ],
+            holder: "h".into(),
         };
+        let events = vec![
+            event(None, "b", i64::MIN),
+            event(Some(1 << 40), "a", 1),
+            event(Some(0), "b", i64::MAX),
+        ];
         let row = (Bytes::from_static(&[0]), Bytes::from_static(&[255; 300]));
         let query = Query {
             program: "output é = a;".into(),
@@ -509,7 +726,14 @@ mod tests {
             let longer = [&bytes[..], &[0]].concat();
             assert!(read(&longer.into()).is_err());
         }
-        check(&events, events.to_binary().unwrap(), Events::from_binary);
+        let unframed = |message: Vec<u8>| message[4..].to_vec();
+        check(
+            &header,
+            unframed(header.to_binary().unwrap()),
+            Header::from_binary,
+        );
+        let frame = unframed(write_events(&events, header.at).unwrap());
+        check(&events, frame, |body| read_events(body, header.at));
         check(&query, query.to_binary(), Query::from_binary);
         check(&answer, answer.to_binary(), Answer::from_binary);
         let kept = Kept {
@@ -551,16 +775,22 @@ mod tests {
             val: val.clone(),
             diff,
         };
-        let events = Events {
+        let header = Header {
             at: 45,
             after: Some(42),
+            after_id: "p".into(),
+            id: "i".into(),
             wait: false,
             hold: Some(42),
-            events: vec![event(Some(44), -1), event(None, 1)],
+            holder: "w".into(),
         };
-        let expected = "2d012a00012a0105656e74727902000201031203ff050301050002\
-                        000002031203ff050301050002";
-        assert_eq!(events.to_binary().unwrap(), bytes(expected));
+        let events = [event(Some(44), -1), event(None, 1)];
+        let expected = "0c0000002d012a0170016900012a0177\
+                        220000000105656e74727902\
+                        000201031203ff050301050002\
+                        000002031203ff050301050002\
+                        00000000010000000200000000000000";
+        assert_eq!(write_commit(&header, &events).unwrap(), bytes(expected));
         let query = Query {
             program: "p".into(),
             inputs: BTreeMap::from([("index".into(), "i".into())]),

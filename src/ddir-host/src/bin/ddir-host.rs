@@ -12,7 +12,7 @@
 //! See [`mz_ddir_client`] for what it serves. It exits if anything but a request fails, and expects
 //! to be restarted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::num::NonZero;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,16 +27,19 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use mz_build_info::{BuildInfo, build_info};
 use mz_ddir_client::wire::{read_lookups, write_found};
 use mz_ddir_client::{
-    Bytes, Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, InputDesc, Lookup, Manifest,
-    Query, Status,
+    Bytes, Clock, Committed, Found, HOLD_DURATION, Header, Hold, HostConfig, InputDesc, Lookup,
+    Manifest, Query, Status,
 };
-use mz_ddir_host::changes::{Reader, Side};
+use mz_ddir_host::changes::{Frames, Reader, Side};
 use mz_ddir_host::metrics::Metrics;
-use mz_ddir_host::{Asker, Config, Host, HostError, Live, check, describe, install, installed};
+use mz_ddir_host::receive::{Arrived, Memory, Received, receive};
+use mz_ddir_host::{
+    Asker, Config, Host, HostError, Intake, Live, check, describe, install, installed,
+};
 use mz_dyncfg::{ConfigUpdates, ConfigVal};
 use mz_orchestrator_tracing::{StaticTracingConfig, TracingCliArgs};
 use mz_ore::cli::CliConfig;
@@ -95,7 +98,7 @@ type Failure = (StatusCode, String);
 
 enum Request {
     Install(Manifest, oneshot::Sender<Result<(), Failure>>),
-    Commit(Events, oneshot::Sender<Result<u64, Failure>>),
+    Commit(Received, oneshot::Sender<Result<u64, Failure>>),
     Lookup(
         Vec<Lookup>,
         oneshot::Sender<Result<Vec<Vec<Found>>, Failure>>,
@@ -111,6 +114,9 @@ struct Server {
     reader: Arc<OnceLock<Reader>>,
     /// The same, for queries.
     asker: Arc<OnceLock<Asker>>,
+    /// The same, for commits.
+    intake: Arc<OnceLock<Arc<Intake>>>,
+    memory: Memory,
     /// Set once a program is installed.
     program: Arc<OnceLock<Manifest>>,
     inputs: Arc<BTreeMap<String, InputDesc>>,
@@ -196,9 +202,16 @@ fn router(server: Server, token: String) -> Router {
         )
         .route(
             "/events",
-            post(async |State(server): State<Server>, body: Bytes| {
-                let events = Events::from_binary(&body).map_err(malformed)?;
-                let time = server.send(|tx| Request::Commit(events, tx)).await?;
+            post(async |State(server): State<Server>, body: Body| {
+                // What arrives has to be cleaned up even if the client is gone, which drops this future.
+                let commit = mz_ore::task::spawn(|| "ddir-host-commit", async move {
+                    let intake = server.intake.get().ok_or_else(starting)?;
+                    let body = body.into_data_stream();
+                    let received = receive(intake, &server.memory, body).await;
+                    let received = received.map_err(failure)?;
+                    server.send(|tx| Request::Commit(received, tx)).await
+                });
+                let time = commit.await?;
                 Ok::<_, Failure>(Json(BTreeMap::from([("committed", time)])))
             }),
         )
@@ -277,7 +290,13 @@ struct Follow {
     parts: bool,
     /// The time of those contents.
     at: Option<u64>,
+    frames: Option<NonZero<usize>>,
+    /// Numbers of columns, with commas between them.
+    by: Option<String>,
 }
+
+/// More than this helps nobody, and each costs memory.
+const MAX_FRAMES: usize = 1024;
 
 async fn follow(
     server: &Server,
@@ -287,6 +306,8 @@ async fn follow(
         from,
         parts,
         at,
+        frames,
+        by,
     }: Follow,
 ) -> Result<Body, Failure> {
     let (side, names) = match (outputs, inputs) {
@@ -298,18 +319,29 @@ async fn follow(
         }
     };
     let names: Vec<_> = names.split(',').map(String::from).collect();
+    let count = frames.unwrap_or(NonZero::<usize>::MIN);
+    if count.get() > MAX_FRAMES {
+        let error = format!("a stream has at most {MAX_FRAMES} frames");
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, error));
+    }
+    let by = by.iter().flat_map(|by| by.split(','));
+    let by = by.map(|by| by.parse::<usize>()).collect::<Result<_, _>>();
+    let by = by.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("by: {e}")))?;
+    let frames = Frames { count, by };
     let source = server.reader.get().ok_or_else(starting)?;
     let cuts = match (side, parts, from, at) {
-        (Side::Inputs, true, None, at) => source.parts(&names, at).await,
-        (_, false, from, None) => source.follow(side, &names, from).await,
+        (Side::Inputs, true, None, at) => source.parts(&names, at, frames).await,
+        (_, false, from, None) => source.follow(side, &names, from, frames).await,
         _ => {
             let error = "parts are for the contents of inputs at a time".to_string();
             return Err((StatusCode::UNPROCESSABLE_ENTITY, error));
         }
     };
     let cuts = cuts.map_err(failure)?;
-    let cuts = cuts.map(|cut| Ok::<_, HostError>(cut?.to_binary()?));
-    Ok(Body::from_stream(cuts))
+    let messages = cuts
+        .map_ok(|cut| stream::iter(cut).map(Ok::<_, HostError>))
+        .try_flatten();
+    Ok(Body::from_stream(messages))
 }
 
 fn malformed(error: anyhow::Error) -> Failure {
@@ -326,7 +358,9 @@ fn failure(error: HostError) -> Failure {
         HostError::InvalidEvent(_) | HostError::InvalidRead(_) => StatusCode::UNPROCESSABLE_ENTITY,
         HostError::TooOld(_) => StatusCode::GONE,
         HostError::TooNew => StatusCode::TOO_EARLY,
-        HostError::Busy => StatusCode::TOO_MANY_REQUESTS,
+        HostError::Busy | HostError::Memory { alone: false } => StatusCode::TOO_MANY_REQUESTS,
+        HostError::Memory { alone: true } => StatusCode::PAYLOAD_TOO_LARGE,
+        HostError::Stalled => StatusCode::REQUEST_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (code, error.to_string())
@@ -459,6 +493,8 @@ async fn main() -> Result<(), anyhow::Error> {
         status: Arc::new(Mutex::new(Status::NeedsProgram)),
         reader: Arc::new(OnceLock::new()),
         asker: Arc::new(OnceLock::new()),
+        intake: Arc::new(OnceLock::new()),
+        memory: Memory::default(),
         program: Arc::new(OnceLock::new()),
         inputs: Arc::new(inputs),
         oracle,
@@ -539,7 +575,10 @@ async fn run(
     let mut host = match Host::start(client, config).await {
         Ok(host) => host,
         Err(HostError::Finished) => {
-            server.set_status(Status::Running { upper: None });
+            server.set_status(Status::Running {
+                upper: None,
+                committed: None,
+            });
             loop {
                 refuse(
                     requests.recv().await.context("the server stopped")?,
@@ -554,13 +593,23 @@ async fn run(
     // Before this, the outputs may have no contents to start a stream from.
     let mut reader = Some(reader);
     let _ = server.asker.set(host.asker());
-    let mut held = (host.floor(), Instant::now() + HOLD_DURATION);
+    let _ = server.intake.set(host.intake());
+    let mut holds = Holds::default();
+    holds.add(String::new(), host.floor());
     let mut ticks = tokio::time::interval(tick);
+    // The times and sizes of commits that are in the log but not in all outputs, and the sum.
+    let mut backlog: VecDeque<(u64, usize)> = VecDeque::new();
+    let mut backlog_bytes = 0;
     // The commits whose clients wait for the outputs.
     let mut waiting: Vec<(u64, oneshot::Sender<Result<u64, Failure>>)> = vec![];
+    // The commits that have arrived, and when they stop to wait for the one before them.
+    let mut arrived: Vec<(Instant, Received, oneshot::Sender<Result<u64, Failure>>)> = vec![];
     loop {
         let upper = host.upper();
-        server.set_status(Status::Running { upper });
+        server.set_status(Status::Running {
+            upper,
+            committed: host.last().ok(),
+        });
         if upper != Some(0)
             && let Some(reader) = reader.take()
         {
@@ -570,56 +619,59 @@ async fn run(
         for (time, tx) in waiting.extract_if(.., |(time, _)| passed(*time)) {
             let _ = tx.send(Ok(time));
         }
+        while let Some((_, bytes)) = backlog.pop_front_if(|(time, _)| passed(*time)) {
+            backlog_bytes -= bytes;
+        }
 
         // Without a collection, nothing else tells the program that time passes, and its outputs must
         // keep up with the clock for SQL to read them.
         let ticking = !host.listening() && manifest.clock == Clock::Host;
+        let last = host.committed().unwrap_or(u64::MAX);
+        let now = Instant::now();
+        let early = |received: &Received| received.header.after.is_some_and(|after| after > last);
+        // A commit that is too early only gets an error, once it has waited for long enough.
+        let due = arrived
+            .iter()
+            .position(|(until, received, _)| match early(received) {
+                true => *until <= now,
+                false => backlog_bytes <= MAX_BACKLOG,
+            });
+        if let Some(due) = due {
+            let (_, received, tx) = arrived.remove(due);
+            let (wait, bytes) = (received.header.wait, received.bytes);
+            let result = commit(&mut host, &mut holds, received).await?;
+            if let Ok(time) = result {
+                backlog.push_back((time, bytes));
+                backlog_bytes += bytes;
+            }
+            match result {
+                Ok(time) if wait => waiting.push((time, tx)),
+                result => {
+                    let _ = tx.send(result);
+                }
+            }
+        }
+        let waits = arrived.iter().filter(|(_, received, _)| early(received));
+        let patience = waits.map(|(until, _, _)| *until).min();
+        let expires = patience.is_some();
+        let patience = tokio::time::sleep_until(patience.unwrap_or(now).into());
         // These futures are cancel safe. Everything else runs to completion between them.
         tokio::select! {
+            _ = std::future::ready(()), if due.is_some() => {}
             request = requests.recv() => match request.context("the server stopped")? {
-                Request::Commit(
-                    Events {
-                        at,
-                        after,
-                        wait,
-                        hold,
-                        events,
-                    },
-                    tx,
-                ) => {
-                    let last = host.committed()?;
-                    if after.is_some_and(|after| after != last) {
-                        let error = format!("the last commit is at {last}");
-                        let _ = tx.send(Err((StatusCode::CONFLICT, error)));
-                        continue;
-                    }
-                    if let Some(at) = hold {
-                        if at < host.floor() {
-                            let _ = tx.send(Err(failure(HostError::TooOld(host.floor()))));
-                            continue;
-                        }
-                        held = (at, Instant::now() + HOLD_DURATION);
-                    }
-                    match host.commit(events, at).await {
-                        Ok(time) if wait => waiting.push((time, tx)),
-                        Ok(time) => {
-                            let _ = tx.send(Ok(time));
-                        }
-                        Err(e @ HostError::InvalidEvent(_)) => {
-                            let _ = tx.send(Err(failure(e)));
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
+                Request::Commit(received, tx) => {
+                    arrived.push((Instant::now() + PREDECESSOR, received, tx));
+                    continue;
                 }
                 Request::Lookup(lookups, tx) => {
                     let _ = tx.send(host.lookup(&lookups).map_err(failure));
                     continue;
                 }
-                Request::Hold(Hold { at }, tx) => {
+                Request::Hold(Hold { at, holder }, tx) => {
                     let result = if at < host.floor() {
                         Err(failure(HostError::TooOld(host.floor())))
                     } else {
-                        held = (at, Instant::now() + HOLD_DURATION);
+                        holds.add(holder, at);
                         Ok(())
                     };
                     let _ = tx.send(result);
@@ -627,16 +679,77 @@ async fn run(
                 request @ Request::Install(..) => refuse(request, manifest),
             },
             changed = host.changed() => changed?,
+            _ = patience, if expires => continue,
             _ = ticks.tick(), if ticking => host.advance(SYSTEM_TIME()).await?,
         }
         host.step().await?;
 
-        let (at, expiry) = held;
         let latest = host
             .upper()
             .map_or_else(|| host.floor(), |upper| upper.saturating_sub(1));
         let recent = latest.saturating_sub(RECENT);
-        let floor = if Instant::now() < expiry { at } else { recent };
+        let floor = holds.least().unwrap_or(recent);
         host.trim(floor.min(latest));
     }
+}
+
+/// How many bytes of events can be on their way to the outputs before the next commit has to wait. All of them
+/// are in memory, in several forms.
+const MAX_BACKLOG: usize = 256 << 20;
+
+/// How long a commit waits for the one before it, whose events can still be on their way.
+const PREDECESSOR: Duration = Duration::from_secs(60);
+
+/// What clients still want to read, by holder.
+#[derive(Default)]
+struct Holds(BTreeMap<String, (u64, Instant)>);
+
+impl Holds {
+    fn add(&mut self, holder: String, at: u64) {
+        self.0.insert(holder, (at, Instant::now() + HOLD_DURATION));
+    }
+
+    fn least(&mut self) -> Option<u64> {
+        let now = Instant::now();
+        self.0.retain(|_, (_, expiry)| now < *expiry);
+        self.0.values().map(|(at, _)| *at).min()
+    }
+}
+
+/// Commits what has arrived, if it is still what the client expected. Fails if the host has to start
+/// again.
+async fn commit(
+    host: &mut Host,
+    holds: &mut Holds,
+    received: Received,
+) -> Result<Result<u64, Failure>, HostError> {
+    let last = host.last()?;
+    let Header {
+        after, after_id, ..
+    } = &received.header;
+    let other_time = after.is_some_and(|after| after != last.at);
+    if other_time || (!after_id.is_empty() && *after_id != last.id) {
+        received.discard().await;
+        let Committed { at, id } = last;
+        let error = format!("the last commit is {id:?} at {at}");
+        return Ok(Err((StatusCode::CONFLICT, error)));
+    }
+    if received.header.hold.is_some_and(|at| at < host.floor()) {
+        received.discard().await;
+        return Ok(Err(failure(HostError::TooOld(host.floor()))));
+    }
+    let Received { header, events, .. } = received;
+    let (frames, interval) = match events {
+        Arrived::Frames(frames, interval) => (frames, interval),
+        Arrived::Messages(frames) => match host.prepare_messages(frames, header.at).await {
+            Ok(prepared) => prepared,
+            Err(e @ HostError::InvalidEvent(_)) => return Ok(Err(failure(e))),
+            Err(e) => return Err(e),
+        },
+    };
+    host.commit_frames(frames, interval, header.id).await?;
+    if let Some(at) = header.hold {
+        holds.add(header.holder, at);
+    }
+    Ok(Ok(interval.at))
 }

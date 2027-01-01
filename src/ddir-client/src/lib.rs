@@ -15,8 +15,9 @@
 //! * `PUT /program` installs a [`Manifest`]. The first one is permanent. Sending the same one again
 //!   has no effect, and sending another fails with 409.
 //! * `GET /status` returns a [`Status`].
-//! * `POST /events` takes [`Events`] and returns `{"committed": time}`. Fails with 409 if `after` is
-//!   not the time of the last commit.
+//! * `POST /events` takes a [commit](Header) and returns `{"committed": time}`. Fails with 409 if it does
+//!   not follow the last commit, with 413 if it is too large, with 429 if others take all the memory,
+//!   and with 408 if no data comes for a minute.
 //! * `GET /events` returns [`Kept`], for a client that has lost track of what it sent.
 //! * `GET /changes?outputs=a,b&from=time` streams [`Cut`]s. Without `from`, the first one has the
 //!   outputs' contents. Fails with 410 if some change at `from` is no longer available, which
@@ -28,6 +29,7 @@
 //!   request to the next. A cut without changes follows them, whose `upper` is later. Without `at`,
 //!   the time is the latest that is complete. Fails with 410 if it is no longer available, and with
 //!   425 if it is not complete. It stays available while no commit is more than 100 ms later.
+//! * `GET /changes?...&frames=N` splits each cut into [frames](wire#frames).
 //! * `GET /now` returns `{"now": time}`, a time no earlier than that of any write to Materialize that
 //!   finished before the request. A stream of inputs that is complete through it has those writes.
 //! * `POST /lookup` takes a list of [`Lookup`] and returns a list of [`Found`] for each. Fails with 410
@@ -48,9 +50,11 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use http_body_util::{BodyExt, Full};
 pub use hyper::body::Bytes;
-use hyper::{Method, Request, StatusCode};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mz_ore::netio::Stream;
+use mz_ore::task::AbortOnDropHandle;
 use mz_persist_types::ShardId;
 use mz_repr::{RelationDesc, SqlScalarType};
 use serde::{Deserialize, Serialize};
@@ -185,7 +189,7 @@ pub enum Clock {
     /// at the current time.
     #[default]
     Host,
-    /// Nothing but [`Events`], so that the client can choose the time of each and respond to a change
+    /// Nothing but [commits](Header), so that the client can choose the time of each and respond to a change
     /// in a collection at the time of the change. The outputs stand still, and SQL waits for them,
     /// while the client sends none.
     Events,
@@ -206,21 +210,40 @@ pub enum Status {
     /// The program is installed and needs these outputs.
     NeedsOutputs(BTreeMap<String, Output>),
     /// The outputs are durable up to this time, or complete if there is none.
-    Running { upper: Option<u64> },
+    Running {
+        upper: Option<u64>,
+        committed: Option<Committed>,
+    },
 }
 
-#[derive(Clone, Debug)]
-pub struct Events {
+/// The last commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Committed {
+    /// Its time, or a later one that no commit can have anymore.
+    pub at: u64,
+    /// Is empty if it had none.
+    pub id: String,
+}
+
+/// What a commit has besides its events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Header {
     /// The earliest time to commit at.
     pub at: u64,
-    /// Commits only if this is the time of the last commit. A client that starts with an empty commit
-    /// thereby stops an earlier one that always sends this.
+    /// Commits only if this is the time of the last commit, and then exactly at `at`. If it is later than
+    /// the last commit, this waits for another one. The host works on such a commit while it
+    /// arrives.
     pub after: Option<u64>,
+    /// Commits only if the last commit has this id, unless this is empty.
+    pub after_id: String,
+    /// Tells this commit from any other, so it must be new for each attempt. [`Status::Running`] shows
+    /// it. May be empty.
+    pub id: String,
     /// Whether to respond only once the program's outputs durably reflect the events.
     pub wait: bool,
-    /// Does the same as a [`Hold`] at this time. Nothing commits if that fails.
+    /// Does the same as a [`Hold`] at this time by `holder`. Nothing commits if that fails.
     pub hold: Option<u64>,
-    pub events: Vec<Event>,
+    pub holder: String,
 }
 
 /// A signed row for an event input.
@@ -281,11 +304,13 @@ pub struct InputColumn {
 }
 
 /// Keeps every time from `at` on available to a [`Lookup`] or [`Query`], for [`HOLD_DURATION`] or until the next
-/// request like it.
+/// request like it by the same holder.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hold {
     pub at: u64,
+    #[serde(default)]
+    pub holder: String,
 }
 
 /// How long a [`Hold`] lasts, so that a client that is gone does not make the host's memory grow.
@@ -333,13 +358,27 @@ pub async fn request(
     path: &str,
     body: Vec<u8>,
 ) -> Result<(StatusCode, Bytes), anyhow::Error> {
+    let (response, _connection) = send(addr, token, method, path, body).await?;
+    let code = response.status();
+    Ok((code, response.into_body().collect().await?.to_bytes()))
+}
+
+type Connection = AbortOnDropHandle<Result<(), hyper::Error>>;
+
+async fn send(
+    addr: &str,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<(Response<Incoming>, Connection), anyhow::Error> {
     let stream = Stream::connect(addr)
         .await
         .with_context(|| format!("connecting to {addr}"))?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     let connection = mz_ore::task::spawn(|| "ddir-client-connection", connection);
-    let _connection = connection.abort_on_drop();
+    let connection = connection.abort_on_drop();
     let request = Request::builder()
         .method(method)
         .uri(path)
@@ -347,7 +386,72 @@ pub async fn request(
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"))
         .body(Full::new(Bytes::from(body)))?;
-    let response = sender.send_request(request).await?;
-    let code = response.status();
-    Ok((code, response.into_body().collect().await?.to_bytes()))
+    Ok((sender.send_request(request).await?, connection))
+}
+
+/// A stream of `message`s, see [`wire`].
+pub struct Messages {
+    body: Incoming,
+    /// What has come but was not taken.
+    ready: Bytes,
+    /// The first part of what [`Messages::take`] returns next.
+    taken: Vec<u8>,
+    /// That of the next message, once it is known.
+    len: Option<usize>,
+    _connection: Connection,
+}
+
+impl Messages {
+    /// Follows `/changes` with this query, at the host that listens at `addr`.
+    pub async fn changes(addr: &str, token: &str, query: &str) -> Result<Self, anyhow::Error> {
+        let path = format!("/changes?{query}");
+        let (response, connection) = send(addr, token, Method::GET, &path, vec![]).await?;
+        let code = response.status();
+        let body = response.into_body();
+        if !code.is_success() {
+            let error = body.collect().await?.to_bytes();
+            bail!("{code}: {}", String::from_utf8_lossy(&error));
+        }
+        Ok(Messages {
+            body,
+            ready: Bytes::new(),
+            taken: vec![],
+            len: None,
+            _connection: connection,
+        })
+    }
+
+    /// The next message without its length, or nothing at the end. This is cancel safe.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, anyhow::Error> {
+        let len = match self.len {
+            Some(len) => len,
+            None => {
+                let Some(len) = self.take(4).await? else {
+                    return Ok(None);
+                };
+                let len = u32::from_le_bytes(len[..].try_into().expect("four bytes"));
+                *self.len.insert(usize::try_from(len)?)
+            }
+        };
+        let message = self.take(len).await?;
+        self.len = None;
+        Ok(Some(message.context("the stream ends within a message")?))
+    }
+
+    /// Returns nothing if the stream ends before this.
+    async fn take(&mut self, len: usize) -> Result<Option<Bytes>, anyhow::Error> {
+        self.taken.reserve_exact(len - self.taken.len());
+        loop {
+            let more = self.ready.len().min(len - self.taken.len());
+            self.taken.extend_from_slice(&self.ready.split_to(more));
+            if self.taken.len() == len {
+                return Ok(Some(std::mem::take(&mut self.taken).into()));
+            }
+            match self.body.frame().await.transpose()? {
+                Some(frame) => self.ready = frame.into_data().unwrap_or_default(),
+                None if self.taken.is_empty() => return Ok(None),
+                None => bail!("the stream ends within a message"),
+            }
+        }
+    }
 }
