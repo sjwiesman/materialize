@@ -83,7 +83,7 @@ pub struct Hits {
     pub tag: i64,
     pub weight: f64,
     /// How many occurrences give half of the weight, as a part that is fixed and one for each token
-    /// of the field. Every hit has the whole weight if the first is 0.
+    /// of the field. Every hit has the whole weight if both are 0.
     pub damping: (f64, f64),
 }
 
@@ -102,7 +102,7 @@ impl Hits {
     pub fn hit(&self, document: i64, tokens: i64, times: i64) -> Hit {
         let (base, slope) = self.damping;
         let times = times as f64;
-        let score = match base > 0.0 {
+        let score = match base > 0.0 || slope > 0.0 {
             true => self.weight * (times / (times + (base + slope * tokens as f64))),
             false => self.weight,
         };
@@ -335,6 +335,23 @@ mod tests {
             run(leaf(0, 1), vec![Node::None, leaf(0, 2)], None, hits()),
             [(1, 3.0, 0), (2, 1.5, 2)]
         );
+    }
+
+    #[mz_ore::test]
+    fn lengths_can_be_all_that_damps() {
+        let score = |damping, tokens| {
+            let hits = Hits {
+                slot: 0,
+                word: 0,
+                tag: 0,
+                weight: 2.0,
+                damping,
+            };
+            hits.hit(1, tokens, 1).score
+        };
+        assert_eq!(score((0.0, 0.5), 2), 1.0);
+        assert_eq!(score((0.0, 0.5), 6), 0.5);
+        assert_eq!(score((0.0, 0.0), 6), 2.0);
     }
 
     #[mz_ore::test]

@@ -114,7 +114,7 @@ impl<'a> Reader<'a> {
             "occurrences",
             "((int, List(int)), int)",
             format!(
-                "{terms} | join({blocks}, (term, (_, (_, ds))) -> \
+                "{terms} | join({blocks}, (term, (_, (_, ds, _))) -> \
                  (term, ds map ((_, _, n) -> n) fold_add)) \
                  | reduce((_, vals) -> (vals map ((v, n) -> (v, n) mul) fold_add, 1) enlist)"
             ),

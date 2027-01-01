@@ -21,6 +21,7 @@ mod fold;
 mod geo;
 mod heap;
 pub mod pattern;
+pub mod phrase;
 pub mod positions;
 mod regexp;
 pub mod script;

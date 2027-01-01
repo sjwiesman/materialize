@@ -20,6 +20,7 @@ use std::fmt::Write;
 use mz_ddir_client::Bytes;
 use mz_search_functions::evaluate::{Evaluation, Exact, Node, is_too_deep};
 use mz_search_functions::pattern::literal_prefix;
+use mz_search_functions::phrase::Phrase;
 use mz_search_functions::positions::{self, Candidate, Positional};
 
 use crate::error::{Error, Result};
@@ -31,6 +32,9 @@ use crate::value::{self, Shape, Value};
 
 /// The states of a pattern are bits of an integer.
 const MAX_STATES: usize = 60;
+
+/// How many tokens one can read in the time that a position takes.
+const OCCURRENCE_COST: &str = "5.0";
 
 fn number(x: impl TryInto<i64, Error: std::fmt::Debug>) -> Value {
     Value::Int(x.try_into().expect("a small number"))
@@ -714,7 +718,7 @@ impl<'a> Builder<'a> {
         let blocks = self.read("blocks", BLOCKS);
         let group = self.index.group_of_block();
         vec![self.define(format!(
-            "({}) | join({blocks}, (_, (word, (block, entries))) -> \
+            "({}) | join({blocks}, (_, (word, (block, entries, _))) -> \
              (block {group}, (word, entries)))",
             constant.join(" + ")
         ))]
@@ -742,11 +746,6 @@ impl<'a> Builder<'a> {
         boost: f64,
     ) -> Result<String> {
         let group = self.index.group();
-        if terms.len() > MAX_STATES {
-            return Err(Error::illegal(format!(
-                "a phrase can have at most {MAX_STATES} terms"
-            )));
-        }
         let FieldType::Text(options) = &self.index.fields[field].typ else {
             unreachable!("the parser checks this");
         };
@@ -755,82 +754,107 @@ impl<'a> Builder<'a> {
         let blocks = self.read("blocks", BLOCKS);
         let column = self.column(field);
 
+        // NOTE: Phrases only share work if their programs differ in nothing but literals, so all that
+        // depends on the number of terms is in rows or in the code.
         let (exact, open) = terms.split_at(terms.len() - usize::from(prefix.is_some()));
-        let mut places: BTreeMap<&str, u64> = BTreeMap::new();
-        for (i, term) in exact.iter().enumerate() {
-            *places.entry(term).or_default() |= 1 << i;
+        let mut times: BTreeMap<&str, i64> = BTreeMap::new();
+        for term in exact {
+            *times.entry(term).or_default() += 1;
         }
-        let rows = places.iter().map(|(term, places)| {
-            let times = Value::Int(places.count_ones().into());
-            (posting(field, term), times)
+        let needed = number(times.len() + open.len());
+        let rows = times.iter().map(|(term, times)| {
+            let row = Value::Tuple(vec![Value::Int(*times), needed.clone()]);
+            (posting(field, term), row)
         });
-        let probes = self.param("((int, List(int)), int)", rows);
+        let probes = self.param("((int, List(int)), (int, int))", rows);
+        let places = exact.iter().enumerate().map(|(place, term)| {
+            let term = Value::from(term.as_str());
+            let row = vec![term, number(place), number(terms.len())];
+            (Value::unit(), Value::Tuple(row))
+        });
+        let mut places = vec![self.param("((), (List(int), int, int))", places)];
         let mut weights = vec![self.define(format!(
-            "{probes} | join({frequency}, ((f, t), (times, n)) -> (f, (n, t, times))) \
-             | join({stats}, (f, ((n, t, times), (docs, length))) -> \
+            "{probes} | join({frequency}, ((f, t), (row, n)) -> (f, (n, t, row))) \
+             | join({stats}, (f, ((n, t, (times, needed)), (docs, length))) -> \
              ((), (n, t, ({}, times to_float) mul, (length to_float, docs to_float) div, \
-             [] : List(int))))",
+             [] : List(int), needed, n)))",
             idf()
         ))];
-        let mut masks: Vec<_> = (0..places.len())
-            .map(|i| format!("((t, term{i}) eq, places{i}, 0) select"))
-            .collect();
-        // These are not in the lambda that uses them for the same reason as in `condition`.
-        let tuple = |items: Vec<String>| format!("(last, ({}))", items.join(", "));
-        let names = (0..places.len()).map(|i| format!("(term{i}, places{i})"));
-        let names = tuple(names.collect());
-        let literals = places
-            .iter()
-            .map(|(term, places)| format!("({}, {places})", value::list(value::bytes(term))));
-        let literals = tuple(literals.collect());
         for (term, expansions) in open.iter().zip(prefix) {
             let test = starts_with(term);
-            // The terms that count are the first ones, so they end with the last of those.
-            masks.push(format!(
-                "(({test}, (t, last) le) and, {}, 0) select",
-                1u64 << exact.len()
-            ));
-            // The largest frequency keeps this from being the rarest term.
-            weights.push(self.define(format!(
+            let expanded = self.define(format!(
                 "{frequency} | filter(((f, t), _) -> ((f, {field}) eq, {test}) and) \
                  | map(((f, t), n) -> (f, (t, n))) \
-                 | reduce(limit {expansions}, (_, vals) -> vals map ((v, _) -> (v, 1))) \
-                 | join({stats}, (_, ((t, n), (docs, length))) -> \
-                 ((), (t, {}, (length to_float, docs to_float) div))) \
+                 | reduce(limit {expansions}, (_, vals) -> vals map ((v, _) -> (v, 1)))"
+            ));
+            places.push(format!(
+                "({expanded} | map((_, (t, _)) -> ((), (t, {}, {}))))",
+                exact.len(),
+                terms.len()
+            ));
+            // The largest frequency keeps this from being the rarest term. The terms that count are
+            // the first ones, so they end with the last of those.
+            weights.push(self.define(format!(
+                "{expanded} | join({stats}, (_, ((t, n), (docs, length))) -> \
+                 ((), (t, {}, (length to_float, docs to_float) div, n))) \
                  | reduce((_, vals) -> let mean = vals head .0 .2 in \
                  (vals len, (({}, [] : List(int), \
-                 vals map (((_, w, _), _) -> w) fold_add, mean, \
-                 ((vals len, 1) sub enlist, vals map (((t, _, _), _) -> t)) gather head), 1)) \
+                 vals map (((_, w, _, _), _) -> w) fold_add, mean, \
+                 ((vals len, 1) sub enlist, vals map (((t, _, _, _), _) -> t)) gather head, 0, \
+                 vals map (((_, _, _, n), _) -> n) fold_add), 1)) \
                  enlist filter)",
                 idf(),
                 i64::MAX
             )));
         }
-        // Only documents with the rarest term can have the phrase.
-        let needed = places.len() + open.len();
-        let rarest = self.define(format!(
-            "({}) | reduce((_, vals) -> ((vals len, {needed}) eq, \
-             ((vals head .0 .1, vals map (((_, _, w, _, _), _) -> w) fold_add, vals head .0 .3, \
-             vals map (((_, _, _, _, last), _) -> last) flatten), 1)) enlist filter) \
-             | map((_, (t, w, mean, last)) -> (({field}, t), (w, mean, last)))",
+        // There are two ways to find the phrase. One reads all tokens of the documents with the
+        // rarest term, and the other one the positions of all terms. An occurrence costs more than a
+        // token, as its document has to be found in each list.
+        let plan = self.define(format!(
+            "({}) | reduce((_, vals) -> \
+             ((vals len, vals map (((_, _, _, _, _, needed, _), _) -> needed) fold_max) eq, \
+             let (least, t, _, mean, _, _, _) = vals head .0 in \
+             let all = vals map (((_, _, _, _, _, _, n), _) -> n) fold_add in \
+             ((t, vals map (((_, _, w, _, _, _, _), _) -> w) fold_add, mean, \
+             vals map (((_, _, _, _, last, _, _), _) -> last) flatten, \
+             ((least to_float, mean) mul, (all to_float, {OCCURRENCE_COST}) mul) gt), 1)) \
+             enlist filter)",
             weights.join(" + ")
         ));
-        let mask = nest(masks, "or", "0");
-        let last = 1u64 << (terms.len() - 1);
-        let score = format!("({}, {}) mul", saturated(), value::float(boost));
-        Ok(self.define(format!(
-            "{rarest} | join({blocks}, (_, (word, (_, entries))) -> (word, entries)) \
+        let phrase = code(&Phrase {
+            terms: terms.to_vec(),
+            open: prefix.is_some(),
+        });
+        let word = format!(
+            "({slot}, 0, 0, (w, {}) mul, {})",
+            value::float(boost),
+            damped(options.scoring)
+        );
+        let from_tokens = self.define(format!(
+            "{plan} | filter((_, (_, _, _, _, common)) -> (common, 0) eq) \
+             | map((_, (t, w, mean, last, _)) -> (({field}, t), (w, mean, last))) \
+             | join({blocks}, (_, (word, (_, entries, _))) -> (word, entries)) \
              | flatmap((word, entries) -> (word, entries) cap_list \
              map (((w, mean, last), (d, n, _)) -> (d, (w, mean, n, last)))) \
-             | join({column}, (d, ((weight, mean, n, last), ts)) -> (d, (weight, mean, n, \
-             ((0, 0), ({literals}, ts) cap_list map (({names}, t) -> {mask})) fold (((s, c), m) -> \
-             let s = (((s, 2) mul, 1) or, m) and in (s, (c, ((s, {last}) and, 0) gt) add)) .1))) \
+             | join({column}, (d, ((w, mean, n, last), ts)) -> \
+             (d, (w, mean, n, ({phrase}, last, ts) call search_phrase))) \
              | filter((_, (_, _, _, times)) -> times) \
-             | map((d, (weight, mean, n, times)) -> (d, (weight, {}, n, times))) \
-             | map((d, (weight, (base, slope), n, times)) -> {})",
-            damped(options.scoring),
-            hit(&group, slot, &score)
-        )))
+             | map((d, (w, mean, n, times)) -> (d {group}, ({word}, (d, n, times) enlist)))"
+        ));
+        let group = self.index.group_of_block();
+        let from_positions = self.define(format!(
+            "({}) | join({plan} | filter((_, (_, _, _, _, common)) -> common), \
+             (_, ((t, place, places), (_, w, mean, _, _))) -> \
+             (({field}, t), (place, places, w, mean))) \
+             | join({blocks}, (_, (term, (block, entries, spots))) -> \
+             (block {group}, (term, block, entries, spots))) \
+             | reduce((_, vals) -> let (_, places, w, mean) = vals head .0 .0 in \
+             let ds = (places, vals map ((((place, _, _, _), _, entries, spots), _) -> \
+             (place, entries, spots))) call search_adjacent in \
+             (ds len, (({word}, ds), 1)) enlist filter)",
+            places.join(" + ")
+        ));
+        Ok(format!("({from_tokens} + {from_positions})"))
     }
 
     fn combined(
@@ -859,7 +883,7 @@ impl<'a> Builder<'a> {
         };
         let damped = damped(options.scoring);
         let times = self.define(format!(
-            "{probes} | join({blocks}, (_, (weight, (block, entries))) -> (block, (weight, entries))) \
+            "{probes} | join({blocks}, (_, (weight, (block, entries, _))) -> (block, (weight, entries))) \
              | flatmap((_, (weight, entries)) -> (weight, entries) cap_list \
              map ((weight, (d, _, times)) -> (d, (weight, times to_float) mul))) \
              | reduce((_, vals) -> (vals map ((x, n) -> (x, n to_float) mul) fold_add, 1) enlist)"
@@ -1353,13 +1377,6 @@ fn nest(items: impl IntoIterator<Item = String>, op: &str, none: &str) -> String
 /// the term.
 fn idf() -> &'static str {
     "((((docs, n) sub to_float, 0.5) add, (n to_float, 0.5) add) div, 1.0) add call fln"
-}
-
-/// The score of BM25 for `times` occurrences in a field with `n` tokens, where [`damped`] made
-/// `base` and `slope`.
-fn saturated() -> &'static str {
-    "let times = times to_float in (weight, (times, (times, \
-     (base, (slope, n to_float) mul) add) add) div) mul"
 }
 
 /// How many occurrences give half of the most that a term can score, as `(base, slope)` of the

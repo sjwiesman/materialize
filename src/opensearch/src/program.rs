@@ -20,9 +20,11 @@
 //! * `frequency`: `((field, term), documents)`.
 //! * `stats`: `(field, (documents, tokens))` for the documents with any tokens. Fields without words
 //!   have as many tokens as documents, since their scores do not depend on lengths.
-//! * `blocks`: `((field, term), (block, [(document, length, occurrences)]))`. Queries work on whole
-//!   blocks, which is much faster than on single documents. The block of a
-//!   document does not depend on the term, so blocks can be scored apart from each other.
+//! * `blocks`: `((field, term), (block, [(document, length, occurrences)], [positions]))`. Queries
+//!   work on whole blocks, which is much faster than on single documents. The block of a document
+//!   does not depend on the term, so blocks can be scored apart from each other. Positions are a
+//!   list of their own, as joins only copy what a query reads. They are empty for fields that are
+//!   not [simple](crate::mapping::Text::is_simple).
 //! * `conflicts`: `(document, _id)` for each `_id` that is not unique, or that has the hash of
 //!   another. Queries fail as long as there is any, since documents would be mixed up.
 
@@ -38,7 +40,7 @@ use crate::value;
 pub const DOCS: &str = "(int, (List(int), List(int)))";
 pub const FREQUENCY: &str = "((int, List(int)), int)";
 pub const STATS: &str = "(int, (int, int))";
-pub const BLOCKS: &str = "((int, List(int)), (int, List((int, int, int))))";
+pub const BLOCKS: &str = "((int, List(int)), (int, List((int, int, int)), List(List(int))))";
 pub const CONFLICTS: &str = "(int, List(int))";
 pub const NESTED: &str = "(int, (int, int, int))";
 /// The rows of `inside` and `children`.
@@ -202,6 +204,12 @@ fn add(manifest: &mut Manifest, number: usize, index: &Index) {
             let clean = output(number, &format!("words{i}"));
             // Tokens can have zeros for the reasons in `mz_ddir_client::Values::Tokens`.
             let (words, length) = match options.overlaps {
+                // Each has its position too.
+                false if options.is_simple() => (
+                    "((0, vs len) range, vs) zip \
+                     map ((i, w) -> (((0, w) get, 0) ne, (w, i))) filter",
+                    "ws len".to_string(),
+                ),
                 false => (
                     "vs map (w -> (((0, w) get, 0) ne, w)) filter",
                     "ws len".to_string(),
@@ -217,10 +225,14 @@ fn add(manifest: &mut Manifest, number: usize, index: &Index) {
                  (d, (vs map (w -> ((0, w) get, 0) ne) fold_add, {words})));"
             ));
             let length = quantized(&length);
+            let (pair, at) = match options.is_simple() {
+                true => ("w", "same"),
+                false => ("(w, ())", "[] : List(int)"),
+            };
             line(format!(
                 "let {of} = {clean} | flatmap((d, (n, ws)) -> \
-                 ((d, {length}), ws map (w -> (w, ())) group) cap_list \
-                 map (((d, n), (w, same)) -> (({i}, w), (d, n, same len))));"
+                 ((d, {length}), ws map (w -> {pair}) group) cap_list \
+                 map (((d, n), (w, same)) -> (({i}, w), (d, n, same len, {at}))));"
             ));
             counted.push(format!(
                 "({clean} | filter((_, (_, ws)) -> ws len) | map((_, (_, ws)) -> ({i}, (1, ws len))))"
@@ -236,9 +248,13 @@ fn add(manifest: &mut Manifest, number: usize, index: &Index) {
                     kind: KeywordKind::Completion,
                     ..
                 }) => format!(
-                    "((d, vs len), vs dedup) cap_list map (((d, n), w) -> (({i}, w), (d, n, 1)))"
+                    "((d, vs len), vs dedup) cap_list \
+                     map (((d, n), w) -> (({i}, w), (d, n, 1, [] : List(int))))"
                 ),
-                _ => format!("(d, {values} dedup) cap_list map ((d, w) -> (({i}, w), (d, 1, 1)))"),
+                _ => format!(
+                    "(d, {values} dedup) cap_list \
+                     map ((d, w) -> (({i}, w), (d, 1, 1, [] : List(int))))"
+                ),
             };
             line(format!("let {of} = {own} | flatmap((d, vs) -> {entries});"));
             if field.typ != FieldType::FlatObject {
@@ -257,8 +273,9 @@ fn add(manifest: &mut Manifest, number: usize, index: &Index) {
         ));
         line(format!(
             "{} = {terms} | map((term, entry) -> ((term, entry.0 {}), entry)) \
-             | reduce((_, vals) -> (vals map ((entry, _) -> entry), 1) enlist) \
-             | map(((term, block), entries) -> (term, (block, entries)));",
+             | reduce((_, vals) -> ((vals map (((d, n, times, _), _) -> (d, n, times)), \
+             vals map (((_, _, _, at), _) -> at)), 1) enlist) \
+             | map(((term, block), (entries, spots)) -> (term, (block, entries, spots)));",
             publish("blocks"),
             index.block()
         ));

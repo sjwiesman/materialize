@@ -161,6 +161,7 @@ async fn queries_find_documents() {
         (title("match_phrase", json!("quick brown fox")), vec![1]),
         (title("match_phrase", json!("brown quick")), vec![]),
         (title("match_phrase", json!("quick quick")), vec![2]),
+        (title("match_phrase", json!("quick ".repeat(100))), vec![]),
         (title("match_phrase_prefix", json!("lazy ca")), vec![3]),
         (title("match_phrase_prefix", json!("quick b")), vec![1]),
         (
@@ -238,6 +239,66 @@ async fn queries_find_documents() {
         found.sort();
         expected.sort();
         assert_eq!(found, expected, "{query}");
+    }
+}
+
+/// Phrases of frequent terms in long texts use the positions of terms, and not the texts.
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn frequent_terms_make_phrases() {
+    let more = "one two three four five six seven eight nine ten eleven twelve thirteen";
+    let texts = [
+        format!("red blue {more} red blue red"),
+        format!("blue red {more}"),
+        format!("{more} blue x red blue"),
+        format!("red x blue {more} {more}"),
+        format!("red bluish {more} {more} red black"),
+    ];
+    let rows = (1..).zip(&texts);
+    let rows: Vec<_> = rows
+        .map(|(id, text)| (id, Some(text.as_str()), None, json!({})))
+        .collect();
+    let t = Fixture::new(&rows).await;
+    for (kind, text, expected) in [
+        ("match_phrase", "red blue", vec![1, 3]),
+        ("match_phrase", "blue red", vec![1, 2]),
+        ("match_phrase", "x blue", vec![4]),
+        ("match_phrase", "red blue red", vec![1]),
+        ("match_phrase", "red red", vec![]),
+        (
+            "match_phrase",
+            "one two three four five",
+            vec![1, 2, 3, 4, 5],
+        ),
+        ("match_phrase", "one two four", vec![]),
+        ("match_phrase_prefix", "red bl", vec![1, 3, 5]),
+        ("match_phrase_prefix", "thirteen r", vec![1, 5]),
+    ] {
+        let mut ids = t.ids(json!({kind: {"title": text}})).await;
+        ids.sort();
+        assert_eq!(ids, expected, "{kind} {text}");
+    }
+    // Two occurrences count more than one in a text that is hardly longer.
+    let ids = t.ids(json!({"match_phrase": {"title": "red blue"}})).await;
+    assert_eq!(ids, [1, 3]);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn phrases_share_programs() {
+    let t = animals().await;
+    // Queries can run as one if nothing but numbers and lists of them differ.
+    let program = |kind: &str, text: &str| {
+        let body = json!({"query": {kind: {"title": text}}});
+        let search = Search::parse(0, &t.index, body.as_object().unwrap(), 0).unwrap();
+        let mut program = search.compile(None).unwrap().query.program;
+        program.retain(|c| !(c.is_ascii_digit() || ", ".contains(c)));
+        program
+    };
+    for kind in ["match_phrase", "match_phrase_prefix"] {
+        let two = program(kind, "quick fox");
+        assert_eq!(two, program(kind, "quick quick"));
+        assert_eq!(two, program(kind, "the quick brown fox"));
     }
 }
 

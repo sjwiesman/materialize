@@ -16,6 +16,8 @@
 //! |---|---|---|
 //! | `search_term` | code, term | how well the term matches, where 0 is not at all |
 //! | `search_positions` | code, mean length, tokens | the score of the tokens, or 0 |
+//! | `search_phrase` | code, last term, tokens | how often the phrase is in the tokens |
+//! | `search_adjacent` | number of places, lists of a place, documents and positions | the documents with the phrase |
 //! | `search_number` | code, score, longs, doubles, texts | a number, or NaN if that fails |
 //! | `search_texts` | code, score, longs, doubles, texts | texts |
 //! | `search_digest` | code, sorted values with counts | numbers |
@@ -25,7 +27,8 @@ use std::sync::{Arc, Once};
 
 use corgi::{Field, Handle, Heap, HostKernel, Shape};
 use mz_search_functions::evaluate::{self, Hits};
-use mz_search_functions::{compute, digest, pattern, positions};
+use mz_search_functions::phrase::Spots;
+use mz_search_functions::{compute, digest, pattern, phrase, positions};
 
 struct Function {
     name: &'static str,
@@ -72,14 +75,14 @@ pub fn register() {
     });
 }
 
-fn functions() -> [Function; 6] {
+fn functions() -> [Function; 8] {
     let list = |shape| Shape::List(Box::new(shape));
     let text = || list(Shape::Int);
+    let entry = || Shape::Prod(vec![Shape::Int, Shape::Int, Shape::Int]);
     let hits = || {
         let damping = Shape::Prod(vec![Shape::Float, Shape::Float]);
         let word = vec![Shape::Int, Shape::Int, Shape::Int, Shape::Float, damping];
-        let entry = vec![Shape::Int, Shape::Int, Shape::Int];
-        Shape::Prod(vec![Shape::Prod(word), list(Shape::Prod(entry))])
+        Shape::Prod(vec![Shape::Prod(word), list(entry())])
     };
     let values = || {
         vec![
@@ -117,6 +120,67 @@ fn functions() -> [Function; 6] {
                     })
                 });
                 heap.f64(results.collect())
+            },
+        },
+        Function {
+            name: "search_phrase",
+            input: Shape::Prod(vec![text(), text(), list(text())]),
+            output: Shape::Int,
+            eval: |heap, args, rows| {
+                let [codes, lasts] = [0, 1].map(|i| Texts::new(args[i]));
+                let lists = Lists::new(args[2]);
+                let terms = Texts::new(lists.inner);
+                let mut tokens = vec![];
+                let results = (0..rows).map(|i| {
+                    tokens.clear();
+                    tokens.extend(lists.range(i).map(|j| terms.get(j)));
+                    let times = contained(0, || {
+                        phrase::occurrences(codes.get(i), lasts.get(i), &tokens)
+                    });
+                    i64::try_from(times).expect("fits")
+                });
+                heap.i64(results.collect())
+            },
+        },
+        Function {
+            name: "search_adjacent",
+            input: Shape::Prod(vec![
+                Shape::Int,
+                list(Shape::Prod(vec![
+                    Shape::Int,
+                    list(entry()),
+                    list(list(Shape::Int)),
+                ])),
+            ]),
+            output: list(entry()),
+            eval: |heap, args, rows| {
+                let (places, groups) = (args[0].ints(), Lists::new(args[1]));
+                let own = field(groups.inner, 0).ints();
+                let [entries, spots] = [1, 2].map(|i| Lists::new(field(groups.inner, i)));
+                let positions = Lists::new(spots.inner);
+                let numbers = positions.inner.ints();
+                let [documents, tokens] = [0, 1].map(|i| field(entries.inner, i).ints());
+                let columns = Spots {
+                    documents: &documents,
+                    tokens: &tokens,
+                    ends: &positions.ends,
+                    positions: &numbers,
+                };
+                let size = |x: i64| usize::try_from(x).unwrap_or(usize::MAX);
+                let (mut all, mut ends) = (vec![], Vec::with_capacity(rows));
+                for i in 0..rows {
+                    let lists = groups.range(i).map(|j| (size(own[j]), entries.range(j)));
+                    let lists: Vec<_> = lists.collect();
+                    all.extend(contained(vec![], || {
+                        phrase::adjacent(size(places[i]), &lists, &columns)
+                    }));
+                    ends.push(all.len());
+                }
+                let columns: [fn(&(i64, i64, i64)) -> i64; 3] = [|x| x.0, |x| x.1, |x| x.2];
+                let columns = columns.map(|of| heap.i64(all.iter().map(of).collect()));
+                let found = heap.prod(columns);
+                heap.list_from_ends(ends, found)
+                    .expect("ends do not descend")
             },
         },
         Function {

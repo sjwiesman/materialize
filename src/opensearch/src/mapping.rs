@@ -106,6 +106,14 @@ pub struct Text {
     pub overlaps: bool,
 }
 
+impl Text {
+    /// Whether the documents have exactly one token at each position, and a gap between values, so
+    /// that the terms of a phrase come right after each other.
+    pub fn is_simple(&self) -> bool {
+        self.positions && !self.overlaps && self.gap > 0
+    }
+}
+
 impl FieldType {
     pub fn normalizer(&self) -> Option<&Analyzer> {
         match self {
