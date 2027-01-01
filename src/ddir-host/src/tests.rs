@@ -15,9 +15,9 @@ use differential_dataflow::consolidation::consolidate_updates;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
-use mz_ddir_client::Header;
 use mz_ddir_client::wire::{write_byte_list, write_events, write_int};
 use mz_ddir_client::{Answer, Cut, Lookup, Query};
+use mz_ddir_client::{Header, MAX_ID_BYTES};
 use mz_ore::metrics::MetricsRegistry;
 use mz_persist_client::Diagnostics;
 use mz_persist_client::PersistLocation;
@@ -2024,6 +2024,14 @@ async fn undeclared_collections_are_streams() {
         wrong.await.map(drop),
         Err(HostError::InvalidRead(_))
     ));
+
+    writer.append(vec![], None).await.unwrap();
+    let all = follow(&reader, changes::Side::Inputs, &["bids"], None);
+    let mut all = all.await.unwrap();
+    let cut = all.next().await.unwrap().unwrap();
+    assert_eq!(cut.upper, None);
+    assert!(!keys(&cut).is_empty());
+    assert!(all.next().await.is_none());
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -2043,7 +2051,7 @@ async fn events_are_decoded_on_several_threads() {
     config.lookups.insert("kept".into());
     config.outputs = BTreeMap::from([("words".into(), words.clone())]);
     config.workers = 3.try_into().unwrap();
-    let mut host = Host::start(&client, config).await.unwrap();
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
     let event = |input: &str, key: String, val: &str| Event {
         at: None,
         input: input.into(),
@@ -2088,6 +2096,17 @@ async fn events_are_decoded_on_several_threads() {
         .collect();
     expected.sort();
     assert_eq!(rows, expected);
+
+    // Equal rows at consecutive times cancel in the log, but a restarted host needs each of them.
+    let mut host = Host::start(&client, config.clone()).await.unwrap();
+    assert_eq!(host.outstanding(), 0);
+    host.crash = Some(Crash::Behind(0));
+    for at in 2..102 {
+        host.commit(vec![word(1)], at).await.unwrap();
+    }
+    drop(host);
+    let host = Host::start(&client, config).await.unwrap();
+    assert!(host.outstanding() > 100 * crate::receive::EVENT_BYTES);
 }
 
 #[mz_ore::test]
@@ -2437,6 +2456,11 @@ async fn an_incomplete_commit_leaves_nothing() {
                 .is_err()
         );
     }
+    let named = Header {
+        id: "x".repeat(MAX_ID_BYTES + 1),
+        ..header.clone()
+    };
+    assert!(received(&host, &message(&named, &[]), 1_000).await.is_err());
     // Names take more memory than their bytes, and these are as short as they can be.
     let names = [&uint(1_000_000)[..], &vec![0; 1_000_000], &[0]].concat();
     let len = u32::try_from(names.len()).unwrap().to_le_bytes();

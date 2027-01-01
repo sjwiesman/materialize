@@ -16,7 +16,7 @@ use anyhow::{anyhow, ensure};
 use futures::future::join_all;
 use futures::{Stream, StreamExt};
 use mz_ddir_client::wire::{Events, Totals};
-use mz_ddir_client::{Bytes, Header, MAX_TIME};
+use mz_ddir_client::{Bytes, Header, MAX_ID_BYTES, MAX_TIME};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::HostError;
@@ -104,6 +104,11 @@ pub async fn receive(
     let header = Header::from_binary(&header).map_err(malformed)?;
     if header.at > MAX_TIME {
         return Err(malformed(anyhow!("{} is too late", header.at)));
+    }
+    if header.id.len().max(header.after_id.len()) > MAX_ID_BYTES {
+        return Err(malformed(anyhow!(
+            "an id has more than {MAX_ID_BYTES} bytes"
+        )));
     }
 
     let Some(after) = header.after else {
