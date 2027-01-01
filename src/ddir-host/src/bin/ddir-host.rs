@@ -733,7 +733,8 @@ const PREDECESSOR: Duration = Duration::from_secs(60);
 struct Holds(BTreeMap<String, (u64, Instant)>);
 
 impl Holds {
-    fn check(&self, host: &Host, holder: &str, at: u64) -> Result<(), Failure> {
+    fn check(&mut self, host: &Host, holder: &str, at: u64) -> Result<(), Failure> {
+        self.expire();
         if at < host.floor() {
             return Err(failure(HostError::TooOld(host.floor())));
         }
@@ -752,9 +753,13 @@ impl Holds {
         self.0.insert(holder, (at, Instant::now() + HOLD_DURATION));
     }
 
-    fn least(&mut self) -> Option<u64> {
+    fn expire(&mut self) {
         let now = Instant::now();
         self.0.retain(|_, (_, expiry)| now < *expiry);
+    }
+
+    fn least(&mut self) -> Option<u64> {
+        self.expire();
         self.0.values().map(|(at, _)| *at).min()
     }
 }

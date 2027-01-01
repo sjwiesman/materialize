@@ -228,6 +228,8 @@ pub struct Committed {
 /// The latest time of a commit. The engine's times are signed, and one must follow it.
 pub const MAX_TIME: u64 = i64::MAX.cast_unsigned() - 1;
 
+pub const MAX_ID_BYTES: usize = 256;
+
 /// What a commit has besides its events.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Header {
@@ -240,7 +242,7 @@ pub struct Header {
     /// Commits only if the last commit has this id, unless this is empty.
     pub after_id: String,
     /// Tells this commit from any other, so it must be new for each attempt. [`Status::Running`] shows
-    /// it. May be empty.
+    /// it. May be empty, and has at most [`MAX_ID_BYTES`].
     pub id: String,
     /// Whether to respond only once the program's outputs durably reflect the events.
     pub wait: bool,

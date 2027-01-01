@@ -138,10 +138,10 @@ pub enum HostError {
     /// A read needs a time that the outputs have not reached.
     #[error("the outputs have not reached that time")]
     TooNew,
-    /// The events of a commit, or of all at the moment, take more memory than there is for them.
-    #[error("the events take too much memory{}", if *.alone { "" } else { " at the moment" })]
+    /// A request, or all at the moment, take more memory than there is for them.
+    #[error("the request takes too much memory{}", if *.alone { "" } else { " at the moment" })]
     Memory {
-        /// Whether there is never enough for this commit.
+        /// Whether there is never enough for this one.
         alone: bool,
     },
     /// The rest of a commit has not come for long.
@@ -275,6 +275,9 @@ impl Log {
         Ok((updates, appended))
     }
 }
+
+/// How much memory the answer to some lookups can take, roughly. Many of them can find the same rows.
+const MAX_FOUND_BYTES: usize = 1 << 30;
 
 /// The row of the log for the last commit, which has the name of the manifest and another key.
 fn commit_row(Committed { at, id }: &Committed) -> EncodedRow {
@@ -426,10 +429,8 @@ impl Host {
 
         let appender = shard::appender(client, &log).await?;
         let (updates, last) = read_log(client, &log, begin, appender.upper()).await?;
-        let late = updates.iter().filter(|(_, update)| update.time > start);
-        let outstanding = late
-            .map(|(_, Update { row, .. })| EVENT_BYTES + row.key.len() + row.val.len())
-            .sum();
+        let bytes = |row: &EncodedRow| EVENT_BYTES + row.key.len() + row.val.len();
+        let mut outstanding = 0;
         for label in config.events.keys() {
             if !appends.contains_key(label) {
                 pending.insert(label.clone(), Feed::default());
@@ -448,6 +449,9 @@ impl Host {
             if retention == Some(&Retention::Append) {
                 appended.entry(input).or_default().push(update);
                 continue;
+            }
+            if update.time > start {
+                outstanding += bytes(&update.row);
             }
             pending
                 .get_mut(&input)
@@ -471,6 +475,8 @@ impl Host {
             let mut updates = pulsed(updates, appender.upper());
             // Followers of the live results expect everything from `first` on.
             updates.retain(|(_, time, _)| *time >= first);
+            // The log can have fewer rows than these, since equal ones cancel.
+            outstanding += updates.iter().map(|(row, _, _)| bytes(row)).sum::<usize>();
             let codec = &appends[&label];
             let packed = in_parallel(&updates, threads, |(row, time, diff)| {
                 Ok((codec.decode(row)?, *time, *diff))
@@ -887,7 +893,8 @@ impl Host {
         Ok(())
     }
 
-    /// The rows that each lookup finds. The outputs must have reached their times.
+    /// The rows that each lookup finds. The outputs must have reached their times. Fails with
+    /// [`HostError::Memory`] if that is too much for one answer.
     pub fn lookup(&self, lookups: &[Lookup]) -> Result<Vec<Vec<Found>>, HostError> {
         let find = |Lookup { output, key, at }: &Lookup| {
             let (shape, index) = self.lookups.get(output).ok_or_else(|| {
@@ -904,7 +911,19 @@ impl Host {
             }
             Ok(index.get(key, *at))
         };
-        lookups.iter().map(find).collect()
+        let mut bytes = 0;
+        let found = lookups.iter().map(|lookup| {
+            let found = find(lookup)?;
+            bytes += found
+                .iter()
+                .map(|f| EVENT_BYTES + f.val.len())
+                .sum::<usize>();
+            if bytes > MAX_FOUND_BYTES {
+                return Err(HostError::Memory { alone: true });
+            }
+            Ok(found)
+        });
+        found.collect()
     }
 
     pub fn asker(&self) -> Asker {

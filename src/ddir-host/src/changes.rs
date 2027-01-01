@@ -14,10 +14,11 @@ use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::anyhow;
-use futures::future::join_all;
+use anyhow::{Context, anyhow};
+use futures::future::{join_all, select_all};
 use futures::stream::{self, BoxStream};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use itertools::Itertools;
 use mz_ddir_client::wire::{self, ChangeRef, write_cut};
 use mz_ddir_client::{Bytes, Collection, Event, Kept, Manifest, Retention};
 use mz_persist_client::PersistClient;
@@ -278,12 +279,11 @@ impl Reader {
         };
 
         let mut batches = vec![];
-        for (i, (_, (collection, _))) in collections.iter().enumerate() {
-            let batch = shard::follow(&self.client, collection, start, contents).await?;
-            batches.push(batch.map(move |batch| (i, batch)));
+        for (_, (collection, _)) in collections.iter() {
+            batches.push(shard::follow(&self.client, collection, start, contents).await?);
         }
         let sent = from.unwrap_or(0);
-        let cuts = cuts(collections.len(), sent, stream::select_all(batches));
+        let cuts = cuts(sent, batches);
         Ok((start, cuts.boxed()))
     }
 
@@ -373,25 +373,29 @@ impl Reader {
 
 /// Lines the collections up by time, after everything before `sent`.
 fn cuts(
-    collections: usize,
     sent: u64,
-    batches: impl StreamExt<Item = (usize, shard::Updates)> + Send + Unpin + 'static,
+    batches: Vec<BoxStream<'static, shard::Updates>>,
 ) -> impl StreamExt<Item = Result<Raw, HostError>> + Send {
-    struct State<S> {
-        batches: S,
+    struct State {
+        batches: Vec<BoxStream<'static, shard::Updates>>,
         uppers: Vec<Upper>,
         pending: Vec<Changes>,
         sent: Upper,
     }
     let state = State {
-        batches,
-        uppers: vec![Some(sent); collections],
-        pending: vec![vec![]; collections],
+        uppers: vec![Some(sent); batches.len()],
+        pending: vec![vec![]; batches.len()],
         sent: Some(sent),
+        batches,
     };
     stream::try_unfold(state, |mut state| async move {
-        while let Some((i, batch)) = state.batches.next().await {
-            let (rows, upper) = batch?;
+        while state.sent.is_some() {
+            // Only these hold the others back, whose next rows would pile up here.
+            let last = state.batches.iter_mut().zip_eq(&state.uppers).enumerate();
+            let last = last.filter(|(_, (_, upper))| **upper == state.sent);
+            let last = last.map(|(i, (batches, _))| batches.next().map(move |batch| (i, batch)));
+            let ((i, batch), _, _) = select_all(last).await;
+            let (rows, upper) = batch.context("a collection ended before its last time")??;
             state.pending[i].extend(rows);
             state.uppers[i] = upper;
             let upper = meet(state.uppers.iter().copied());
@@ -599,4 +603,31 @@ async fn on_threads<T: Send + 'static>(
     }
     let work = work.into_iter();
     join_all(work.map(|work| mz_ore::task::spawn_blocking(|| "ddir-host-encode", work))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    #[mz_ore::test(tokio::test)]
+    async fn nothing_piles_up_behind_a_stalled_collection() {
+        let read = Arc::new(AtomicU64::new(0));
+        let fast = stream::iter(1..).map({
+            let read = Arc::clone(&read);
+            move |time| {
+                read.store(time, Ordering::SeqCst);
+                Ok((vec![(Row::default(), time, 1)], Some(time + 1)))
+            }
+        });
+        let slow = stream::iter([Ok((vec![], Some(4)))]).chain(stream::pending());
+        let mut cuts = Box::pin(cuts(0, vec![fast.boxed(), slow.boxed()]));
+        let mut uppers = vec![];
+        while let Some(cut) = cuts.next().now_or_never() {
+            uppers.push(cut.unwrap().unwrap().upper);
+        }
+        assert_eq!(uppers, [Some(2), Some(3), Some(4)]);
+        assert_eq!(read.load(Ordering::SeqCst), 4);
+    }
 }

@@ -149,6 +149,10 @@ pub async fn follow(
         }
         _ => None,
     };
+    if start == u64::MAX {
+        // Only a finished collection has reached this, and nothing can follow.
+        return Ok(stream::iter(first).boxed());
+    }
     let listen = reader
         .listen(Antichain::from_elem(as_of))
         .await
