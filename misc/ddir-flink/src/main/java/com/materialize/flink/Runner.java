@@ -90,15 +90,17 @@ public final class Runner implements PipelineExecutorFactory {
     if (i == args.length) throw new IllegalArgumentException("Expected job main class");
     var plan = capture(args[i], Arrays.copyOfRange(args, i + 1, args.length));
     var options = new Worker.Options(schema, job, existing, allowRemoved, cacheMb);
-    var host =
-        new HttpHost(System.getenv("MZ_DDIR_RUNTIME_URL"), System.getenv("MZ_DDIR_RUNTIME_TOKEN"));
-    while (true) {
-      try {
-        Worker.run(plan, options, host);
-        return;
-      } catch (HttpHost.Retry e) {
-        System.err.println("Recovering from " + e.getCause());
-        Thread.sleep(1000);
+    try (var host =
+        new HttpHost(
+            System.getenv("MZ_DDIR_RUNTIME_URL"), System.getenv("MZ_DDIR_RUNTIME_TOKEN"))) {
+      while (true) {
+        try {
+          Worker.run(plan, options, host);
+          return;
+        } catch (HttpHost.Retry e) {
+          System.err.println("Recovering from " + e.getCause());
+          Thread.sleep(1000);
+        }
       }
     }
   }

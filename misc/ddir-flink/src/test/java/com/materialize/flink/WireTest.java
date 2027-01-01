@@ -27,6 +27,47 @@ public class WireTest {
   }
 
   @Test
+  public void wideKeysSplitAtTheQueryBodyLimit() {
+    var batches = new ArrayList<Integer>();
+    var host =
+        new FakeHost() {
+          public List<Queries.Row> query(Query q) {
+            assertEquals(42, q.at());
+            assertTrue(q.keys().size() * 65536L < (64 << 20));
+            batches.add(q.keys().size());
+            return List.of();
+          }
+        };
+    try (var queries = new Queries(host, 42)) {
+      queries.read(Queries.PREFETCH, Collections.nCopies(1024, new Bytes(new byte[65536])));
+    }
+    assertEquals(2, batches.size());
+    assertEquals(1024, batches.stream().mapToInt(Integer::intValue).sum());
+  }
+
+  @Test
+  public void manySinksSplitAtTheFrameNameLimit() throws Exception {
+    var events = new ArrayList<Host.Event>();
+    for (int i = 0; i < 4097; i++)
+      events.add(new Host.Event("sink" + i, Bytes.EMPTY, Wire.UNIT, 1, 1));
+    var body =
+        new CommitBody(
+            new Host.Position(0, ""),
+            new Host.Position(1, "next"),
+            "worker",
+            List.of(
+                java.util.concurrent.CompletableFuture.completedFuture(
+                    CommitBody.encode(0, 1, events))));
+    var it = body.iterator();
+    it.next();
+    assertEquals(4096, FakeHost.message(it.next()).count());
+    assertEquals(1, FakeHost.message(it.next()).count());
+    var host = new FakeHost();
+    host.commit(body);
+    assertEquals(events, host.output);
+  }
+
+  @Test
   public void primitives() {
     var out = new Wire(1);
     out.integer(Long.MIN_VALUE);
@@ -226,7 +267,7 @@ public class WireTest {
 
   @Test
   public void headerPrecedesEncodingAndEventTimesAreChecked() {
-    var pending = new java.util.concurrent.CompletableFuture<CommitBody.Frame>();
+    var pending = new java.util.concurrent.CompletableFuture<List<CommitBody.Frame>>();
     var body =
         new CommitBody(
             new Host.Position(42, "a"), new Host.Position(45, "b"), "h", List.of(pending));

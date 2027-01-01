@@ -17,7 +17,7 @@ record CommitBody(
     Host.Position after,
     Host.Position attempt,
     String holder,
-    List<CompletableFuture<Frame>> frames)
+    List<CompletableFuture<List<Frame>>> frames)
     implements Iterable<byte[]> {
   record Frame(byte[] message, int events) {}
 
@@ -37,9 +37,27 @@ record CommitBody(
     return out.message();
   }
 
-  static Frame encode(long after, long at, List<Host.Event> events) {
+  private static final int MAX_NAMES = 4096;
+
+  static List<Frame> encode(long after, long at, List<Host.Event> events) {
+    var frames = new ArrayList<Frame>();
     var names = new LinkedHashMap<String, Integer>();
-    for (var e : events) names.putIfAbsent(e.input(), names.size());
+    int start = 0;
+    for (int i = 0; i < events.size(); i++) {
+      String name = events.get(i).input();
+      if (names.size() == MAX_NAMES && !names.containsKey(name)) {
+        frames.add(encode(after, at, events.subList(start, i), names));
+        start = i;
+        names.clear();
+      }
+      names.putIfAbsent(name, names.size());
+    }
+    frames.add(encode(after, at, events.subList(start, events.size()), names));
+    return frames;
+  }
+
+  private static Frame encode(
+      long after, long at, List<Host.Event> events, Map<String, Integer> names) {
     var out = new Wire(Math.max(256, Math.multiplyExact(16, events.size())));
     out.uint(names.size());
     names.keySet().forEach(out::text);
@@ -58,19 +76,29 @@ record CommitBody(
 
   public Iterator<byte[]> iterator() {
     return new Iterator<>() {
-      int index = -1;
+      final Iterator<CompletableFuture<List<Frame>>> lanes = frames.iterator();
+      Iterator<Frame> current = Collections.emptyIterator();
+      boolean started, finished;
+      int sent;
       long count;
 
       public boolean hasNext() {
-        return index <= frames.size();
+        return !finished;
       }
 
       public byte[] next() {
-        if (!hasNext()) throw new NoSuchElementException();
-        int i = index++;
-        if (i < 0) return header();
-        if (i == frames.size()) return buffer(16).putInt(0).putInt(i).putLong(count).array();
-        Frame frame = frames.get(i).join();
+        if (finished) throw new NoSuchElementException();
+        if (!started) {
+          started = true;
+          return header();
+        }
+        while (!current.hasNext() && lanes.hasNext()) current = lanes.next().join().iterator();
+        if (!current.hasNext()) {
+          finished = true;
+          return buffer(16).putInt(0).putInt(sent).putLong(count).array();
+        }
+        Frame frame = current.next();
+        sent++;
         count = Math.addExact(count, frame.events);
         return frame.message;
       }

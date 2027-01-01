@@ -53,8 +53,10 @@ public class HttpHostTest {
                           .getBytes(UTF_8);
                   case "/changes" -> HexFormat.of().parseHex("03000000012a0003000000012a00");
                   case "/status" ->
-                      "{\"running\":{\"upper\":40,\"committed\":{\"at\":41,\"id\":\"prev\"}}}"
-                          .getBytes(UTF_8);
+                      code.get() == 202
+                          ? "{}".getBytes(UTF_8)
+                          : "{\"running\":{\"upper\":40,\"committed\":{\"at\":41,\"id\":\"prev\"}}}"
+                              .getBytes(UTF_8);
                   default -> "{\"committed\":42}".getBytes(UTF_8);
                 };
             exchange.sendResponseHeaders(code.get(), result.length);
@@ -63,9 +65,8 @@ public class HttpHostTest {
         });
     server.start();
     var executor = Executors.newSingleThreadExecutor();
-    var frame = new CompletableFuture<CommitBody.Frame>();
-    try {
-      var host = new HttpHost("http://127.0.0.1:" + server.getAddress().getPort(), "test");
+    var frame = new CompletableFuture<List<CommitBody.Frame>>();
+    try (var host = new HttpHost("http://127.0.0.1:" + server.getAddress().getPort(), "test")) {
       var after = host.status();
       assertEquals(new Host.Position(41, "prev"), after);
       assertEquals("GET /status", requests.remove());
@@ -110,6 +111,15 @@ public class HttpHostTest {
       in.end();
       assertArrayEquals(
           HexFormat.of().parseHex("02000000000000000000010000000000000000000000"), bytes.remove());
+      code.set(202);
+      var pending = executor.submit(host::status);
+      try {
+        var failure =
+            assertThrows(ExecutionException.class, () -> pending.get(2, TimeUnit.SECONDS));
+        assertTrue(failure.getCause() instanceof HttpHost.Retry);
+      } finally {
+        pending.cancel(true);
+      }
       for (int status : List.of(409, 429, 413, 422)) {
         code.set(status);
         if (status == 409 || status == 429)

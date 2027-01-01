@@ -179,7 +179,7 @@ final class Lane implements AutoCloseable {
     timed = events.size();
   }
 
-  CompletableFuture<CommitBody.Frame> submit(long after, long at) {
+  CompletableFuture<List<CommitBody.Frame>> submit(long after, long at) {
     var batch = events;
     events = new ArrayList<>();
     timed = 0;
@@ -203,11 +203,9 @@ final class Lane implements AutoCloseable {
   }
 
   public void close() throws Exception {
-    try {
-      for (var stage : stages.values()) stage.close();
-    } finally {
-      cache.queries.close();
-      for (var task : tasks) task.cleanUp(null);
-    }
+    var resources = new ArrayList<AutoCloseable>(stages.values());
+    resources.add(cache.queries);
+    for (var task : tasks) resources.add(() -> task.cleanUp(null));
+    org.apache.flink.util.IOUtils.closeAll(resources);
   }
 }

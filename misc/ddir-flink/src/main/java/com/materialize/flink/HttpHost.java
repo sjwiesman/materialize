@@ -20,7 +20,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.*;
 
-final class HttpHost implements Host {
+final class HttpHost implements Host, AutoCloseable {
   static final class Retry extends IOException {
     Retry(IOException cause) {
       super(cause);
@@ -38,6 +38,11 @@ final class HttpHost implements Host {
   HttpHost(String url, String token) {
     this.url = Objects.requireNonNull(url, "MZ_DDIR_RUNTIME_URL").replaceFirst("/$", "");
     this.token = Objects.requireNonNull(token, "MZ_DDIR_RUNTIME_TOKEN");
+  }
+
+  public void close() throws Exception {
+    // HttpClient implements AutoCloseable on the container's JDK (21 and later).
+    if (client instanceof AutoCloseable resource) resource.close();
   }
 
   private HttpRequest.Builder request(String path) {
@@ -120,19 +125,29 @@ final class HttpHost implements Host {
   }
 
   public Position status() throws Exception {
-    while (true) {
-      var running = responseTree(call("GET", "/status", null)).path("running");
-      var upper = running.path("upper");
-      if (upper.isNull()) throw new IllegalStateException("Host finished");
-      if (upper.isIntegralNumber() && upper.longValue() > 0) {
-        var last = running.required("committed");
-        if (last.isNull()) return new Position(upper.longValue() - 1, "");
-        if (!last.path("at").isIntegralNumber() || !last.path("id").isTextual())
-          throw new IllegalStateException("Invalid commit position");
-        return new Position(last.get("at").longValue(), last.get("id").textValue());
-      }
-      Thread.sleep(200);
+    // Bound the entire response, including a host that stops after sending headers.
+    var pending =
+        client.sendAsync(
+            request("/status").GET().build(), HttpResponse.BodyHandlers.ofString(UTF_8));
+    HttpResponse<String> response;
+    try {
+      response = pending.get(10, TimeUnit.SECONDS);
+    } catch (ExecutionException | TimeoutException e) {
+      throw new Retry(new IOException("Unable to determine commit position", e));
+    } finally {
+      pending.cancel(true);
     }
+    check(response.statusCode(), response.body());
+    var running = responseTree(response.body()).path("running");
+    var upper = running.path("upper");
+    if (upper.isNull()) throw new IllegalStateException("Host finished");
+    if (!upper.isIntegralNumber() || upper.longValue() <= 0)
+      throw new Retry(new IOException("Host not ready"));
+    var last = running.required("committed");
+    if (last.isNull()) return new Position(upper.longValue() - 1, "");
+    if (!last.path("at").isIntegralNumber() || !last.path("id").isTextual())
+      throw new IllegalStateException("Invalid commit position");
+    return new Position(last.get("at").longValue(), last.get("id").textValue());
   }
 
   public void hold(long at, String holder) throws Exception {
@@ -326,7 +341,11 @@ final class HttpHost implements Host {
 
       public void close() throws IOException {
         readerThread.shutdownNow();
-        response.body().close();
+        try {
+          response.body().close();
+        } finally {
+          org.apache.flink.util.ExecutorUtils.gracefulShutdown(5, TimeUnit.SECONDS, readerThread);
+        }
       }
     };
   }

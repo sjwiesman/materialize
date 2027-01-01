@@ -149,6 +149,7 @@ final class Queries implements AutoCloseable {
 
   public void close() {
     readers.shutdownNow();
+    org.apache.flink.util.ExecutorUtils.gracefulShutdown(5, TimeUnit.SECONDS, readers);
   }
 
   CompletableFuture<List<Row>> prefetch(List<Key> keys) {
@@ -207,6 +208,8 @@ final class Queries implements AutoCloseable {
     return read(program, keys, at);
   }
 
+  private static final int QUERY_BYTES = 64 << 20;
+
   private List<Row> read(String program, List<Bytes> keys, long at) {
     String index =
         switch (program) {
@@ -215,9 +218,27 @@ final class Queries implements AutoCloseable {
           case ENTRY -> "flink_entry";
           default -> "flink_state";
         };
-    var query = new Host.Query(program, index, keys, at);
     try {
-      return host.query(query);
+      // The fixed ASCII programs and index names leave at most 64 bytes of framing.
+      // Each key adds a length (up to five bytes) and a length-prefixed unit.
+      int budget = QUERY_BYTES - program.length() - index.length() - 64;
+      int start = 0, remaining = budget;
+      List<Row> rows = null;
+      for (int i = 0; i < keys.size(); i++) {
+        int size = Math.addExact(keys.get(i).data.length, 7);
+        if (size > budget) throw new IllegalArgumentException("Query key exceeds host body limit");
+        if (size > remaining) {
+          if (rows == null) rows = new ArrayList<>();
+          rows.addAll(host.query(new Host.Query(program, index, keys.subList(start, i), at)));
+          start = i;
+          remaining = budget;
+        }
+        remaining -= size;
+      }
+      var tail = host.query(new Host.Query(program, index, keys.subList(start, keys.size()), at));
+      if (rows == null) return tail;
+      rows.addAll(tail);
+      return rows;
     } catch (Exception e) {
       if (failure == null) failure = e;
       throw new IllegalStateException("Reading " + index + " at " + at, e);

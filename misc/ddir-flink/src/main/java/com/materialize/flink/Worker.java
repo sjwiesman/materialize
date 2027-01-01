@@ -13,6 +13,8 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
 import org.apache.flink.types.*;
+import org.apache.flink.util.ExecutorUtils;
+import org.apache.flink.util.IOUtils;
 
 final class Worker implements AutoCloseable {
   static final long DEFAULT_CACHE_MB = 256;
@@ -92,7 +94,6 @@ final class Worker implements AutoCloseable {
         throw new IllegalStateException("State for removed operator " + key.uid());
     Progress saved = Progress.read(state.get("", options.job), last.at());
     boolean parts = resume ? saved.partial() : options.existing;
-    Long from = parts ? null : Math.incrementExact(resume ? saved.input() : host.now());
     for (int i = 0; i < plan.width; i++)
       lanes.add(
           new Lane(
@@ -105,6 +106,13 @@ final class Worker implements AutoCloseable {
     var links = wire();
     each(l -> l.open(state, resume ? Optional.of(last.at()) : Optional.empty()));
     links.forEach(Runnable::run);
+    if (!parts && !resume) {
+      long start = Math.max(host.now(), Math.incrementExact(last.at()));
+      step(Progress.complete(start));
+      submit(start);
+      acknowledge();
+    }
+    Long from = parts ? null : Math.incrementExact(resume ? saved.input() : last.at());
     var current = Host.Layout.of(plan.frames, plan.sources.values());
     layout = parts && resume ? new Host.Layout(saved.offsets().length, saved.by()) : current;
     try (var cursor =
@@ -169,15 +177,22 @@ final class Worker implements AutoCloseable {
                 return null;
               }));
     // A failed snapshot must still wait for other threads to finish using their spill files.
-    Exception failure = null;
+    Throwable failure = null;
     for (var job : jobs) {
-      try {
-        result(job);
-      } catch (Exception e) {
-        if (failure == null) failure = e;
+      while (true) {
+        try {
+          job.get();
+          break;
+        } catch (InterruptedException e) {
+          if (failure == null) failure = e;
+        } catch (ExecutionException e) {
+          if (failure == null) failure = e.getCause();
+          break;
+        }
       }
     }
-    if (failure != null) throw failure;
+    if (failure instanceof Exception e) throw e;
+    if (failure instanceof Error e) throw e;
   }
 
   private List<Host.Cut> read(Host.Cursor cursor) throws Exception {
@@ -202,12 +217,15 @@ final class Worker implements AutoCloseable {
     return cuts;
   }
 
+  private Lane sourceLane(int frame, String name) {
+    var node = plan.graph.getStreamNode(plan.inputs.get(name));
+    return lanes.get(frame % node.getParallelism());
+  }
+
   private void distribute(List<Host.Cut> cuts) {
     for (int i = 0; i < cuts.size(); i++) {
       for (var changes : cuts.get(i).changes().entrySet()) {
-        var node = plan.graph.getStreamNode(plan.inputs.get(changes.getKey()));
-        var lane = lanes.get(i % node.getParallelism());
-        lane.pending.addAll(changes.getValue());
+        sourceLane(i, changes.getKey()).pending.addAll(changes.getValue());
       }
     }
   }
@@ -258,34 +276,15 @@ final class Worker implements AutoCloseable {
         throw new IllegalStateException("Snapshot beyond retention margin");
       if (commit <= last.at() && total > size)
         throw new HttpHost.Retry(new IOException("Waiting for a snapshot after installation"));
+      boolean merge =
+          plan.sources.keySet().stream()
+              .anyMatch(id -> plan.graph.getStreamNode(id).getParallelism() < runs.size());
       do {
-        long remaining = Math.min(size, total - done);
-        long[] counts = new long[runs.size()];
-        while (remaining > 0) {
-          int active = 0;
-          for (int i = 0; i < counts.length; i++) if (offsets[i] < runs.get(i).total) active++;
-          long quota = Math.max(1, remaining / active);
-          for (int i = 0; i < counts.length && remaining > 0; i++) {
-            long n = Math.min(Math.min(quota, remaining), runs.get(i).total - offsets[i]);
-            counts[i] += n;
-            remaining -= n;
-            offsets[i] += n;
-            done += n;
-          }
-        }
-        var batch = new Host.Cut[runs.size()];
-        each(
-            l -> {
-              for (int i = l.index; i < runs.size(); i += lanes.size()) {
-                Map<String, List<Input>> parts = new LinkedHashMap<>();
-                for (var row : runs.get(i).take(counts[i], false))
-                  parts.computeIfAbsent(row.name(), k -> new ArrayList<>()).add(row);
-                batch[i] = new Host.Cut(start, parts);
-              }
-            });
-        distribute(Arrays.asList(batch));
+        long count = Math.min(size, total - done);
+        if (merge) mergeChunk(runs, offsets, count);
+        else parallelChunk(runs, offsets, count);
+        done += count;
         if (commit <= last.at()) return;
-        each(l -> l.pending.sort(Input.ORDER));
         step(
             new Progress(
                 time,
@@ -301,8 +300,44 @@ final class Worker implements AutoCloseable {
         commit++;
       } while (done < total);
     } finally {
-      for (var run : runs) run.close();
+      IOUtils.closeAll(runs);
     }
+  }
+
+  // A subtask can receive several frames, including after rescaling. Cut the sorted
+  // stream before distributing it so a later chunk cannot contain an earlier row.
+  private void mergeChunk(List<Snapshot> runs, long[] offsets, long remaining) throws IOException {
+    var heads =
+        new PriorityQueue<Integer>(Comparator.comparing(i -> runs.get(i).head(), Input.ORDER));
+    for (int i = 0; i < runs.size(); i++) if (offsets[i] < runs.get(i).total) heads.add(i);
+    while (remaining > 0) {
+      int i = heads.remove();
+      var row = runs.get(i).takeHead(remaining);
+      sourceLane(i, row.name()).pending.add(row);
+      offsets[i] += row.diff();
+      remaining -= row.diff();
+      if (offsets[i] < runs.get(i).total) heads.add(i);
+    }
+  }
+
+  private void parallelChunk(List<Snapshot> runs, long[] offsets, long remaining) throws Exception {
+    long[] counts = new long[runs.size()];
+    while (remaining > 0) {
+      int active = 0;
+      for (int i = 0; i < counts.length; i++) if (offsets[i] < runs.get(i).total) active++;
+      long quota = Math.max(1, remaining / active);
+      for (int i = 0; i < counts.length && remaining > 0; i++) {
+        long n = Math.min(Math.min(quota, remaining), runs.get(i).total - offsets[i]);
+        counts[i] += n;
+        remaining -= n;
+        offsets[i] += n;
+      }
+    }
+    each(
+        l -> {
+          if (l.index < runs.size())
+            l.pending.addAll(runs.get(l.index).take(counts[l.index], false));
+        });
   }
 
   private void live(Host.Cursor cursor) throws Exception {
@@ -457,14 +492,17 @@ final class Worker implements AutoCloseable {
   }
 
   public void close() throws Exception {
+    // Normal completion acknowledges every submission. On failure the next attempt
+    // reads the durable position, even if the interrupted request reached the log.
+    renewal.shutdownNow();
+    writer.shutdownNow();
     try {
-      if (flight != null) flight.handle((r, e) -> null).join();
       each(Lane::close);
     } finally {
-      renewal.shutdownNow();
-      writer.shutdownNow();
-      for (var lane : lanes) lane.thread.shutdownNow();
       queries.close();
+      var threads = new ArrayList<ExecutorService>(List.of(renewal, writer));
+      for (var lane : lanes) threads.add(lane.thread);
+      ExecutorUtils.gracefulShutdown(5, TimeUnit.SECONDS, threads.toArray(ExecutorService[]::new));
     }
   }
 }

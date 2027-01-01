@@ -238,6 +238,137 @@ public class ParallelTest {
     }
   }
 
+  @Test
+  public void newOnlyRecoversBeforeFirstInput() throws Exception {
+    var plan = simple(1);
+    var options = new Worker.Options("public", "job", false, false);
+    for (long now : List.of(90L, 110L)) {
+      long start = Math.max(101, now);
+      var host =
+          new FakeHost() {
+            boolean first = true;
+
+            public long now() {
+              return first ? now : start + 10;
+            }
+
+            public long commit(CommitBody body) throws Exception {
+              long at = super.commit(body);
+              if (first) throw new HttpHost.Retry(new IOException("lost response"));
+              return at;
+            }
+
+            public Cursor follow(Collection<MzSource> sources, Long from, Long at, Layout layout) {
+              if (first) {
+                first = false;
+                throw new Crash();
+              }
+              return super.follow(sources, from, at, layout);
+            }
+          };
+      host.last = 100;
+      host.add(start + 1, 7, 1);
+      assertThrows(FakeHost.Crash.class, () -> Worker.run(plan, options, host));
+      assertEquals(start, host.last);
+      Worker.run(plan, options, host);
+      assertEquals(List.of("+I[7]"), host.values(OUT));
+    }
+  }
+
+  @Test
+  public void failedStepInterruptsUnresolvedCommit() throws Exception {
+    var resolving = new CountDownLatch(1);
+    var interrupted = new CountDownLatch(1);
+    var host =
+        new FakeHost() {
+          volatile boolean lost;
+
+          public long commit(CommitBody body) throws Exception {
+            if (body.attempt().at() != 2) return super.commit(body);
+            lost = true;
+            throw new HttpHost.Retry(new IOException("lost response"));
+          }
+
+          public Position status() {
+            if (lost) {
+              resolving.countDown();
+              try {
+                interrupted.await(3, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                interrupted.countDown();
+              }
+            }
+            return super.status();
+          }
+
+          Cut decode(int index, byte[] bytes, Map<String, Input.Decoder> decoders)
+              throws Exception {
+            var cut = super.decode(index, bytes, decoders);
+            if (cut.upper() == 4) {
+              assertTrue(resolving.await(5, TimeUnit.SECONDS));
+              throw new Crash();
+            }
+            return cut;
+          }
+        };
+    host.pipeline = true;
+    host.empty(1);
+    host.add(2, 2, 2);
+    host.add(3, 3, 3);
+    var plan = simple(1);
+    assertThrows(FakeHost.Crash.class, () -> Worker.run(plan, OPTIONS, host));
+    assertTrue("writer still polling status", interrupted.await(1, TimeUnit.SECONDS));
+  }
+
+  private Plan narrowSource(int otherWidth) {
+    var env = environment();
+    WindowSums.source("events").stream(env)
+        .union(WindowSums.source("other").stream(env).setParallelism(otherWidth))
+        .map(r -> Row.of(r.getField(3)), ONE)
+        .uid("both")
+        .sinkTo(OUT);
+    return new Plan(env.getStreamGraph());
+  }
+
+  @Test
+  public void orderedSnapshotAcrossFramesAndRescale() throws Exception {
+    var host = new FakeHost();
+    host.partSize = 2;
+    var changes = new ArrayList<FakeHost.Change>();
+    var expected = new ArrayList<String>();
+    for (long i = 0; i < 24; i++) {
+      changes.add(FakeHost.change(i, "a", 1, i, 100, i == 4 ? 3 : 1));
+      expected.addAll(Collections.nCopies(i == 4 ? 3 : 1, Row.of(i).toString()));
+    }
+    host.cuts.add(new FakeHost.Batch(101L, Map.of("events", changes)));
+    host.failure = FakeHost.Failure.AFTER;
+    var plan = narrowSource(4);
+    assertThrows(FakeHost.Crash.class, () -> Worker.run(plan, OPTIONS, host, 5));
+    host.failure = FakeHost.Failure.NONE;
+    Worker.run(narrowSource(2), OPTIONS, host, 5);
+    assertEquals(expected, host.values(OUT));
+  }
+
+  @Test
+  public void narrowerResumeMergesRemainingFrames() throws Exception {
+    var host = new FakeHost();
+    var changes = new ArrayList<FakeHost.Change>();
+    var remaining = new ArrayList<String>();
+    for (long i = 0; i < 32; i++) {
+      changes.add(FakeHost.change(i, "a", 1, i, 100, 1));
+      remaining.add(Row.of(i).toString());
+    }
+    host.cuts.add(new FakeHost.Batch(101L, Map.of("events", changes)));
+    host.failure = FakeHost.Failure.AFTER;
+    var initial = simple(4);
+    assertThrows(FakeHost.Crash.class, () -> Worker.run(initial, OPTIONS, host, 5));
+    for (var row : host.values(OUT)) assertTrue(remaining.remove(row));
+    assertEquals(27, remaining.size());
+    host.failure = FakeHost.Failure.NONE;
+    Worker.run(simple(1), OPTIONS, host, 5);
+    assertEquals(remaining, host.values(OUT).stream().skip(5).toList());
+  }
+
   private Plan mixed(int p, int max, boolean scan) {
     var env = environment();
     env.setParallelism(2);

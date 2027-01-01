@@ -82,16 +82,27 @@ final class Snapshot implements AutoCloseable {
     runs.subList(i, i + 2).clear();
   }
 
+  Input head() {
+    return result.head;
+  }
+
+  Input takeHead(long count) throws IOException {
+    var head = result.head;
+    if (head.diff() <= 0) throw new IOException("Nonpositive snapshot multiplicity");
+    if (head.diff() <= count) {
+      result.advance();
+      return head;
+    }
+    result.head = cursor.decoders.get(head.name()).decode(time, head.key(), head.diff() - count);
+    return withDiff(head, count);
+  }
+
   List<Input> take(long count, boolean skip) throws IOException {
     List<Input> rows = new ArrayList<>();
     while (count > 0) {
-      var head = result.head;
-      if (head.diff() <= 0) throw new IOException("Nonpositive snapshot multiplicity");
-      long n = Math.min(head.diff(), count);
-      if (!skip) rows.add(withDiff(head, n));
-      count -= n;
-      if (n == head.diff()) result.advance();
-      else result.head = cursor.decoders.get(head.name()).decode(time, head.key(), head.diff() - n);
+      var row = takeHead(count);
+      if (!skip) rows.add(row);
+      count -= row.diff();
     }
     return rows;
   }
@@ -113,12 +124,17 @@ final class Snapshot implements AutoCloseable {
       this.level = level;
       // DELETE_ON_CLOSE unlinks the open file immediately on Unix, including for a killed worker.
       var path = Files.createTempFile("ddir-snapshot-", ".run");
-      file =
-          FileChannel.open(
-              path,
-              StandardOpenOption.READ,
-              StandardOpenOption.WRITE,
-              StandardOpenOption.DELETE_ON_CLOSE);
+      try {
+        file =
+            FileChannel.open(
+                path,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.DELETE_ON_CLOSE);
+      } catch (IOException e) {
+        Files.deleteIfExists(path);
+        throw e;
+      }
       out =
           new DataOutputStream(
               new BufferedOutputStream(java.nio.channels.Channels.newOutputStream(file)));
@@ -175,7 +191,7 @@ final class Snapshot implements AutoCloseable {
     }
   }
 
-  public void close() throws IOException {
-    for (var run : runs) run.close();
+  public void close() throws Exception {
+    org.apache.flink.util.IOUtils.closeAll(runs);
   }
 }

@@ -129,8 +129,9 @@ retain each step's time.
 
 One background writer commits a group while the worker executes the next.
 Each subtask thread encodes its own events. The writer streams a header,
-one frame per thread and a trailer with the frame and event counts. It can
-send the header while encoders are running. Each commit names the previous
+one or more frames per thread and a trailer with the frame and event counts.
+A thread starts a new frame before exceeding 4,096 input names. The writer
+can send the header while encoders are running. Each commit names the previous
 acknowledged position L and its ID and holds L under a worker-specific ID.
 The worker reads at L and overlays both groups' changes, including deletions.
 It advances L between steps and waits for success before sending another
@@ -138,9 +139,10 @@ commit. If input is idle it processes the reply immediately. Snapshot
 chunks wait for acknowledgement individually.
 
 Every attempt gets a fresh random ID. After a conflict or lost reply, the
-worker accepts success only if `/status` shows that time and ID. Otherwise
-it restarts from durable progress. The worker renews its hold every 20
-seconds. Expired reads and holds restart the worker. State queries retry
+worker checks `/status` once with a ten-second timeout. It accepts success
+only for the same time and ID. Otherwise it restarts from durable progress.
+The worker renews its hold every 20 seconds. Expired reads and holds
+restart the worker. State queries retry
 425 for up to two minutes. A 429 triggers recovery. A 410 on the input
 stream, invalid events (422) and oversized bodies (413) are fatal.
 
@@ -155,8 +157,10 @@ By default the worker reads existing rows with `parts=true`. It sorts
 rows before counting multiplicities. Allow roughly twice the snapshot's
 encoded key and input-name size plus record framing on local disk. Files
 are disposable and opened with delete-on-close. Recovery rebuilds them.
-`--new-only` requires the host's timestamp oracle and starts after
-`GET /now` without fetching existing rows.
+`--new-only` requires the host's timestamp oracle. Before reading inputs,
+the worker commits an empty step at the later of `GET /now` and the tick
+after the last commit. It follows inputs from the next tick, including
+when it restarts before processing any rows.
 
 A snapshot at T commits in chunks of `max(50000, ceil(rows / 64))` records.
 Chunks become visible separately at T, T+1 and so on. Processing time
@@ -164,10 +168,13 @@ stays frozen and watermarks and timers wait until the last chunk of a
 split snapshot. The job row records T, the commit time, records consumed,
 chunk size, total, clock, per-source prefix lengths and a count for each frame.
 After a crash the worker requests the same T, frame count and prefix
-lengths, checks the total and skips each frame's committed prefix. When
-the snapshot ends it switches to the current source layout at T+1. Keep the input ordering
-and job code fixed throughout bootstrap. Before the first commit a retry
-can choose a newer snapshot.
+lengths, checks the total and skips each frame's committed prefix. If any
+source subtask receives several frames, the worker merges the remaining
+sorted runs before cutting chunks. Otherwise it reads the frames in parallel.
+Changing parallelism cannot impose an order on rows already committed by
+separate subtasks. When the snapshot ends the worker switches to the current
+source layout at T+1. Keep the input ordering and job code fixed throughout
+bootstrap. Before the first commit a retry can choose a newer snapshot.
 
 The host must keep T readable through the last chunk, at most T+63.
 The worker checks a 100 ms retention margin. Live input resumes at T+1
@@ -194,7 +201,9 @@ and accumulates until its cut can advance beyond the last commit.
   operators are still producing records. Reads finish within the step.
   Slices do not advance clocks or split commits.
   Each subtask thread runs up to six concurrent prefetches, with up to 8,192 keys each
-  (1,024 if the batch includes maps or namespaced state).
+  (1,024 if the batch includes maps or namespaced state). The worker splits
+  batches to fit the host's 64 MiB query body limit. One encoded key and
+  its query must fit in a single request.
   Prefetch stops at 257 rows per state and key. Larger groups use point
   reads for missing entries. Iteration, clear and checking an uncertain
   empty map can load a whole group. `applyToKeyedState` and `getKeys` scan
