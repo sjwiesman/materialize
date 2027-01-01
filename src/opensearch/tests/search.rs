@@ -1,0 +1,355 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! Runs searches on a host in this process.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZero;
+
+use mz_ddir_client::{Clock, Collection};
+use mz_ddir_host::metrics::Metrics;
+use mz_ddir_host::{Host, Live, describe, shard};
+use mz_opensearch::config::IndexConfig;
+use mz_opensearch::mapping::Index;
+use mz_opensearch::program;
+use mz_opensearch::search::{Found, Search};
+use mz_ore::metrics::MetricsRegistry;
+use mz_persist_client::cache::PersistClientCache;
+use mz_persist_client::cfg::PersistConfig;
+use mz_persist_client::{PersistLocation, ShardId};
+use mz_repr::adt::jsonb::Jsonb;
+use mz_repr::{Datum, RelationDesc, Row, SqlScalarType};
+use serde_json::{Value as Json, json};
+
+mod support;
+
+struct Fixture {
+    host: Host,
+    index: Index,
+}
+
+impl Fixture {
+    /// An index of these rows with an id, a text, a number and JSON.
+    async fn new(rows: &[(i64, Option<&str>, Option<i64>, Json)]) -> Self {
+        let desc = RelationDesc::builder()
+            .with_column("id", SqlScalarType::Int64.nullable(false))
+            .with_column("title", SqlScalarType::String.nullable(true))
+            .with_column("n", SqlScalarType::Int64.nullable(true))
+            .with_column("doc", SqlScalarType::Jsonb.nullable(false))
+            .finish();
+        let source = Collection {
+            shard: ShardId::new(),
+            desc,
+            txns: None,
+        };
+        let config: IndexConfig = serde_json::from_value(json!({
+            "id": ["id"],
+            "mappings": {"properties": {"doc": {"type": "flat_object", "properties": {
+                "v": {"type": "knn_vector", "dimension": 2},
+                "at": {"type": "date"},
+            }}}},
+        }))
+        .unwrap();
+        let index = Index::new("t", &describe(&source), &config).unwrap();
+        let manifest = program::manifest(std::slice::from_ref(&index));
+
+        let cache = PersistClientCache::new(
+            PersistConfig::new_for_tests(),
+            &MetricsRegistry::new(),
+            |_, _| mz_persist_client::rpc::PubSubClientConnection::noop(),
+        );
+        let client = cache.open(PersistLocation::new_in_mem()).await.unwrap();
+        let updates = rows.iter().map(|(id, title, n, doc)| {
+            let doc = Jsonb::from_serde_json(doc.clone()).unwrap();
+            let row = Row::pack_slice(&[
+                Datum::Int64(*id),
+                Datum::from(*title),
+                Datum::from(*n),
+                doc.as_ref().into_datum(),
+            ]);
+            (row, 0, 1)
+        });
+        let mut writer = shard::appender(&client, &source).await.unwrap();
+        writer.append(updates.collect(), Some(1)).await.unwrap();
+        let config = mz_ddir_host::Config {
+            program: manifest.program,
+            collections: BTreeMap::from([("t".into(), source)]),
+            columns: manifest.inputs,
+            events: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            lookups: BTreeSet::new(),
+            queries: manifest.queries,
+            log: ShardId::new(),
+            state: ShardId::new(),
+            slack: 0,
+            workers: NonZero::new(2).unwrap(),
+            metrics: Metrics::register_into(&MetricsRegistry::new()),
+            live: Live::default(),
+            clock: Clock::Host,
+            start: 0,
+        };
+        let mut host = Host::start(&client, config).await.unwrap();
+        host.settle(0).await.unwrap();
+        Fixture { host, index }
+    }
+
+    async fn search(&self, body: Json) -> Found {
+        let search = Search::parse(0, &self.index, body.as_object().unwrap(), 0).unwrap();
+        let answer = support::ask(&self.host, search.compile(None).unwrap()).await;
+        search
+            .assemble(&answer.unwrap_or_else(|e| panic!("{body}: {e}")))
+            .unwrap()
+    }
+
+    /// The ids of the documents that a query finds, best first.
+    async fn ids(&self, query: Json) -> Vec<i64> {
+        let found = self.search(json!({ "query": query })).await;
+        found
+            .hits
+            .iter()
+            .map(|hit| hit.id.parse().unwrap())
+            .collect()
+    }
+}
+
+async fn animals() -> Fixture {
+    Fixture::new(&[
+        (
+            1,
+            Some("The quick brown fox"),
+            Some(1),
+            json!({"color": "red", "v": [1, 0], "at": "2024-02-29T10:00:00Z"}),
+        ),
+        (
+            2,
+            Some("quick quick dog"),
+            Some(5),
+            json!({"color": "blue", "v": [0, 1], "at": "2024-03-01"}),
+        ),
+        (
+            3,
+            Some("a lazy café cat"),
+            None,
+            json!({"color": "dark red", "size": {"w": 3}}),
+        ),
+        (4, None, Some(-7), json!({})),
+    ])
+    .await
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn queries_find_documents() {
+    let t = animals().await;
+    let title = |kind: &str, body: Json| json!({kind: {"title": body}});
+    for (query, mut expected) in [
+        (title("match", json!("quick fox")), vec![1, 2]),
+        (
+            title("match", json!({"query": "quick fox", "operator": "and"})),
+            vec![1],
+        ),
+        (
+            title("match", json!({"query": "qiuck", "fuzziness": "AUTO"})),
+            vec![1, 2],
+        ),
+        (title("match_phrase", json!("quick brown fox")), vec![1]),
+        (title("match_phrase", json!("brown quick")), vec![]),
+        (title("match_phrase", json!("quick quick")), vec![2]),
+        (title("match_phrase_prefix", json!("lazy ca")), vec![3]),
+        (title("match_phrase_prefix", json!("quick b")), vec![1]),
+        (
+            title(
+                "match_phrase_prefix",
+                json!({"query": "quick b", "max_expansions": 1}),
+            ),
+            vec![1],
+        ),
+        (
+            title(
+                "match_phrase_prefix",
+                json!({"query": "quick ", "max_expansions": 1}),
+            ),
+            vec![1, 2],
+        ),
+        (
+            json!({"query_string": {"query": format!("{}fox", "title:".repeat(50_000))}}),
+            vec![1],
+        ),
+        (title("wildcard", json!("ca??")), vec![3]),
+        (title("wildcard", json!("ca?")), vec![3]),
+        (title("wildcard", json!("*o*")), vec![1, 2]),
+        (title("prefix", json!("ca")), vec![3]),
+        (
+            title("range", json!({"gte": "fox", "lt": "quick"})),
+            vec![1, 3],
+        ),
+        (
+            json!({"term": {"title.keyword": "quick quick dog"}}),
+            vec![2],
+        ),
+        (json!({"term": {"doc.color": "red"}}), vec![1]),
+        (json!({"term": {"doc.size.w": 3}}), vec![3]),
+        (json!({"exists": {"field": "doc.size"}}), vec![3]),
+        (json!({"exists": {"field": "title"}}), vec![1, 2, 3]),
+        (json!({"range": {"n": {"gt": 0}}}), vec![1, 2]),
+        (json!({"range": {"doc.at": {"gte": "2024-03"}}}), vec![2]),
+        (json!({"ids": {"values": ["4", "9"]}}), vec![4]),
+        (json!({"match_all": {}}), vec![1, 2, 3, 4]),
+        (json!({"match_none": {}}), vec![]),
+        (
+            json!({"bool": {"must_not": [title("match", json!("quick"))]}}),
+            vec![3, 4],
+        ),
+        (
+            json!({"bool": {"must": title("match", json!("quick")), "filter": {"term": {"n": 5}}}}),
+            vec![2],
+        ),
+        (
+            json!({"bool": {"should": [{"match_all": {}}, {"term": {"n": 5}}], "minimum_should_match": 2}}),
+            vec![2],
+        ),
+        (
+            json!({"query_string": {"query": "title:quick AND NOT fox"}}),
+            vec![2],
+        ),
+        (
+            json!({"knn": {"doc.v": {"vector": [0.9, 0.1], "k": 1}}}),
+            vec![1],
+        ),
+        (
+            json!({"knn": {"doc.v": {"vector": [0.9, 0.1], "k": 1, "filter": {"term": {"n": 5}}}}}),
+            vec![2],
+        ),
+    ] {
+        let mut found = t.ids(query.clone()).await;
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected, "{query}");
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn scores_are_those_of_opensearch() {
+    let t = Fixture::new(&[
+        (1, Some("The quick brown fox"), None, json!({})),
+        (2, Some("quick quick dog"), None, json!({})),
+        (3, Some("lazy cat"), None, json!({})),
+    ])
+    .await;
+    // OpenSearch 3.10 has these scores for these documents.
+    for (query, expected) in [
+        (
+            json!({"match": {"title": "quick fox"}}),
+            vec![0.5803332, 0.29375225],
+        ),
+        (
+            json!({"match_phrase": {"title": "quick brown"}}),
+            vec![0.5803332],
+        ),
+        (
+            json!({"match": {"title": {"query": "quikc", "fuzziness": "AUTO"}}}),
+            vec![0.2350018, 0.15040118],
+        ),
+    ] {
+        let found = t.search(json!({"query": query})).await;
+        assert_eq!(found.hits.len(), expected.len(), "{query}");
+        for (hit, expected) in found.hits.iter().zip(expected) {
+            assert!(
+                (hit.score - expected).abs() < 1e-6,
+                "{query}: {} {expected}",
+                hit.score
+            );
+        }
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn sorts_continue_after_any_hit() {
+    let t = animals().await;
+    for (sort, expected) in [
+        (json!([{"n": "asc"}]), [4, 1, 2, 3]),
+        (
+            json!([{"n": {"order": "desc", "missing": "_first"}}]),
+            [3, 2, 1, 4],
+        ),
+        (json!([{"title.keyword": "asc"}]), [1, 3, 2, 4]),
+        (json!([{"title.keyword": "desc"}]), [2, 3, 1, 4]),
+        (json!([{"_id": "desc"}]), [4, 3, 2, 1]),
+    ] {
+        let mut after = None;
+        for id in expected {
+            let mut body = json!({"size": 1, "sort": sort});
+            if let Some(after) = after {
+                body["search_after"] = after;
+            }
+            let found = t.search(body.clone()).await;
+            assert_eq!(found.total, 4);
+            assert_eq!(found.hits[0].id, id.to_string(), "{body}");
+            after = Some(found.hits[0].json["sort"].clone());
+        }
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn aggregations_nest() {
+    let t = animals().await;
+    let found = t
+        .search(json!({"size": 0, "aggs": {
+            "months": {
+                "date_histogram": {"field": "doc.at", "calendar_interval": "month"},
+                "aggs": {"n": {"stats": {"field": "n"}}},
+            },
+            "sign": {
+                "range": {"field": "n", "ranges": [{"to": 0}, {"from": 0}]},
+                "aggs": {"quick": {"filter": {"match": {"title": "quick"}}}},
+            },
+            "none": {"missing": {"field": "n"}},
+        }}))
+        .await;
+    assert_eq!(
+        found.aggregations.unwrap(),
+        json!({
+            "months": {"buckets": [
+                {"key": 1706745600000i64, "key_as_string": "2024-02-01T00:00:00.000Z", "doc_count": 1,
+                 "n": {"count": 1, "min": 1.0, "max": 1.0, "avg": 1.0, "sum": 1.0}},
+                {"key": 1709251200000i64, "key_as_string": "2024-03-01T00:00:00.000Z", "doc_count": 1,
+                 "n": {"count": 1, "min": 5.0, "max": 5.0, "avg": 5.0, "sum": 5.0}},
+            ]},
+            "sign": {"buckets": [
+                {"key": "*-0.0", "to": 0.0, "doc_count": 1, "quick": {"doc_count": 0}},
+                {"key": "0.0-*", "from": 0.0, "doc_count": 2, "quick": {"doc_count": 2}},
+            ]},
+            "none": {"doc_count": 1},
+        })
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn duplicate_ids_are_errors() {
+    let t = Fixture::new(&[
+        (1, Some("a"), None, json!({})),
+        (1, Some("b"), None, json!({})),
+    ])
+    .await;
+    let search = Search::parse(0, &t.index, &Default::default(), 0).unwrap();
+    let answer = support::ask(&t.host, search.compile(None).unwrap())
+        .await
+        .unwrap();
+    let error = search.assemble(&answer).unwrap_err();
+    assert!(
+        error
+            .reason
+            .contains("more than one document with the _id [1]"),
+        "{error:?}"
+    );
+}

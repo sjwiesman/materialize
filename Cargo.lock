@@ -7188,10 +7188,12 @@ dependencies = [
  "mz-persist-client",
  "mz-persist-types",
  "mz-repr",
+ "mz-search-functions",
  "mz-secrets",
  "mz-secrets-cli",
  "mz-secrets-loader",
  "mz-storage-types",
+ "mz-text-analysis",
  "mz-timestamp-oracle",
  "mz-txn-wal",
  "serde",
@@ -7891,6 +7893,36 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "mz-opensearch"
+version = "26.57.0-dev.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "futures",
+ "interactive",
+ "itertools 0.16.0",
+ "mz-ddir-client",
+ "mz-ddir-host",
+ "mz-ore",
+ "mz-persist-client",
+ "mz-repr",
+ "mz-search-functions",
+ "mz-text-analysis",
+ "rand 0.10.5",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -8637,6 +8669,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mz-search-functions"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "mz-ore",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mz-secrets"
 version = "0.0.0"
 dependencies = [
@@ -9372,6 +9415,19 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "mz-text-analysis"
+version = "0.0.0"
+dependencies = [
+ "mz-ore",
+ "regex-automata",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "unicode-properties",
+ "unicode-segmentation",
 ]
 
 [[package]]

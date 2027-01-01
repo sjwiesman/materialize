@@ -1,0 +1,42 @@
+[package]
+name = "mz-opensearch"
+description = "Serves the search API of OpenSearch from the indexes of a DDIR runtime."
+version = "26.57.0-dev.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+futures.workspace = true
+itertools.workspace = true
+mz-ddir-client = { path = "../ddir-client" }
+mz-ore = { path = "../ore", default-features = false, features = ["async", "cli"] }
+mz-search-functions = { path = "../search-functions" }
+mz-text-analysis = { path = "../text-analysis" }
+rand.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+interactive.workspace = true
+mz-ddir-host = { path = "../ddir-host" }
+mz-ore = { path = "../ore", features = ["test"] }
+mz-persist-client = { path = "../persist-client" }
+mz-repr = { path = "../repr" }
+
+[features]
+default = []
