@@ -14,6 +14,7 @@ import static com.materialize.flink.Queries.*;
 import java.io.*;
 import java.util.*;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
+import org.apache.flink.cep.nfa.sharedbuffer.Lockable.LockableTypeSerializer;
 import org.apache.flink.core.memory.*;
 
 @SuppressWarnings({"rawtypes", "unchecked"})
@@ -198,6 +199,7 @@ final class StateCache {
     }
 
     boolean complete = true;
+    private boolean expanded;
     long weight;
 
     Bucket(Key key) {
@@ -221,17 +223,25 @@ final class StateCache {
       complete = true;
     }
 
+    private Cell pointRead(Bytes sub, TypeSerializer serializer) {
+      var found = queries.read(ENTRY, List.of(key.entry(sub)));
+      if (found.size() > 1) throw new IllegalStateException("Duplicate entry under " + key);
+      if (found.isEmpty()) return new Cell(this, sub, null);
+      var cell = new Cell(this, sub, found.get(0).value());
+      // A match can walk hundreds of shared buffer entries. Expand once on a
+      // point hit, leaving probes for newly inserted events cheap.
+      if (!expanded && serializer instanceof LockableTypeSerializer<?>) {
+        expanded = true;
+        var more = queries.read(CEP_PREFETCH, List.of(key.tuple()));
+        more.forEach(this::load);
+        complete = more.size() < CEP_LIMIT;
+      }
+      return cell;
+    }
+
     Cell cell(Bytes sub, TypeSerializer serializer, boolean nullable) {
       var c = find(sub);
-      if (c == null) {
-        byte[] before = null;
-        if (!complete) {
-          var found = queries.read(ENTRY, List.of(key.entry(sub)));
-          if (found.size() > 1) throw new IllegalStateException("Duplicate entry under " + key);
-          if (!found.isEmpty()) before = found.get(0).value();
-        }
-        c = new Cell(this, sub, before);
-      }
+      if (c == null) c = complete ? new Cell(this, sub, null) : pointRead(sub, serializer);
       if (c.serializer == null) {
         touched.add(c);
         c.serializer = serializer;

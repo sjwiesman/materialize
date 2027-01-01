@@ -14,6 +14,7 @@ import java.util.*;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.state.CheckpointListener;
 import org.apache.flink.api.java.typeutils.runtime.RowSerializer;
+import org.apache.flink.cep.operator.CepOperator;
 import org.apache.flink.runtime.asyncprocessing.operators.*;
 import org.apache.flink.runtime.asyncprocessing.operators.co.*;
 import org.apache.flink.runtime.asyncprocessing.operators.windowing.*;
@@ -44,6 +45,7 @@ final class Plan {
   private static final Set<Class<?>> SUPPORTED =
       Set.of(
           AsyncWaitOperator.class,
+          CepOperator.class,
           StreamMap.class,
           StreamFilter.class,
           StreamFlatMap.class,

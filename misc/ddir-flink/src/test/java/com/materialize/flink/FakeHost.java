@@ -125,9 +125,14 @@ class FakeHost implements Host {
         assertEquals("flink_meta", query.index());
         (old ? priorMeta : meta).forEach(e -> result.add(found(e)));
       }
-      case Queries.PREFETCH, Queries.KEY -> {
+      case Queries.PREFETCH, Queries.CEP_PREFETCH, Queries.KEY -> {
         assertEquals("flink_state", query.index());
-        int max = query.program().equals(Queries.KEY) ? Integer.MAX_VALUE : 257;
+        int max =
+            switch (query.program()) {
+              case Queries.KEY -> Integer.MAX_VALUE;
+              case Queries.CEP_PREFETCH -> Queries.CEP_LIMIT;
+              default -> 257;
+            };
         for (var key : params)
           group(key, query.at()).values().stream().limit(max).forEach(e -> result.add(found(e)));
       }

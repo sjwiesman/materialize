@@ -30,6 +30,8 @@ final class Queries implements AutoCloseable {
           """;
   static final String KEY = ALL + ";";
   static final String PREFETCH = ALL + " | reduce(limit 257, (_, vals) -> vals);";
+  static final int CEP_LIMIT = 4097;
+  static final String CEP_PREFETCH = ALL + " | reduce(limit " + CEP_LIMIT + ", (_, vals) -> vals);";
   static final String ENTRY =
       """
       input index : ((int, List(int), List(int)), List(int));

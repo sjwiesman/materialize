@@ -83,6 +83,41 @@ eventually have one row per event with `answer = 2 * v`. The downstream
 keyed operator writes `counted(k, id, n)` with consecutive counts starting
 at one per key. Counts follow result arrival order.
 
+### CEP pairs
+
+[CepPairs](src/main/java/com/materialize/flink/CepPairs.java) takes the keyed
+operator parallelism. The source and timestamp operator each run at width one
+so the disorder bound applies to the whole input. Restart with a different
+parallelism to move partial matches and buffered events between subtasks.
+
+```sh
+java -cp 'target/ddir-flink.jar:target/dependency/*' com.materialize.flink.Runner \
+  com.materialize.flink.CepPairs 4
+```
+
+Use append-only `events(id, k, v, ts)` with millisecond timestamps. Each
+`v = 1` starts a match with every subsequent `v = 2` on the same key less
+than five seconds later. The comparator sorts equal timestamps by `v`, then
+`id`, so a start and end at the same timestamp match. Duplicates multiply.
+
+For a kill test keep every timestamp within 1,000 ms of the largest timestamp
+already sent, including on other keys. After the data, append one row with
+`v = 0` and `ts` at least 1,001 ms past the maximum. Wait for the worker to
+process that row and the next periodic watermark. This query should return
+no rows. Both `EXCEPT ALL` operations preserve multiplicities.
+
+```sql
+WITH expected AS (
+  SELECT a.k, a.id AS start_id, b.id AS end_id
+  FROM events a JOIN events b ON a.k = b.k
+  WHERE a.v = 1 AND b.v = 2
+    AND b.ts >= a.ts AND b.ts < a.ts + 5000
+)
+(SELECT * FROM expected EXCEPT ALL SELECT k, start_id, end_id FROM pairs)
+UNION ALL
+(SELECT k, start_id, end_id FROM pairs EXCEPT ALL SELECT * FROM expected);
+```
+
 ## Write a job
 
 Use `StreamExecutionEnvironment.getExecutionEnvironment()` and end with
@@ -147,6 +182,44 @@ Restarts restore inactivity counters, deadlines, channel statuses and
 watermarks. A timestamp stage that changes width starts active with a fresh
 idle timeout. Repartitioned inputs start at the minimum saved port watermark
 and receive the producers' current statuses before new data.
+
+## Complex event processing
+
+Use Flink's DataStream `CEP.pattern` and give the resulting operator a stable
+UID. The worker includes `flink-cep` at the same version as Flink. Keyed
+patterns rescale. Flink runs a pattern without `keyBy` on one subtask with
+one shared history. The operator supports overlapping and negative patterns,
+after-match skip strategies, `within`, timeout handlers and late side outputs.
+Keep the pattern, stage names, key selector and serializers stable across
+restarts. A compatible serializer cannot detect a changed pattern. There is
+no migration from Flink savepoints or support for custom operators.
+
+Event time is the default. Assign timestamps and watermarks upstream. CEP
+buffers records until their timestamp is at or below the watermark. Records
+arriving at or below that watermark go to `sideOutputLateData` if configured
+and are otherwise dropped. Supply an `EventComparator` for deterministic ties
+across channels. The default `within` interval excludes its upper boundary.
+A timeout or a negative match can need a later watermark even on idle inputs.
+Processing time uses the step clock. With a comparator, processing-time
+events wait for the clock to advance so Flink can order the ties.
+
+Partial matches, queued input, shared events and timers use the existing
+keyed state and timer rows. Large overlaps can grow the number of matches
+combinatorially. Bound the pattern and use a skip strategy where appropriate.
+The automaton state for a key is one value. Each change retracts the old
+value and inserts the new one. Flink also sorts the queued timestamps for
+that key on a timer callback. Many distinct pending timestamps can make
+these scans expensive.
+
+Flink's shared buffer caches flush when each accessor closes. Set
+`pipeline.cep.sharedbuffer.cache.event-slots` and
+`pipeline.cep.sharedbuffer.cache.entry-slots` in the job configuration.
+Zero forces immediate eviction. These limits are separate from `--cache-mb`.
+The worker disables periodic cache statistics and fails the step on a
+shared buffer write error. After a successful point read beyond the initial
+prefetch, the worker fetches up to 4,097 rows once per cached shared buffer
+map and key. This can reread the first 257 rows. Larger maps still use
+point reads for missing entries.
 
 ## Async I/O
 
@@ -318,7 +391,7 @@ and accumulates until its cut can advance beyond the last commit.
   (1,024 if the batch includes maps or namespaced state). The worker splits
   batches to fit the host's 64 MiB query body limit. One encoded key and
   its query must fit in a single request.
-  Prefetch stops at 257 rows per state and key. Larger groups use point
+  Initial prefetch stops at 257 rows per state and key. Larger groups use point
   reads for missing entries. Iteration, clear and checking an uncertain
   empty map can load a whole group. `applyToKeyedState` and `getKeys` scan
   the requested state. TTL expires on access. Incremental cleanup is disabled.

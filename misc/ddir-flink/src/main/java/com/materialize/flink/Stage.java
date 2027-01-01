@@ -11,6 +11,7 @@ package com.materialize.flink;
 
 import java.nio.ByteBuffer;
 import java.util.*;
+import org.apache.flink.cep.operator.CepOperator;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.state.StateSnapshotContextSynchronousImpl;
@@ -39,6 +40,7 @@ final class Stage implements AutoCloseable {
   private final StreamOperator operator;
   private final long[] marks;
   private GeneratorState generator;
+  private CepState cep;
   private final WatermarkInputs inputs;
   private long loaded = Long.MIN_VALUE;
   private WatermarkStatus initialStatus;
@@ -74,6 +76,8 @@ final class Stage implements AutoCloseable {
             : null;
     StreamOperatorFactory factory = InstantiationUtil.clone(node.getOperatorFactory());
     var config = new StreamConfig(new Configuration());
+    if (factory.getStreamOperatorClass(getClass().getClassLoader()) == CepOperator.class)
+      CepState.configure(task.getEnvironment().getJobConfiguration(), config.getConfiguration());
     config.setOperatorID(new OperatorID());
     config.setOperatorName(node.getOperatorName());
     config.setChainIndex(node.getId());
@@ -102,7 +106,10 @@ final class Stage implements AutoCloseable {
   }
 
   void open(StateRows old) throws Exception {
-    operator.initializeState(task.initializer(backend));
+    if (operator instanceof CepOperator<?, ?, ?> pattern) {
+      cep = new CepState();
+      cep.initialize(pattern, task.initializer(backend));
+    } else operator.initializeState(task.initializer(backend));
     operator.open();
     if (task.async != null) task.async.opened((AsyncWaitOperator<?, ?>) operator);
     if (uid == null && backend.hasOperatorState())
@@ -294,6 +301,7 @@ final class Stage implements AutoCloseable {
   }
 
   void save(long time, StateRows rows) throws Exception {
+    if (cep != null) cep.check();
     ((StreamOperatorStateHandler.CheckpointedStreamOperator) operator)
         .snapshotState(new StateSnapshotContextSynchronousImpl(time, time));
     if (uid == null) {
