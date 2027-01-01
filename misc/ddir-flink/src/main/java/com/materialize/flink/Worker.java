@@ -198,6 +198,10 @@ final class Worker implements AutoCloseable {
   private List<Host.Cut> read(Host.Cursor cursor) throws Exception {
     var work = new ArrayList<Future<Host.Cut>>();
     for (int i = 0; i < layout.frames(); i++) {
+      if (flight != null) {
+        if (!cursor.ready()) cursor.awaitInputOr(flight);
+        if (flight.isDone()) acknowledge();
+      }
       var frame = cursor.next();
       if (frame == null) {
         if (i == 0) return List.of();
@@ -344,10 +348,6 @@ final class Worker implements AutoCloseable {
     long rows = 0, previous = last.at();
     int steps = 0;
     while (true) {
-      if (flight != null && !cursor.ready()) {
-        cursor.awaitInputOr(flight);
-        if (flight.isDone()) acknowledge();
-      }
       var cuts = read(cursor);
       if (cuts.isEmpty()) {
         if (steps > 0) submit(previous);

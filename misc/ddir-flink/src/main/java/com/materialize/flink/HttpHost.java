@@ -41,8 +41,9 @@ final class HttpHost implements Host, AutoCloseable {
   }
 
   public void close() throws Exception {
-    // HttpClient implements AutoCloseable on the container's JDK (21 and later).
-    if (client instanceof AutoCloseable resource) resource.close();
+    // close() can wait forever for a stalled exchange. We compile against Java 17,
+    // and the container's JDK provides shutdownNow() starting in Java 21.
+    if (Runtime.version().feature() >= 21) HttpClient.class.getMethod("shutdownNow").invoke(client);
   }
 
   private HttpRequest.Builder request(String path) {

@@ -276,6 +276,42 @@ public class ParallelTest {
   }
 
   @Test
+  public void failedCommitInterruptsLaterFrame() throws Exception {
+    var firstFrame = new CountDownLatch(1);
+    var host =
+        new FakeHost() {
+          public long commit(CommitBody body) throws Exception {
+            if (body.attempt().at() != 2) return super.commit(body);
+            assertTrue(firstFrame.await(5, TimeUnit.SECONDS));
+            throw new Crash();
+          }
+
+          public Cursor follow(Collection<MzSource> sources, Long from, Long at, Layout layout) {
+            return new Cursor(Map.of()) {
+              int frame;
+
+              public void awaitInputOr(CompletableFuture<?> commit) throws Exception {
+                if (frame == 5) super.awaitInputOr(commit);
+              }
+
+              public Frame next() throws Exception {
+                // Two frames per cut. Only the first frame of the third cut arrives.
+                if (frame == 5) return new CompletableFuture<Frame>().get(2, TimeUnit.SECONDS);
+                long upper = 2 + frame++ / 2;
+                if (frame == 5) firstFrame.countDown();
+                return () -> new Cut(upper, Map.of());
+              }
+
+              public void close() {}
+            };
+          }
+        };
+    var plan = simple(2);
+    assertThrows(FakeHost.Crash.class, () -> Worker.run(plan, OPTIONS, host));
+    assertEquals(1, host.last);
+  }
+
+  @Test
   public void failedStepInterruptsUnresolvedCommit() throws Exception {
     var resolving = new CountDownLatch(1);
     var interrupted = new CountDownLatch(1);

@@ -23,6 +23,49 @@ import org.junit.Test;
 
 public class HttpHostTest {
   @Test
+  public void fatalExitDoesNotWaitForUnfinishedRequest() throws Exception {
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    var received = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    server.createContext(
+        "/hold",
+        exchange -> {
+          try (exchange) {
+            exchange.getRequestBody().readAllBytes();
+            received.countDown();
+            release.await(10, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        });
+    server.start();
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var fatal = new IllegalStateException("fatal worker failure");
+      var runner =
+          executor.submit(
+              () -> {
+                try (var host =
+                    new HttpHost("http://127.0.0.1:" + server.getAddress().getPort(), "test")) {
+                  executor.submit(
+                      () -> {
+                        host.hold(1, "worker");
+                        return null;
+                      });
+                  assertTrue(received.await(5, TimeUnit.SECONDS));
+                  throw fatal;
+                }
+              });
+      var failure = assertThrows(ExecutionException.class, () -> runner.get(7, TimeUnit.SECONDS));
+      assertSame(fatal, failure.getCause());
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      server.stop(0);
+    }
+  }
+
+  @Test
   public void streamedRequestAndStatusCodes() throws Exception {
     var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     var requests = new LinkedBlockingQueue<String>();
