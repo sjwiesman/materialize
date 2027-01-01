@@ -22,10 +22,9 @@ use corgi::Shape;
 use interactive::ir::{Lambda, LinearOp, Reducer};
 use interactive::scope_ir::{Item, Node, Program, Ref, Source};
 use itertools::Itertools;
-use mz_ddir_client::Query;
+use mz_ddir_client::wire::{Input, write_int};
+use mz_ddir_client::{Bytes, Query};
 use serde_json::Value as Json;
-
-use crate::value::Value;
 
 /// The number of the query.
 const TAG: &str = "query__";
@@ -264,13 +263,17 @@ pub fn merge(queries: &[(&Program, &Query)]) -> Option<Merged> {
         } else {
             let is_pair = interactive::shapes::is_pair(shape);
             let tagged = queries.iter().enumerate().flat_map(|(i, query)| {
+                let mut tag = vec![];
+                write_int(&mut tag, i64::try_from(i).expect("few queries"));
+                let tag = Bytes::from(tag);
                 rows(query).into_iter().map(move |(key, val)| {
+                    // A pair has the bytes of its halves.
                     let row = if is_pair {
-                        format!("tuple({key},{val})")
+                        [key, val].concat().into()
                     } else {
                         key
                     };
-                    (i.to_string(), row)
+                    (Bytes::clone(&tag), row)
                 })
             });
             query.params.insert(label.clone(), tagged.collect());
@@ -622,12 +625,9 @@ fn shape_text(shape: &Shape) -> Option<String> {
 }
 
 /// The query that a row of a tagged output is for, and the key that the row has there.
-pub fn untag(key: Value) -> Option<(usize, Value)> {
-    match key {
-        Value::Tuple(mut fields) if fields.len() == 2 => match (fields.pop(), fields.pop()) {
-            (Some(key), Some(Value::Int(query))) => Some((usize::try_from(query).ok()?, key)),
-            _ => None,
-        },
-        _ => None,
-    }
+pub fn untag(key: &Bytes) -> (usize, Bytes) {
+    let mut input = Input(key);
+    let query = input.int().expect("the merged program made it");
+    let query = usize::try_from(query).expect("a position");
+    (query, key.slice_ref(input.0))
 }

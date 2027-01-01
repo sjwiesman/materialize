@@ -12,26 +12,25 @@
 //! The dataflow has them too. But whoever asks it waits until it has finished its step.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use differential_dataflow::consolidation::{consolidate, consolidate_updates};
-use mz_ddir_client::Found;
+use mz_ddir_client::{Bytes, Found};
 use mz_ore::collections::HashMap;
 
-/// A change to an output, as text.
+/// A change to an output.
 #[derive(Clone, Debug)]
 pub struct Entry {
-    pub key: Arc<str>,
-    pub val: String,
+    pub key: Bytes,
+    pub val: Bytes,
     pub time: u64,
     pub diff: i64,
 }
 
 #[derive(Debug, Default)]
 pub struct Index {
-    rows: HashMap<Arc<str>, Vec<(String, u64, i64)>>,
+    rows: HashMap<Bytes, Vec<(Bytes, u64, i64)>>,
     /// The keys that changed at each time whose history is still there.
-    changed: BTreeMap<u64, Vec<Arc<str>>>,
+    changed: BTreeMap<u64, Vec<Bytes>>,
 }
 
 impl Index {
@@ -43,13 +42,16 @@ impl Index {
             diff,
         } in entries
         {
-            self.changed.entry(time).or_default().push(Arc::clone(&key));
+            self.changed
+                .entry(time)
+                .or_default()
+                .push(Bytes::clone(&key));
             self.rows.entry(key).or_default().push((val, time, diff));
         }
     }
 
     /// The rows with this key. The caller makes sure that `at` is not before the floor.
-    pub fn get(&self, key: &str, at: u64) -> Vec<Found> {
+    pub fn get(&self, key: &[u8], at: u64) -> Vec<Found> {
         let history = self.rows.get(key).into_iter().flatten();
         let mut rows: Vec<_> = history
             .filter(|(_, time, _)| *time <= at)
@@ -91,7 +93,7 @@ impl Index {
 mod tests {
     use super::*;
 
-    fn entry(key: &str, val: &str, time: u64, diff: i64) -> Entry {
+    fn entry(key: &'static str, val: &'static str, time: u64, diff: i64) -> Entry {
         Entry {
             key: key.into(),
             val: val.into(),
@@ -121,16 +123,16 @@ mod tests {
             for at in floor..=10 {
                 for key in ["a", "b", "c"] {
                     assert_eq!(
-                        trimmed.get(key, at),
-                        whole.get(key, at),
+                        trimmed.get(key.as_bytes(), at),
+                        whole.get(key.as_bytes(), at),
                         "{key} at {at} from {floor}"
                     );
                 }
             }
         }
         whole.trim(10);
-        assert_eq!(whole.rows["a"].len(), 2, "deleted rows stay");
-        assert!(!whole.rows.contains_key("b"), "deleted keys stay");
+        assert_eq!(whole.rows[&b"a"[..]].len(), 2, "deleted rows stay");
+        assert!(!whole.rows.contains_key(&b"b"[..]), "deleted keys stay");
         assert!(whole.changed.is_empty());
     }
 }

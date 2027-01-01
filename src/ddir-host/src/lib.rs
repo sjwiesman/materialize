@@ -27,6 +27,7 @@
 
 mod batch;
 pub mod changes;
+pub mod encoding;
 mod engine;
 mod index;
 mod live;
@@ -45,9 +46,10 @@ use std::thread;
 use anyhow::{Context, anyhow, bail};
 use corgi::Shape;
 use futures::StreamExt;
-use itertools::Itertools;
+use mz_ddir_client::wire::{Input, write_uint};
 use mz_ddir_client::{
-    Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output, Retention,
+    Bytes, Clock, Collection, Event, Found, InputColumn, InputDesc, Lookup, Manifest, Output,
+    Retention,
 };
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
@@ -55,6 +57,7 @@ use mz_persist_client::{PersistClient, ShardId};
 use mz_repr::{Datum, Row};
 use tokio::sync::mpsc;
 
+use crate::encoding::{EncodedRow, check_row, check_value};
 pub use crate::engine::Asker;
 use crate::engine::{Changes, Completed, Engine, Feed, Format, Update};
 use crate::index::Index;
@@ -64,7 +67,7 @@ use crate::metrics::Metrics;
 use crate::program::{Replay, Saved};
 use crate::save::Saver;
 use crate::shard::{Appender, Upper, from_antichain, meet, passed, reached, row};
-use crate::value::{ColumnShapes, RowCodec, TextRow, plain_shapes, spell};
+use crate::value::{ColumnShapes, RowCodec, plain_shapes};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -200,7 +203,9 @@ struct Log {
     inputs: BTreeMap<String, (Retention, ColumnShapes)>,
     /// The pulses at the time just before the shard's upper. The next append ends them. Doing that
     /// at once would take the upper past the next time, and no event could have that time.
-    pulses: Vec<(String, TextRow, i64)>,
+    pulses: Vec<(String, EncodedRow, i64)>,
+    /// How many threads pack rows.
+    threads: usize,
 }
 
 impl Log {
@@ -215,12 +220,11 @@ impl Log {
             let diff = -diff;
             updates.push((input, Update { row, time, diff }));
         }
-        let rows = updates.iter();
-        let rows = rows.map(|(input, update)| {
-            let row = pack_text(input, &update.row);
-            (row, update.time, update.diff)
+        let rows = in_parallel(&updates, self.threads, |(input, update)| {
+            let row = pack_named(input, &update.row);
+            Ok((row, update.time, update.diff))
         });
-        self.appender.append(rows.collect(), upper).await?;
+        self.appender.append(rows?, upper).await?;
         Ok(updates)
     }
 }
@@ -313,14 +317,16 @@ impl Host {
 
         let resumed = resume > config.start;
         if resume <= config.start {
-            let row = TextRow {
-                key: config.start.to_string(),
-                val: String::new(),
+            let mut key = vec![];
+            write_uint(&mut key, config.start);
+            let row = EncodedRow {
+                key: key.into(),
+                val: Bytes::new(),
             };
             let state = sinks.last_mut().expect("the state is always there");
             state
                 .pending
-                .push((pack_text(ORIGIN, &row), config.start, 1));
+                .push((pack_named(ORIGIN, &row), config.start, 1));
         }
         let start = if resumed { resume - 1 } else { config.start };
         let first = if resumed { resume } else { 0 };
@@ -393,16 +399,16 @@ impl Host {
             .collect::<Result<BTreeMap<_, _>, anyhow::Error>>()?;
         let threads = config.workers.get();
         for (label, updates) in appended {
-            let (_, shapes) = &inputs[&label];
             let mut updates = pulsed(updates, appender.upper());
             // Followers of the live results expect everything from `first` on.
             updates.retain(|(_, time, _)| *time >= first);
             let codec = &appends[&label];
-            let packed = in_batches(&updates, threads, |rows| pack_append(rows, shapes, codec))
-                .map_err(|e| anyhow!("the log has an invalid row for {label}: {e}"))?;
-            sinks[routes[&label]]
-                .pending
-                .extend(packed.into_iter().flatten());
+            let packed = in_parallel(&updates, threads, |(row, time, diff)| {
+                Ok((codec.decode(row)?, *time, *diff))
+            });
+            let packed =
+                packed.map_err(|e| anyhow!("the log has an invalid row for {label}: {e:#}"))?;
+            sinks[routes[&label]].pending.extend(packed);
         }
         let pulses = pulses.into_iter().filter(|(_, diff)| *diff != 0);
         let log = Log {
@@ -411,6 +417,7 @@ impl Host {
             pulses: pulses
                 .map(|((input, row), diff)| (input, row, diff))
                 .collect(),
+            threads,
         };
 
         let (tx, progress) = mpsc::channel(16);
@@ -522,7 +529,7 @@ impl Host {
                 )));
             }
             let own = event.at.map_or(time, |at| at.max(upper).max(self.start));
-            let row = TextRow {
+            let row = EncodedRow {
                 key: event.key,
                 val: event.val,
             };
@@ -540,15 +547,13 @@ impl Host {
                 .ok_or_else(|| invalid(format!("no event input {input:?}")))?;
             if let Some(codec) = self.appends.get(&input) {
                 let sink = self.routes[&input];
-                let packed =
-                    in_batches(&rows, self.threads, |rows| pack_append(rows, shapes, codec));
-                let packed = packed.map_err(invalid)?.into_iter().flatten();
-                appended.extend(packed.map(|update| (sink, update)));
+                let packed = in_parallel(&rows, self.threads, |(row, time, diff)| {
+                    Ok((sink, (codec.decode(row)?, *time, *diff)))
+                });
+                appended.extend(packed.map_err(|e| invalid(format!("{input}: {e:#}")))?);
             } else {
-                in_batches(&rows, self.threads, |rows| {
-                    value::check(rows.iter().map(|(row, _, _)| row), shapes)
-                })
-                .map_err(invalid)?;
+                in_parallel(&rows, self.threads, |(row, _, _)| check_row(row, shapes))
+                    .map_err(|e| invalid(format!("{input}: {e:#}")))?;
             }
             for (row, own, diff) in rows {
                 if matches!(retention, Retention::Pulse | Retention::Append) {
@@ -779,14 +784,14 @@ impl Host {
                     "the program keeps no output {output:?} for lookups"
                 ))
             })?;
-            let key = spell(key, shape).map_err(HostError::InvalidRead)?;
+            check_value(key, shape).map_err(|e| HostError::InvalidRead(format!("{e:#}")))?;
             if !passed(self.frontier, *at) {
                 return Err(HostError::TooNew);
             }
             if *at < self.floor {
                 return Err(HostError::TooOld(self.floor));
             }
-            Ok(index.get(&key, *at))
+            Ok(index.get(key, *at))
         };
         lookups.iter().map(find).collect()
     }
@@ -1011,9 +1016,8 @@ fn check_inputs(
 /// be less than the milliseconds that Materialize's default compaction window keeps readable.
 const MAX_LOOKBACK: u64 = 100;
 
-/// How many events a decoder reads at a time. One decoder for each event takes nine times as long,
-/// and larger batches gain little and need more memory.
-const DECODE_BATCH: usize = 512;
+/// How many rows are worth another thread.
+const THREAD_ROWS: usize = 1024;
 
 /// The input name of the log's manifest, which no program can use for an input.
 const MANIFEST: &str = "";
@@ -1034,11 +1038,11 @@ pub async fn install(
     if appender.upper() != Some(0) {
         return Err(anyhow!("the log is already in use").into());
     }
-    let row = TextRow {
-        key: String::new(),
-        val: manifest,
+    let row = EncodedRow {
+        key: Bytes::new(),
+        val: manifest.into(),
     };
-    let row = pack_text(MANIFEST, &row);
+    let row = pack_named(MANIFEST, &row);
     appender
         .append(vec![(row, start, 1)], Some(start + 1))
         .await
@@ -1053,37 +1057,40 @@ pub async fn installed(client: &PersistClient, log: ShardId) -> Result<Option<St
         None => u64::MAX,
     };
     for (row, _) in shard::snapshot(client, &log, as_of).await? {
-        let (input, row) = unpack_text(&row);
+        let (input, row) = unpack_named(&row);
         if input == MANIFEST {
-            return Ok(Some(row.val));
+            let manifest = String::from_utf8(row.val.into());
+            return Ok(Some(manifest.context("the manifest is not text")?));
         }
     }
     Err(anyhow!("the log has no manifest").into())
 }
 
-fn pack_text(name: &str, row: &TextRow) -> Row {
+/// A row of the log or the state.
+fn pack_named(name: &str, row: &EncodedRow) -> Row {
     Row::pack_slice(&[
         Datum::String(name),
-        Datum::String(&row.key),
-        Datum::String(&row.val),
+        Datum::Bytes(&row.key),
+        Datum::Bytes(&row.val),
     ])
 }
 
-fn unpack_text(row: &Row) -> (String, TextRow) {
-    let mut text = row.iter().map(|datum| datum.unwrap_str().to_string());
-    let mut next = || text.next().expect("three columns");
-    let name = next();
-    let (key, val) = (next(), next());
-    (name, TextRow { key, val })
+fn unpack_named(row: &Row) -> (String, EncodedRow) {
+    let mut data = row.iter();
+    let mut next = || data.next().expect("three columns");
+    let name = next().unwrap_str().to_string();
+    let mut bytes = || Bytes::copy_from_slice(next().unwrap_bytes());
+    let (key, val) = (bytes(), bytes());
+    (name, EncodedRow { key, val })
 }
 
 /// The changes that an output with [`Retention::Append`] gets from the log.
 ///
 /// Equal events at adjacent times cancel in the log, because the end of the first coincides with the
 /// second. What the log holds at a time is still exactly what was committed then.
-fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(TextRow, u64, i64)> {
+fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(EncodedRow, u64, i64)> {
     updates.sort_by_key(|update| update.time);
-    let mut contents = BTreeMap::<TextRow, i64>::new();
+    let mut contents = BTreeMap::<EncodedRow, i64>::new();
     let mut changes = vec![];
     let mut updates = updates.into_iter().peekable();
     while let Some(Update { row, time, diff }) = updates.next() {
@@ -1107,48 +1114,25 @@ fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(TextRow, u64, i64)> {
     changes
 }
 
-/// Applies `f` to batches of rows that are small enough for one decoder, on several threads. Returns
-/// the results in order, or some error.
-fn in_batches<R: Send>(
-    rows: &[(TextRow, u64, i64)],
+/// Applies `f` to all rows, on several threads if there are many. Returns the results in order, or
+/// some error.
+fn in_parallel<T: Sync, R: Send>(
+    rows: &[T],
     threads: usize,
-    f: impl Fn(&[(TextRow, u64, i64)]) -> Result<R, String> + Sync,
-) -> Result<Vec<R>, String> {
-    let work = |rows: &[_]| {
-        rows.chunks(DECODE_BATCH)
-            .map(&f)
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let share = rows.len().div_ceil(threads).next_multiple_of(DECODE_BATCH);
+    f: impl Fn(&T) -> Result<R, anyhow::Error> + Sync,
+) -> Result<Vec<R>, anyhow::Error> {
+    let share = rows.len().div_ceil(threads).max(THREAD_ROWS);
     if share >= rows.len() {
-        return work(rows);
+        return rows.iter().map(f).collect();
     }
+    let work = |rows: &[T]| rows.iter().map(&f).collect::<Result<Vec<_>, _>>();
     thread::scope(|scope| {
-        let threads: Vec<_> = rows
-            .chunks(share)
-            .map(|rows| scope.spawn(|| work(rows)))
-            .collect();
+        let threads = rows.chunks(share);
+        let threads: Vec<_> = threads.map(|rows| scope.spawn(|| work(rows))).collect();
         let results = threads.into_iter().map(|t| t.join().expect("no panics"));
-        Ok(results
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect())
+        let results = results.collect::<Result<Vec<_>, _>>()?;
+        Ok(results.into_iter().flatten().collect())
     })
-}
-
-fn pack_append(
-    updates: &[(TextRow, u64, i64)],
-    shapes: &ColumnShapes,
-    codec: &RowCodec,
-) -> Result<Vec<(Row, u64, i64)>, String> {
-    let rows = value::parse(updates.iter().map(|(row, _, _)| row), shapes)?;
-    let rows = rows.into_iter().zip_eq(updates);
-    let rows = rows.map(|((key, val), (_, time, diff))| {
-        let row = codec.decode(key, val).map_err(|e| format!("{e:#}"))?;
-        Ok((row, *time, *diff))
-    });
-    rows.collect()
 }
 
 /// Feeds the saved contents from `begin` through `end` to the inputs that take them. Returns when
@@ -1165,12 +1149,12 @@ async fn restore(
         .map(|saved| (saved.name.as_str(), saved.momentary))
         .collect();
     let mut origin = None;
-    for (name, update) in read_text(client, state, begin, end.checked_add(1)).await? {
+    for (name, update) in read_named(client, state, begin, end.checked_add(1)).await? {
         if update.time > end {
             continue;
         }
         if name == ORIGIN {
-            origin = update.row.key.parse().ok();
+            origin = Input(&update.row.key).uint().ok();
             continue;
         }
         let momentary = momentary
@@ -1203,14 +1187,14 @@ async fn read_log(
     if !passed(upper, start) {
         return Ok(vec![]);
     }
-    let mut events = read_text(client, log, start, upper).await?;
+    let mut events = read_named(client, log, start, upper).await?;
     events.retain(|(input, _)| input != MANIFEST);
     Ok(events)
 }
 
 /// Reads the named rows of the log or the state up to `upper` or a little later, moving updates
 /// before `start` to it.
-async fn read_text(
+async fn read_named(
     client: &PersistClient,
     shard: &Collection,
     start: u64,
@@ -1229,9 +1213,8 @@ async fn read_text(
                 ListenEvent::Progress(progress) => reached = from_antichain(&progress),
                 ListenEvent::Updates(updates) => {
                     for ((data, ()), time, diff) in updates {
-                        let (input, text) = unpack_text(&row(data)?);
+                        let (input, row) = unpack_named(&row(data)?);
                         let time = u64::from(time).max(start);
-                        let row = text;
                         events.push((input, Update { row, time, diff }));
                     }
                 }

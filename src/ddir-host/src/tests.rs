@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use differential_dataflow::consolidation::consolidate_updates;
 use futures::future::join_all;
+use mz_ddir_client::wire::{write_byte_list, write_int};
 use mz_ddir_client::{Answer, Lookup, Query};
 use mz_ore::metrics::MetricsRegistry;
 use mz_persist_client::Diagnostics;
@@ -44,6 +45,59 @@ const UPSERT: &str = r#"
     output table = kept + written;
     set before = table;
 "#;
+
+/// The bytes of a value in the spelling that DDIR's own feeds use. A float needs a point.
+fn encoded(text: impl AsRef<str>) -> Bytes {
+    fn item<'a>(text: &'a str, out: &mut Vec<u8>) -> &'a str {
+        let items = |mut rest: &'a str| {
+            let mut items = vec![];
+            while !rest.starts_with(')') {
+                let mut item_bytes = vec![];
+                let start = rest;
+                rest = item(rest, &mut item_bytes);
+                items.push((&start[..start.len() - rest.len()], item_bytes));
+                rest = rest.strip_prefix(',').unwrap_or(rest);
+            }
+            (items, &rest[1..])
+        };
+        if let Some(rest) = text.strip_prefix("tuple(") {
+            let (fields, rest) = items(rest);
+            if fields.is_empty() {
+                out.push(0);
+            }
+            fields.iter().for_each(|(_, bytes)| out.extend(bytes));
+            return rest;
+        }
+        if let Some(rest) = text.strip_prefix("list(") {
+            let (elements, rest) = items(rest);
+            let bytes = elements.iter().map(|(text, _)| text.parse::<u8>());
+            if let Ok(bytes) = bytes.collect::<Result<Vec<_>, _>>() {
+                write_byte_list(out, &bytes);
+            } else {
+                encoding::write_header(out, elements.len());
+                elements.iter().for_each(|(_, bytes)| out.extend(bytes));
+            }
+            return rest;
+        }
+        if let Some(rest) = text.strip_prefix("inject(") {
+            let (lane, rest) = rest.split_once(',').unwrap();
+            write_uint(out, lane.parse().unwrap());
+            return item(rest, out).strip_prefix(')').unwrap();
+        }
+        let end = text.find([',', ')']).unwrap_or(text.len());
+        match text[..end].parse() {
+            Ok(x) => write_int(out, x),
+            Err(_) => out.extend(text[..end].parse::<f64>().unwrap().to_le_bytes()),
+        }
+        &text[end..]
+    }
+    let mut out = vec![];
+    assert_eq!(item(text.as_ref(), &mut out), "");
+    out.into()
+}
+
+/// The bytes of no value.
+const INVALID: Bytes = Bytes::from_static(&[128]);
 
 fn desc(columns: &[(&str, SqlScalarType, bool)]) -> RelationDesc {
     let mut desc = RelationDesc::builder();
@@ -239,8 +293,8 @@ async fn run(scenario: &Scenario, crash: Option<Crash>) -> Vec<Vec<(String, u64,
         let event = Event {
             at: None,
             input: label.into(),
-            key: row.0,
-            val: row.1,
+            key: encoded(row.0),
+            val: encoded(row.1),
             diff: 1,
         };
 
@@ -416,19 +470,19 @@ async fn second_host_fences_first() {
         ("b", SqlScalarType::Int64, false),
     ]);
     config.outputs.insert("y".into(), y);
-    let event = |key: &str| Event {
+    let event = |key| Event {
         at: None,
         input: "x".into(),
-        key: key.into(),
-        val: "0".into(),
+        key,
+        val: encoded("0"),
         diff: 1,
     };
     let mut first = Host::start(&client, config.clone()).await.unwrap();
     let mut second = Host::start(&client, config).await.unwrap();
-    let invalid = second.commit(vec![event("oops")], 1).await;
+    let invalid = second.commit(vec![event(INVALID)], 1).await;
     assert!(matches!(invalid, Err(HostError::InvalidEvent(_))));
-    let time = second.commit(vec![event("1")], 1).await.unwrap();
-    let fenced = first.commit(vec![event("2")], 1).await;
+    let time = second.commit(vec![event(encoded("1"))], 1).await.unwrap();
+    let fenced = first.commit(vec![event(encoded("2"))], 1).await;
     assert!(matches!(fenced, Err(HostError::Fenced { .. })));
     second.settle(time).await.unwrap();
 }
@@ -689,8 +743,8 @@ async fn run_timed(program: &str, restart: bool) -> (Vec<(String, u64, i64)>, us
                 let event = Event {
                     at: None,
                     input: ["x", "y"][usize::try_from(next(2)).unwrap()].into(),
-                    key: next(4).to_string(),
-                    val: (1 + next(4)).to_string(),
+                    key: encoded(next(4).to_string()),
+                    val: encoded((1 + next(4)).to_string()),
                     diff: 1,
                 };
                 present.push(event.clone());
@@ -786,7 +840,7 @@ async fn a_replay_is_not_seen() {
     let host = Host::start(&client, config).await.unwrap();
     let lookup = Lookup {
         output: "out".into(),
-        key: "1".into(),
+        key: encoded("1"),
         at: 40_000,
     };
     assert!(host.lookup(&[lookup]).unwrap()[0].is_empty());
@@ -831,8 +885,8 @@ async fn program_is_installed_once() {
     let event = Event {
         at: None,
         input: "x".into(),
-        key: "1".into(),
-        val: "2".into(),
+        key: encoded("1"),
+        val: encoded("2"),
         diff: 1,
     };
     for _ in 0..2 {
@@ -908,8 +962,8 @@ async fn followed() -> (Host, changes::Reader, impl Sized) {
         let event = Event {
             at: None,
             input: input.into(),
-            key: key.into(),
-            val: val.into(),
+            key: encoded(key),
+            val: encoded(val),
             diff: 1,
         };
         assert_eq!(host.commit(vec![event], at).await.unwrap(), at);
@@ -922,7 +976,7 @@ async fn followed() -> (Host, changes::Reader, impl Sized) {
 }
 
 /// The changes to `available` that `cuts` completes before `until`.
-async fn available(outputs: &changes::Reader, from: Option<u64>) -> Vec<(u64, String, i64)> {
+async fn available(outputs: &changes::Reader, from: Option<u64>) -> Vec<(u64, Bytes, i64)> {
     use futures::StreamExt;
     let names = ["decisions".to_string(), "available".to_string()];
     let mut cuts = outputs
@@ -950,13 +1004,13 @@ async fn changes_start_from_contents_or_a_time() {
     let (_host, outputs, _history) = followed().await;
     let owned = |changes: &[(u64, &str, i64)]| -> Vec<_> {
         let changes = changes.iter();
-        changes.map(|(t, v, d)| (*t, v.to_string(), *d)).collect()
+        changes.map(|(t, v, d)| (*t, encoded(v), *d)).collect()
     };
     // A claim's amount is taken off at the time after it.
     let last = [(10, "3", 1), (10, "6", -1)];
     assert_eq!(available(&outputs, None).await, owned(&[(10, "3", 1)]));
     assert_eq!(available(&outputs, Some(10)).await, owned(&last));
-    let middle = [(6, "10", -1), (6, "6", 1)];
+    let middle = [(6, "6", 1), (6, "10", -1)];
     assert_eq!(
         available(&outputs, Some(2)).await,
         owned(&[&middle[..], &last[..]].concat())
@@ -983,8 +1037,8 @@ async fn changes_do_not_wait_until_they_are_durable() {
     let claim = |id: u64| Event {
         at: None,
         input: "claims".into(),
-        key: format!("tuple(list(97),{id})"),
-        val: "0".into(),
+        key: encoded(format!("tuple(list(97),{id})")),
+        val: encoded("0"),
         diff: 1,
     };
     assert_eq!(prompt.next().await.unwrap().unwrap().upper, Some(11));
@@ -1026,8 +1080,8 @@ async fn changes_do_not_wait_until_they_are_durable() {
 #[cfg_attr(miri, ignore)] // too slow
 async fn lookups_read_held_times() {
     let (mut host, _outputs, _history) = followed().await;
-    let find = async |host: &Host, output: &str, key: &str, at| {
-        let (output, key) = (output.into(), key.into());
+    let find = async |host: &Host, output: &str, key: Bytes, at| {
+        let output = output.into();
         let found = host.lookup(&[Lookup { output, key, at }])?;
         Ok::<_, HostError>(
             found
@@ -1037,24 +1091,34 @@ async fn lookups_read_held_times() {
                 .collect::<Vec<_>>(),
         )
     };
-    let one = |val: &str| vec![(val.to_string(), 1)];
+    let one = |val: &str| vec![(encoded(val), 1)];
     for (at, val) in [(1, "10"), (5, "10"), (6, "6"), (9, "6"), (10, "3")] {
-        let found = find(&host, "available", "list(97)", at).await.unwrap();
+        let found = find(&host, "available", encoded("list(97)"), at)
+            .await
+            .unwrap();
         assert_eq!(found, one(val), "at {at}");
     }
-    assert_eq!(find(&host, "available", "list(98)", 9).await.unwrap(), []);
+    assert_eq!(
+        find(&host, "available", encoded("list(98)"), 9)
+            .await
+            .unwrap(),
+        []
+    );
     let lookups = [("list(97)", 9), ("list(98)", 9), ("list(97)", 1)].map(|(key, at)| Lookup {
         output: "available".into(),
-        key: key.into(),
+        key: encoded(key),
         at,
     });
     let found = host.lookup(&lookups).unwrap();
-    let vals = found.iter().map(|rows| rows.iter().map(|f| &*f.val));
+    let vals = found.iter().map(|rows| rows.iter().map(|f| f.val.clone()));
     let vals: Vec<Vec<_>> = vals.map(Iterator::collect).collect();
-    assert_eq!(vals, [vec!["6"], vec![], vec!["10"]]);
-    let early = find(&host, "available", "list(97)", 11).await;
+    assert_eq!(vals, [vec![encoded("6")], vec![], vec![encoded("10")]]);
+    let early = find(&host, "available", encoded("list(97)"), 11).await;
     assert!(matches!(early, Err(HostError::TooNew)), "{early:?}");
-    for (output, key) in [("decisions", "tuple(list(97),1)"), ("available", "list(")] {
+    for (output, key) in [
+        ("decisions", encoded("tuple(list(97),1)")),
+        ("available", INVALID),
+    ] {
         let invalid = find(&host, output, key, 9).await;
         assert!(
             matches!(invalid, Err(HostError::InvalidRead(_))),
@@ -1065,9 +1129,11 @@ async fn lookups_read_held_times() {
     host.trim(6);
     // Going back is not an error, and changes nothing.
     host.trim(3);
-    let late = find(&host, "available", "list(97)", 5).await;
+    let late = find(&host, "available", encoded("list(97)"), 5).await;
     assert!(matches!(late, Err(HostError::TooOld(6))), "{late:?}");
-    let found = find(&host, "available", "list(97)", 6).await.unwrap();
+    let found = find(&host, "available", encoded("list(97)"), 6)
+        .await
+        .unwrap();
     assert_eq!(found, one("6"));
 }
 
@@ -1075,8 +1141,8 @@ fn small_claim(id: u64, at: Option<u64>) -> Event {
     Event {
         at,
         input: "claims".into(),
-        key: format!("tuple(list(97),{id})"),
-        val: "1".into(),
+        key: encoded(format!("tuple(list(97),{id})")),
+        val: encoded("1"),
         diff: 1,
     }
 }
@@ -1095,10 +1161,10 @@ async fn requests_do_not_wait_for_a_step() {
     }
     let find = |at| Lookup {
         output: "available".into(),
-        key: "list(97)".into(),
+        key: encoded("list(97)"),
         at,
     };
-    assert_eq!(host.lookup(&[find(10)]).unwrap()[0][0].val, "3");
+    assert_eq!(host.lookup(&[find(10)]).unwrap()[0][0].val, encoded("3"));
     let early = host.lookup(&[find(20)]);
     assert!(matches!(early, Err(HostError::TooNew)), "{early:?}");
     host.complete(20).await.unwrap();
@@ -1113,7 +1179,8 @@ async fn requests_do_not_wait_for_a_step() {
         (23, vec![]),
     ] {
         let found = host.lookup(&[find(at)]).unwrap();
-        let vals: Vec<_> = found[0].iter().map(|found| &*found.val).collect();
+        let vals: Vec<_> = found[0].iter().map(|found| found.val.clone()).collect();
+        let left: Vec<_> = left.into_iter().map(encoded).collect();
         assert_eq!(vals, left, "at {at}");
     }
 }
@@ -1163,8 +1230,8 @@ async fn a_commit_can_have_events_at_earlier_times() {
     let limit = |at| Event {
         at,
         input: "limits".into(),
-        key: "list(97)".into(),
-        val: "3".into(),
+        key: encoded("list(97)"),
+        val: encoded("3"),
         diff: 1,
     };
     let apart = decided(
@@ -1210,11 +1277,12 @@ async fn a_commit_can_have_events_at_earlier_times() {
     host.settle(20).await.unwrap();
     let find = |at| Lookup {
         output: "available".into(),
-        key: "list(97)".into(),
+        key: encoded("list(97)"),
         at,
     };
     let found = host.lookup(&[find(11), find(12)]).unwrap();
-    assert_eq!((&*found[0][0].val, &*found[1][0].val), ("3", "2"));
+    assert_eq!(found[0][0].val, encoded("3"));
+    assert_eq!(found[1][0].val, encoded("2"));
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -1224,8 +1292,8 @@ async fn events_can_have_consecutive_times() {
     let claim = |id: u64| Event {
         at: None,
         input: "claims".into(),
-        key: format!("tuple(list(97),{id})"),
-        val: "1".into(),
+        key: encoded(format!("tuple(list(97),{id})")),
+        val: encoded("1"),
         diff: 1,
     };
     for (id, at) in [(3, 20), (4, 21)] {
@@ -1238,12 +1306,12 @@ async fn events_can_have_consecutive_times() {
     host.settle(22).await.unwrap();
     let lookup = Lookup {
         output: "available".into(),
-        key: "list(97)".into(),
+        key: encoded("list(97)"),
         at: 22,
     };
     let found = host.lookup(&[lookup]);
     // Every claim counted once, so every pulse ended.
-    assert_eq!(found.unwrap()[0][0].val, "1");
+    assert_eq!(found.unwrap()[0][0].val, encoded("1"));
     let kept = outputs.kept().await.unwrap();
     assert_eq!(kept.at, 22);
     let inputs: Vec<_> = kept.events.iter().map(|e| (&*e.input, e.diff)).collect();
@@ -1302,7 +1370,7 @@ async fn client_responds_at_the_time_of_a_change() {
         let cut = cuts.next().await.unwrap().unwrap();
         if let Some(changes) = cut.changes.get("limits") {
             assert_eq!(cut.upper, Some(20));
-            assert_eq!(changes[0].key, "list(97)");
+            assert_eq!(changes[0].key, encoded("list(97)"));
             break changes[0].time;
         }
     };
@@ -1315,8 +1383,8 @@ async fn client_responds_at_the_time_of_a_change() {
     let claim = Event {
         at: None,
         input: "claims".into(),
-        key: "tuple(list(97),1)".into(),
-        val: "4".into(),
+        key: encoded("tuple(list(97),1)"),
+        val: encoded("4"),
         diff: 1,
     };
     assert_eq!(host.commit(vec![claim], time).await.unwrap(), time);
@@ -1437,12 +1505,12 @@ async fn places() -> (PersistClient, Config, Host) {
 fn named(name: &str, at: Option<u64>) -> Query {
     let program = "input index : (List(int), int); input wanted : (List(int), ());
         output found = wanted | join(index, (_, (_, id)) -> (id, ()));";
-    let bytes: Vec<_> = name.bytes().map(|b| b.to_string()).collect();
-    let key = format!("list({})", bytes.join(","));
+    let mut key = vec![];
+    write_byte_list(&mut key, name.as_bytes());
     Query {
         program: program.into(),
         inputs: BTreeMap::from([("index".into(), "by_name".into())]),
-        params: BTreeMap::from([("wanted".into(), vec![(key, "tuple()".into())])]),
+        params: BTreeMap::from([("wanted".into(), vec![(key.into(), encoded("tuple()"))])]),
         at,
     }
 }
@@ -1492,7 +1560,7 @@ async fn bad_queries_leave_the_good_ones_alone() {
         with(|q| drop(q.inputs.insert("index".into(), "nope".into()))),
         with(|q| q.inputs.clear()),
         with(|q| drop(q.params.insert("nope".into(), vec![]))),
-        with(|q| q.params.get_mut("wanted").unwrap()[0].0 = "7".into()),
+        with(|q| q.params.get_mut("wanted").unwrap()[0].0 = INVALID),
     ];
     // These run together.
     let asked = bad.into_iter().enumerate().map(|(i, bad)| {
@@ -1508,7 +1576,7 @@ async fn bad_queries_leave_the_good_ones_alone() {
             );
             assert_eq!(
                 good.unwrap().outputs["found"],
-                [("1".into(), "tuple()".into(), 1)]
+                [(encoded("1"), encoded("tuple()"), 1)]
             );
         }
     });
@@ -1534,13 +1602,15 @@ const EVERYTHING: &str = "input index : (List(int), int); input wanted : (List(i
     output limited = limit | join(least, (_, (a, b)) -> (a, b));";
 
 fn everything(wanted: &[(&str, i64)]) -> Query {
-    let rows = wanted.iter().map(|(k, n)| (k.to_string(), n.to_string()));
+    let rows = wanted
+        .iter()
+        .map(|(k, n)| (encoded(k), encoded(n.to_string())));
     Query {
         program: EVERYTHING.into(),
         inputs: BTreeMap::from([("index".into(), "by_name".into())]),
         params: BTreeMap::from([
             ("wanted".into(), rows.collect()),
-            ("limit".into(), vec![("tuple()".into(), "4".into())]),
+            ("limit".into(), vec![(encoded("tuple()"), encoded("4"))]),
         ]),
         at: None,
     }
@@ -1632,7 +1702,7 @@ async fn numbers_that_are_not_literals_stay_apart() {
             Query {
                 program: program.replace('N', n),
                 inputs: BTreeMap::new(),
-                params: BTreeMap::from([(label.into(), vec![(n.into(), "9".into())])]),
+                params: BTreeMap::from([(label.into(), vec![(encoded(n), encoded("9"))])]),
                 at: Some(9),
             }
         };
@@ -1717,21 +1787,21 @@ async fn append(crash: Option<Crash>) -> Vec<(String, u64, i64)> {
         ("words".into(), words.clone()),
     ]);
     hold(&client, words.shard, &CriticalReaderId::new()).await;
-    let event = |input: &str, key: String, val: String, diff| Event {
+    let event = |input: &str, key: &str, val: &str, diff| Event {
         at: None,
         input: input.into(),
-        key,
-        val,
+        key: encoded(key),
+        val: encoded(val),
         diff,
     };
     let reader = CriticalReaderId::new();
     let mut host = Host::start(&client, config.clone()).await.unwrap();
     for round in 1..12u64 {
         // Most rounds append the same row, whose events cancel in the log. Some append nothing.
-        let mut events = vec![event("state", "list(97)".into(), round.to_string(), 1)];
+        let mut events = vec![event("state", "list(97)", &round.to_string(), 1)];
         if round > 1 {
             let old = (round - 1).to_string();
-            events.push(event("state", "list(97)".into(), old, -1));
+            events.push(event("state", "list(97)", &old, -1));
         }
         for n in 0..round % 4 {
             let word = if n == 1 {
@@ -1740,7 +1810,7 @@ async fn append(crash: Option<Crash>) -> Vec<(String, u64, i64)> {
                 "inject(1,list(98))"
             };
             let key = format!("tuple({word},inject(1,{n}))");
-            events.push(event("words", key, "tuple()".into(), 1));
+            events.push(event("words", &key, "tuple()", 1));
         }
         host.crash = crash;
         let committed = host.commit(events.clone(), round).await;
@@ -1843,8 +1913,8 @@ async fn undeclared_collections_are_streams() {
         changes.map(|c| (c.key.clone(), c.time)).collect()
     };
     assert_eq!(cut.upper, Some(5));
-    let first = "tuple(1,inject(0,tuple()))".to_string();
-    let second = "tuple(2,inject(1,list(97)))".to_string();
+    let first = encoded("tuple(1,inject(0,tuple()))");
+    let second = encoded("tuple(2,inject(1,list(97)))");
     assert_eq!(keys(&cut), [(first, 4), (second.clone(), 4)]);
 
     follow = reader.follow(changes::Side::Inputs, &names, Some(2));
@@ -1871,13 +1941,12 @@ async fn undeclared_collections_are_streams() {
         assert_eq!((end.upper, keys(&end)), (Some(8), vec![]));
         let ids = contents.iter().map(|(key, time)| {
             assert_eq!(*time, 7);
-            let id = key.trim_start_matches("tuple(").split(',').next();
-            id.unwrap().parse::<u64>().unwrap()
+            Input(key).int().unwrap()
         });
         assert_eq!(ids.collect::<BTreeSet<_>>(), (2..25_003).collect());
         assert_eq!(contents.len(), 25_001);
         let later = parts.next().await.unwrap().unwrap();
-        let added = "tuple(0,inject(0,tuple()))".to_string();
+        let added = encoded("tuple(0,inject(0,tuple()))");
         assert_eq!((later.upper, keys(&later)), (Some(9), vec![(added, 8)]));
     }
     let early = reader.parts(&names, Some(9)).await;
@@ -1886,7 +1955,7 @@ async fn undeclared_collections_are_streams() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
 #[cfg_attr(miri, ignore)] // too slow
-async fn events_are_decoded_in_batches() {
+async fn events_are_decoded_on_several_threads() {
     let client = client().await;
     let words = collection(&[
         ("word", SqlScalarType::String, true),
@@ -1905,8 +1974,8 @@ async fn events_are_decoded_in_batches() {
     let event = |input: &str, key: String, val: &str| Event {
         at: None,
         input: input.into(),
-        key,
-        val: val.into(),
+        key: encoded(key),
+        val: encoded(val),
         diff: 1,
     };
     let word = |n: usize| {
@@ -1922,7 +1991,7 @@ async fn events_are_decoded_in_batches() {
     for (i, bad) in [(1400, word(1)), (1401, state(1))] {
         let mut events = events.clone();
         events[i] = Event {
-            key: "7".into(),
+            key: encoded("7"),
             ..bad
         };
         let refused = host.commit(events, 1).await;
@@ -1996,4 +2065,59 @@ fn appends_must_be_outputs_of_their_own() {
         manifest.events.insert("limits".into(), Retention::Keep);
         assert!(error(manifest).contains("reserved name"), "{name:?}");
     }
+}
+
+#[mz_ore::test]
+fn rows_have_one_form() {
+    let list = |shape| Shape::List(Box::new(shape));
+    let key = Shape::Prod(vec![
+        Shape::Int,
+        list(Shape::Int),
+        list(list(Shape::Int)),
+        Shape::Sum(vec![Shape::Unit, Shape::Float]),
+    ]);
+    let val = Shape::Unit;
+    let shapes = (key, val);
+    let rows = [
+        "tuple(0,list(),list(),inject(0,tuple()))",
+        "tuple(-9223372036854775808,list(0,255),list(list(),list(1)),inject(1,-0.0))",
+        "tuple(300,list(0,256),list(list(-1,1)),inject(1,1.5))",
+        "tuple(9223372036854775807,list(1),list(list(7),list(70000)),inject(0,tuple()))",
+    ];
+    let mut decoder = encoding::Decoder::new(&shapes);
+    let mut expected = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        let (key, val) = (encoded(row), encoded("tuple()"));
+        decoder.push(&key, &val, i64::try_from(i).unwrap()).unwrap();
+        let row = EncodedRow { key, val };
+        check_row(&row, &shapes).unwrap();
+        expected.push(row);
+    }
+    let columns = decoder.finish();
+    assert_eq!(columns.diffs.ints().as_ref(), [0, 1, 2, 3]);
+    let back = encoding::encode(columns.keys.root(), columns.vals.root());
+    assert_eq!(back, expected);
+
+    let refused = |bytes: &[u8], shape: &Shape| {
+        let pushed = encoding::Decoder::new(&(shape.clone(), Shape::Unit)).push(bytes, &[0], 1);
+        let checked = check_value(bytes, shape);
+        assert!(pushed.is_err() && checked.is_err(), "{bytes:?}");
+    };
+    for EncodedRow { key, .. } in &expected {
+        for len in 0..key.len() {
+            refused(&key[..len], &shapes.0);
+        }
+        refused(&[key, &[0][..]].concat(), &shapes.0);
+    }
+    // The list 1, which has to be `[3, 1]`.
+    refused(&[2, 2], &list(Shape::Int));
+    // An empty one, which has to be `[0]`.
+    refused(&[1], &list(Shape::Int));
+    refused(&[3, 1], &list(Shape::Unit));
+    refused(&[1], &Shape::Unit);
+    refused(&[2, 0], &Shape::Sum(vec![Shape::Unit, Shape::Int]));
+    refused(
+        &[254, 255, 255, 255, 255, 255, 255, 255, 255, 1],
+        &list(Shape::Int),
+    );
 }
