@@ -56,6 +56,10 @@ def sized(x: bytes) -> bytes:
     return uint(len(x)) + x
 
 
+def message(x: bytes) -> bytes:
+    return len(x).to_bytes(4, "little") + x
+
+
 # The value that the program has as a list of the bytes of a text.
 ADA = uint(2 * len(b"ada") + 1) + b"ada"
 
@@ -95,14 +99,19 @@ def request(
 
 
 def claim(id: int) -> None:
-    # At no time in particular, after nothing, without waiting, and holding nothing.
-    header = uint(0) + uint(0) + uint(0) + uint(0)
+    # At no time in particular, after nothing, without an id, without waiting, and holding nothing.
+    header = (
+        uint(0) + uint(0) + sized(b"") + sized(b"") + uint(0) + uint(0) + sized(b"")
+    )
     names = uint(1) + sized(b"claims")
     # The first name, at the time of the commit, once.
     event = (
         uint(0) + uint(0) + integer(1) + sized(ADA + integer(id)) + sized(integer(1))
     )
-    request("POST", "/events", header + names + uint(1) + event).read()
+    # One frame with one event.
+    end = bytes(4) + (1).to_bytes(4, "little") + (1).to_bytes(8, "little")
+    body = message(header) + message(names + uint(1) + event) + end
+    request("POST", "/events", body).read()
 
 
 def available(at: int) -> list[int]:
