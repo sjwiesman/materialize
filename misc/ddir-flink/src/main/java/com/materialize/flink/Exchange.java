@@ -17,6 +17,7 @@ import org.apache.flink.streaming.api.graph.*;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.partitioner.*;
 import org.apache.flink.streaming.runtime.streamrecord.*;
+import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.util.InstantiationUtil;
 
 @SuppressWarnings({"unchecked", "rawtypes"})
@@ -54,6 +55,7 @@ final class Exchange implements Channels.Target {
 
     private void deliver(StreamElement item) throws Exception {
       if (item.isRecord()) target.record(item.asRecord());
+      else if (item.isWatermarkStatus()) target.status(item.asWatermarkStatus());
       else target.watermark(item.asWatermark());
     }
 
@@ -117,6 +119,10 @@ final class Exchange implements Channels.Target {
       delegate.setInstance(record);
       send(channels.get(partitioner.selectChannel(delegate)), record);
     }
+  }
+
+  public void status(WatermarkStatus status) throws Exception {
+    for (var channel : channels) channel.send(status);
   }
 
   public void watermark(Watermark mark) throws Exception {

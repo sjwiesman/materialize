@@ -29,6 +29,43 @@ event-time windows write `window_sums(k, window_end, total)`. Each source subtas
 needs an event at least one second beyond the window end to advance the
 watermark. An idle subtask can hold the window open.
 
+### Idle windows
+
+[IdleWindows](src/main/java/com/materialize/flink/IdleWindows.java) reads
+`events` and `quiet` with the same schema on a fresh runtime. It takes the
+window parallelism and the idle timeout in milliseconds. Each input has one
+timestamp subtask. Use append-only rows with increasing event times on each
+input. The job sums every row, including repeated IDs.
+
+```sh
+java -cp 'target/ddir-flink.jar:target/dependency/*' com.materialize.flink.Runner \
+  com.materialize.flink.IdleWindows 4 3000
+```
+
+For a restart test, run the following in stages. Start with both rows present,
+then insert the third row while the job is running.
+
+```sql
+INSERT INTO events VALUES (1, 'a', 2, 1000);
+INSERT INTO quiet VALUES (2, 'a', 3, 2000);
+
+INSERT INTO events VALUES (3, 'a', 7, 6000);
+```
+
+Wait until `window_sums` contains `('a', 5000, 5)`. Kill and restart the
+worker at any point, optionally changing window parallelism. After the first
+result is visible, resume the quiet input and let the other one go idle.
+
+```sql
+INSERT INTO quiet VALUES (4, 'a', 100, 3000), (5, 'a', 11, 7000);
+INSERT INTO quiet VALUES (6, 'a', 0, 11000);
+SELECT * FROM window_sums ORDER BY window_end;
+```
+
+Expect exactly `('a', 5000, 5)` and `('a', 10000, 18)` once the second window
+closes. The returning row at 3000 belongs to a closed window and is dropped.
+The row at 7000 still counts. The zero leaves the third window open.
+
 ### Async lookups
 
 [AsyncLookups](src/main/java/com/materialize/flink/AsyncLookups.java) uses the
@@ -80,11 +117,36 @@ the source opts into `.withDeletes()`. Sinks retract DELETE and UPDATE_BEFORE ro
 Assign stable UIDs to keyed, stateful, timestamp, process and multi-input
 operators, including the consumer of a union. Keep channel order stable across
 upgrades. Keep all mutable application state in Flink managed state. Use
-stateless timestamp assigners and bounded, monotonic or serializable watermark
-generators. Async state uses Flink's synchronous adapter. The worker runs
-stages in topological order. Each stage consumes records and watermarks
-in arrival order and takes the minimum watermark across its input channels.
+stateless timestamp assigners and built-in or serializable watermark
+generators. Async state uses Flink's synchronous adapter. The worker rejects
+state v2 descriptors with TTL because the adapter drops the expiry.
 Key selectors must be pure because prefetch also calls them.
+
+## Idle inputs
+
+Use `WatermarkStrategy.withIdleness(timeout)` on
+`assignTimestampsAndWatermarks` with a positive automatic watermark interval.
+Give every downstream operator that receives statuses a stable UID, including
+stateless maps. Without idleness an empty channel can block event time forever.
+
+The worker runs stages in topological order. A timestamp operator with
+idleness processes a step's records before its periodic check. Flink measures
+inactivity in input-position time. The first check that sees no new activity
+starts the timeout. A later check must exceed it. Idle tables normally tick
+about once a second. Split snapshots hold statuses and watermarks until
+the final chunk.
+
+Each input port processes records, watermarks and statuses in channel order.
+Flink takes the minimum over active, aligned channels. When all go idle,
+the port flushes its highest watermark and goes idle. A channel returning
+behind that watermark stays excluded until it catches up. Event time never
+rewinds for late rows. An async wait stays active until queued calls and
+buffered results have drained.
+
+Restarts restore inactivity counters, deadlines, channel statuses and
+watermarks. A timestamp stage that changes width starts active with a fresh
+idle timeout. Repartitioned inputs start at the minimum saved port watermark
+and receive the producers' current statuses before new data.
 
 ## Async I/O
 
@@ -271,6 +333,6 @@ and accumulates until its cut can advance beyond the last commit.
   watermarks and interleaving between input branches. Live cut boundaries
   can change on replay. Only DDIR writes participate in the commit.
   Checkpoint listeners are rejected because a lost commit reply can
-  prevent notification. External effects, idle channels, source throttling,
+  prevent notification. External effects, source throttling,
   bounded inputs and custom operators are outside the prototype.
   See [Plan](src/main/java/com/materialize/flink/Plan.java) for supported operators.

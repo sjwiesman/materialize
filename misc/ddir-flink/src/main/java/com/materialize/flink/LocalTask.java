@@ -29,12 +29,14 @@ import org.apache.flink.runtime.state.*;
 import org.apache.flink.runtime.taskmanager.TaskManagerRuntimeInfo;
 import org.apache.flink.streaming.api.graph.*;
 import org.apache.flink.streaming.api.operators.*;
+import org.apache.flink.streaming.runtime.operators.TimestampsAndWatermarksOperatorFactory;
 import org.apache.flink.streaming.runtime.tasks.*;
 import org.apache.flink.streaming.runtime.tasks.mailbox.MailboxExecutorFactory;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
 
 final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
   final StepClock clock;
+  final StepClock generatorClock;
   final AsyncIo.Mailbox async;
 
   LocalTask(
@@ -48,6 +50,12 @@ final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
     super(environment(plan, checkpoint, node, index, async), clock);
     this.async = async;
     this.clock = clock;
+    // Check for inactivity after this step's records, without delaying other processing timers.
+    generatorClock =
+        plan.idleOutputs.contains(node.getId())
+                && node.getOperatorFactory() instanceof TimestampsAndWatermarksOperatorFactory<?>
+            ? new StepClock(clock.absoluteTimeMillis())
+            : clock;
   }
 
   protected void init() {}
@@ -60,7 +68,7 @@ final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
 
   @Override
   public ProcessingTimeServiceFactory getProcessingTimeServiceFactory() {
-    return executor -> async == null ? clock : async;
+    return executor -> async == null ? generatorClock : async;
   }
 
   void drain() throws Exception {

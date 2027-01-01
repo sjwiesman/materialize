@@ -19,6 +19,7 @@ import org.apache.flink.streaming.api.operators.async.queue.StreamElementQueue;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.*;
 import org.apache.flink.streaming.runtime.tasks.ProcessingTimeService;
+import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.util.clock.SystemClock;
 import org.apache.flink.util.function.ThrowingRunnable;
 
@@ -52,6 +53,15 @@ final class AsyncIo implements AutoCloseable {
     private MailboxExecutor delegate;
     private StreamElementQueue<?> queue;
     private Set<?> delayed;
+    private boolean pendingIdle;
+
+    // Flink queues watermarks but passes statuses straight through. Excluding this channel
+    // before the queue drains could make a pending result late.
+    public void emitWatermarkStatus(WatermarkStatus status) {
+      // A replay can complete with no output before the downstream links are wired.
+      pendingIdle = status.isIdle() && (links.isEmpty() || !queue.isEmpty() || !buffered.isEmpty());
+      if (!pendingIdle) super.emitWatermarkStatus(status);
+    }
 
     @SuppressWarnings("unchecked")
     Mailbox(Executor lane, TypeSerializer<?> serializer) {
@@ -94,11 +104,20 @@ final class AsyncIo implements AutoCloseable {
       }
       buffered.clear();
       drainReady();
+      if (pendingIdle) releaseIdle();
     }
 
     void finish() throws InterruptedException {
       drainReady();
       while (drain && !queue.isEmpty()) this.yield();
+      if (pendingIdle) releaseIdle();
+    }
+
+    private void releaseIdle() {
+      if (queue.isEmpty() && buffered.isEmpty()) {
+        super.emitWatermarkStatus(WatermarkStatus.IDLE);
+        pendingIdle = false;
+      }
     }
 
     // An emission after downstream execution but before snapshot would lose the result.

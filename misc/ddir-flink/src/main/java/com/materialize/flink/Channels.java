@@ -22,6 +22,8 @@ class Channels implements Output<StreamRecord<Object>> {
     void record(StreamRecord<?> record) throws Exception;
 
     void watermark(Watermark mark) throws Exception;
+
+    void status(WatermarkStatus status) throws Exception;
   }
 
   record Link(OutputTag<?> tag, Target target) {}
@@ -52,7 +54,12 @@ class Channels implements Output<StreamRecord<Object>> {
   }
 
   public void emitWatermarkStatus(WatermarkStatus s) {
-    if (s.isIdle()) throw new UnsupportedOperationException("Idle input channels");
+    if (holding) return;
+    try {
+      for (var link : links) link.target.status(s);
+    } catch (Exception e) {
+      throw new IllegalStateException("Status delivery failed", e);
+    }
   }
 
   public void emitLatencyMarker(LatencyMarker marker) {}

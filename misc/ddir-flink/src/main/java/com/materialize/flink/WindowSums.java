@@ -14,6 +14,7 @@ import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.*;
 import org.apache.flink.api.common.state.*;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.streaming.api.datastream.KeyedStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.windowing.WindowFunction;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
@@ -83,6 +84,11 @@ public final class WindowSums {
                 new Column("k", "text"),
                 new Column("id", "bigint"),
                 new Column("n", "bigint")));
+    windows(events);
+  }
+
+  static void windows(KeyedStream<Row, String> events) {
+    var type = Types.ROW(Types.STRING, Types.LONG, Types.LONG);
     events
         .window(TumblingEventTimeWindows.of(Duration.ofSeconds(5)))
         .reduce(

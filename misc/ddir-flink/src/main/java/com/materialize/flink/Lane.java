@@ -13,6 +13,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.types.*;
 
 // Vertices execute in topological order. Subtasks of the same index reuse a thread and a cache.
@@ -29,6 +30,7 @@ final class Lane implements AutoCloseable {
   private final Plan plan;
   final List<Input> pending = new ArrayList<>();
   private List<Host.Event> events = new ArrayList<>();
+  boolean resetValves;
   StateRows metadata;
   long bytes;
 
@@ -65,6 +67,8 @@ final class Lane implements AutoCloseable {
                 }
 
                 public void watermark(Watermark mark) {}
+
+                public void status(WatermarkStatus status) {}
               };
         continue;
       }
@@ -85,10 +89,14 @@ final class Lane implements AutoCloseable {
               index,
               outputs.get(id) instanceof AsyncIo.Mailbox mailbox ? mailbox : null);
       tasks.add(task);
-      Stage stage = new Stage(node, task, outputs.get(id), old, cache, channels);
+      Stage stage =
+          new Stage(node, task, outputs.get(id), old, cache, channels, plan.valves.contains(id));
       stages.put(id, stage);
       try {
         stage.open(old);
+        if (plan.valves.contains(id)
+            && old.get(node.getTransformationUID(), "reset valves") != null) resetValves = true;
+        if (stage.queued()) ready.add(stage);
       } catch (Exception e) {
         cache.queries.check();
         throw new IllegalStateException(
@@ -102,6 +110,10 @@ final class Lane implements AutoCloseable {
       }
       for (int i = 0; i < pipes.size(); i++) pipes.get(i).target = stage.channel(i, ready);
     }
+  }
+
+  void announce() {
+    for (var stage : stages.values()) stage.announce();
   }
 
   void drain(int id) throws Exception {

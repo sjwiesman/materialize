@@ -79,6 +79,8 @@ final class Plan {
   final Map<String, Integer> inputs = new TreeMap<>();
   final Set<String> operators = new HashSet<>();
 
+  final Set<Integer> idleOutputs = new HashSet<>();
+  final Set<Integer> valves = new HashSet<>();
   final Set<Integer> async = new HashSet<>();
   int width = 1;
   int frames = 1;
@@ -165,6 +167,11 @@ final class Plan {
           throw new IllegalArgumentException(
               "Unsupported operator " + n + " (" + type.getName() + "). Use MzSource and MzSink");
         String uid = n.getTransformationUID();
+        if (n.getInEdges().stream().anyMatch(edge -> idleOutputs.contains(edge.getSourceId())))
+          valves.add(n.getId());
+        if (type == TimestampsAndWatermarksOperator.class
+            ? GeneratorState.withIdleness(FlinkInternals.get(f, "watermarkStrategy"))
+            : valves.contains(n.getId())) idleOutputs.add(n.getId());
         Object udf =
             f instanceof UdfStreamOperatorFactory<?> factory ? factory.getUserFunction() : null;
         if (f instanceof AsyncWaitOperatorFactory<?, ?>) {
@@ -183,6 +190,7 @@ final class Plan {
                 || n.getInEdges().size() > 1
                 || type == TimestampsAndWatermarksOperator.class
                 || type == AsyncWaitOperator.class
+                || valves.contains(n.getId())
                 || type == ProcessOperator.class
                 || udf instanceof CheckpointedFunction))
           throw new IllegalArgumentException("Set uid on " + n);

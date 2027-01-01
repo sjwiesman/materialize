@@ -21,6 +21,7 @@ import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.io.RecordProcessorUtils;
 import org.apache.flink.streaming.runtime.operators.TimestampsAndWatermarksOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.util.InstantiationUtil;
 import org.apache.flink.util.function.ThrowingConsumer;
 import org.apache.flink.util.function.ThrowingRunnable;
@@ -38,6 +39,9 @@ final class Stage implements AutoCloseable {
   private final StreamOperator operator;
   private final long[] marks;
   private GeneratorState generator;
+  private final WatermarkInputs inputs;
+  private long loaded = Long.MIN_VALUE;
+  private WatermarkStatus initialStatus;
   private final List<ThrowingRunnable<Exception>> queue = new ArrayList<>();
   private final List<Bytes> keys = new ArrayList<>();
   private final long[] queuedMarks;
@@ -49,7 +53,8 @@ final class Stage implements AutoCloseable {
       Channels output,
       StateRows old,
       StateCache cache,
-      Exchange.Channel[] channels)
+      Exchange.Channel[] channels,
+      boolean valves)
       throws Exception {
     this.node = node;
     this.channels = channels;
@@ -60,6 +65,13 @@ final class Stage implements AutoCloseable {
     marks = new long[channels.length];
     Arrays.fill(marks, Long.MIN_VALUE);
     queuedMarks = marks.clone();
+    inputs =
+        valves
+            ? new WatermarkInputs(
+                this,
+                java.util.stream.IntStream.range(0, marks.length).map(this::port).toArray(),
+                marks)
+            : null;
     StreamOperatorFactory factory = InstantiationUtil.clone(node.getOperatorFactory());
     var config = new StreamConfig(new Configuration());
     config.setOperatorID(new OperatorID());
@@ -85,6 +97,10 @@ final class Stage implements AutoCloseable {
     backend = new RowBackend(uid, old, cache);
   }
 
+  boolean queued() {
+    return !queue.isEmpty();
+  }
+
   void open(StateRows old) throws Exception {
     operator.initializeState(task.initializer(backend));
     operator.open();
@@ -92,24 +108,36 @@ final class Stage implements AutoCloseable {
     if (uid == null && backend.hasOperatorState())
       throw new IllegalArgumentException("Set uid on " + node.getOperatorName());
     if (operator instanceof TimestampsAndWatermarksOperator wm)
-      generator = new GeneratorState(wm, uid, old, task.clock);
-    if (uid != null) {
+      generator = new GeneratorState(wm, uid, old, task.generatorClock);
+    // An unchanged async queue already contains every unconsumed watermark.
+    boolean replay = task.async == null || old.get(uid, "redistributed") != null;
+    if (inputs != null) {
+      inputs.restore(old, uid, operator, replay);
+      if (!queued()) loaded = inputs.watermark();
+    } else if (uid != null) {
       byte[] inputs = old.get(uid, "watermarks");
       if (inputs != null) {
         if (inputs.length != marks.length * 8)
           throw new IllegalStateException("Changed input channels for " + uid);
         ByteBuffer buf = ByteBuffer.wrap(inputs);
-        // An unchanged async queue already contains every unconsumed watermark.
-        boolean replay = task.async == null || old.get(uid, "redistributed") != null;
         for (int i = 0; i < marks.length; i++) {
           if (replay) advance(i, new Watermark(buf.getLong()));
           else marks[i] = buf.getLong();
         }
       }
     }
+    if (generator != null ? generator.tracksIdle() : inputs != null) {
+      boolean idle = generator != null ? generator.idle() : inputs.idle();
+      initialStatus = idle ? WatermarkStatus.IDLE : WatermarkStatus.ACTIVE;
+    }
     System.arraycopy(marks, 0, queuedMarks, 0, marks.length);
     task.drain();
     backend.finishRestore();
+  }
+
+  // New consumers start active and need the status even if it never changes again.
+  void announce() {
+    if (initialStatus != null) output.emitWatermarkStatus(initialStatus);
   }
 
   private int port(int index) {
@@ -129,7 +157,21 @@ final class Stage implements AutoCloseable {
     marks[index] = mark.getTimestamp();
     long after = minimum(port);
     if (after <= before) return;
-    var next = new Watermark(after);
+    watermark(port, new Watermark(after));
+  }
+
+  void enqueue(ThrowingRunnable<Exception> event) {
+    if (node.getStateKeySerializer() != null) keys.add(null);
+    queue.add(event);
+  }
+
+  void status(int port, WatermarkStatus status) throws Exception {
+    if (operator instanceof OneInputStreamOperator one) one.processWatermarkStatus(status);
+    else if (port == 1) ((TwoInputStreamOperator) operator).processWatermarkStatus1(status);
+    else ((TwoInputStreamOperator) operator).processWatermarkStatus2(status);
+  }
+
+  void watermark(int port, Watermark next) throws Exception {
     if (operator instanceof OneInputStreamOperator one) one.processWatermark(next);
     else if (port == 1) ((TwoInputStreamOperator) operator).processWatermark1(next);
     else ((TwoInputStreamOperator) operator).processWatermark2(next);
@@ -175,9 +217,23 @@ final class Stage implements AutoCloseable {
         queue.add(() -> process.accept((StreamRecord) record));
       }
 
-      public void watermark(Watermark mark) throws Exception {
-        if (node.getStateKeySerializer() != null) keys.add(null);
+      public void status(WatermarkStatus status) throws Exception {
+        if (inputs == null) {
+          if (status.isIdle())
+            throw new IllegalStateException("Use withIdleness for idle channels");
+          return;
+        }
         ready.add(Stage.this);
+        inputs.status(index, status);
+      }
+
+      public void watermark(Watermark mark) throws Exception {
+        ready.add(Stage.this);
+        if (inputs != null) {
+          inputs.mark(index, mark);
+          return;
+        }
+        if (node.getStateKeySerializer() != null) keys.add(null);
         queuedMarks[index] = Math.max(queuedMarks[index], mark.getTimestamp());
         queue.add(() -> advance(index, mark));
       }
@@ -188,8 +244,14 @@ final class Stage implements AutoCloseable {
   void hold(boolean hold) {
     if (generator == null) return;
     output.holding = hold;
-    if (!hold && generator.emitted() > Long.MIN_VALUE)
-      output.emitWatermark(new Watermark(generator.emitted()));
+    if (!hold) {
+      if (generator.tracksIdle() && !generator.idle())
+        output.emitWatermarkStatus(WatermarkStatus.ACTIVE);
+      if (generator.emitted() > Long.MIN_VALUE)
+        output.emitWatermark(new Watermark(generator.emitted()));
+      if (generator.tracksIdle() && generator.idle())
+        output.emitWatermarkStatus(WatermarkStatus.IDLE);
+    }
   }
 
   void prefetchTimers(long time, Set<Queries.Key> wanted, Queries.TimerReads reads) {
@@ -197,8 +259,10 @@ final class Stage implements AutoCloseable {
   }
 
   void prefetch(Set<Queries.Key> wanted, Queries.TimerReads reads) {
-    long watermark = Arrays.stream(queuedMarks).min().orElseThrow();
-    if (watermark > Arrays.stream(marks).min().orElseThrow()) {
+    long watermark =
+        inputs == null ? Arrays.stream(queuedMarks).min().orElseThrow() : inputs.watermark();
+    if (watermark > (inputs == null ? Arrays.stream(marks).min().orElseThrow() : loaded)) {
+      loaded = watermark;
       backend.due(true, watermark, wanted, operator, reads);
     }
     int end = Math.min(keys.size(), SLICE);
@@ -223,7 +287,7 @@ final class Stage implements AutoCloseable {
     keys.clear();
     prefetched = 0;
     queue.clear();
-    if (tick) task.clock.advance(task.clock.absoluteTimeMillis());
+    if (tick) task.generatorClock.advance(task.clock.absoluteTimeMillis());
     if (task.async == null) task.drain();
     else task.async.finish();
     if (prepare) operator.prepareSnapshotPreBarrier(time);
@@ -239,6 +303,7 @@ final class Stage implements AutoCloseable {
     }
     var buf = ByteBuffer.allocate(8 * marks.length);
     for (long mark : marks) buf.putLong(mark);
+    if (inputs != null) rows.put(uid, "valves", inputs.save());
     rows.put(uid, "watermarks", buf.array());
     rows.put(uid, "channels", Exchange.Channel.layout(channels));
     rows.put(uid, "max", StateRows.number(Plan.max(node)));

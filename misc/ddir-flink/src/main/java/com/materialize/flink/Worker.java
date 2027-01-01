@@ -124,6 +124,7 @@ final class Worker implements AutoCloseable {
     each(l -> l.open(state, resume ? Optional.of(last.at()) : Optional.empty(), records));
     if (records != null) records.clear();
     links.forEach(Runnable::run);
+    if (!plan.valves.isEmpty() && lanes.stream().anyMatch(l -> l.resetValves)) each(Lane::announce);
     if (!parts && !resume) {
       long start = Math.max(host.now(), Math.incrementExact(last.at()));
       step(Progress.complete(start));

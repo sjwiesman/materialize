@@ -152,7 +152,16 @@ final class StateRows {
       local.data.put(new Label(uid, name), merged);
     }
     var savedChannels = local.get(uid, "channels");
-    if (savedChannels != null && !Arrays.equals(savedChannels, Exchange.Channel.layout(channels))) {
+    boolean changed =
+        savedChannels != null && !Arrays.equals(savedChannels, Exchange.Channel.layout(channels));
+    if ((changed || previous != width) && local.get(uid, "valves") != null) {
+      var saved = new ArrayList<byte[]>();
+      for (int i = 0; i < previous; i++) saved.add(get(uid, scoped(i, "valves")));
+      local.data.remove(new Label(uid, "valves"));
+      local.put(uid, "valves", WatermarkInputs.rescale(saved, channels.length));
+      local.put(uid, "reset valves", number(1));
+    }
+    if (changed) {
       var minima = new HashMap<Integer, Long>();
       var marks = new HashMap<Exchange.Channel, Long>();
       for (int i = 0; i < previous; i++) {
