@@ -193,6 +193,15 @@ async fn queries_find_documents() {
         (title("wildcard", json!("ca?")), vec![3]),
         (title("wildcard", json!("*o*")), vec![1, 2]),
         (title("prefix", json!("ca")), vec![3]),
+        // Terms are looked up by up to three bytes, which can end within a character.
+        (title("prefix", json!("c")), vec![3]),
+        (title("prefix", json!("caf")), vec![3]),
+        (title("prefix", json!("café")), vec![3]),
+        (title("prefix", json!("cafés")), vec![]),
+        (title("prefix", json!("")), vec![1, 2, 3]),
+        (title("wildcard", json!("*")), vec![1, 2, 3]),
+        (title("wildcard", json!("c*t")), vec![3]),
+        (title("wildcard", json!("quick*")), vec![1, 2]),
         (
             title("range", json!({"gte": "fox", "lt": "quick"})),
             vec![1, 3],
@@ -285,10 +294,10 @@ async fn frequent_terms_make_phrases() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
 #[cfg_attr(miri, ignore)] // too slow
-async fn phrases_share_programs() {
+async fn searches_share_programs() {
     let t = animals().await;
     // Queries can run as one if nothing but numbers and lists of them differ.
-    let program = |kind: &str, text: &str| {
+    let program = |kind: &str, text: Json| {
         let body = json!({"query": {kind: {"title": text}}});
         let search = Search::parse(0, &t.index, body.as_object().unwrap(), 0).unwrap();
         let mut program = search.compile(None).unwrap().query.program;
@@ -296,10 +305,21 @@ async fn phrases_share_programs() {
         program
     };
     for kind in ["match_phrase", "match_phrase_prefix"] {
-        let two = program(kind, "quick fox");
-        assert_eq!(two, program(kind, "quick quick"));
-        assert_eq!(two, program(kind, "the quick brown fox"));
+        let two = program(kind, json!("quick fox"));
+        assert_eq!(two, program(kind, json!("quick quick")));
+        assert_eq!(two, program(kind, json!("the quick brown fox")));
     }
+    assert_eq!(
+        program("prefix", json!("a")),
+        program("wildcard", json!("*quick"))
+    );
+    assert_eq!(
+        program("fuzzy", json!("quick")),
+        program(
+            "fuzzy",
+            json!({"value": "lazy", "prefix_length": 1, "max_expansions": 3})
+        )
+    );
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]

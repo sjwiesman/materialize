@@ -27,6 +27,7 @@ use crate::query::{Context, Fuzziness, Object, Pattern, count, flag, known, numb
 use crate::reader::{Frequency, Reader, Size, Term};
 use crate::search::{Search, single_precision};
 use crate::source::Filter;
+use crate::value::Value;
 
 /// How many more spellings to look at than to return, as in OpenSearch.
 const MAX_INSPECTIONS: usize = 5;
@@ -351,14 +352,15 @@ impl Speller {
                 prefix: u32::try_from(prefix).unwrap_or(u32::MAX),
                 transpositions: true,
             };
-            let test = crate::compile::matches(&pattern);
+            let pattern = (self.field, &pattern, Value::Int(*documents));
+            let found = builder.terms([pattern], "int");
             builder.output(
                 &format!("near{i}"),
                 "(List(int), int)",
                 format!(
-                    "{frequency} | filter(((f, _), n) -> ((f, {}) eq, (n, {documents}) gt) and) \
-                     | filter(((_, t), _) -> {test}) | map(((_, t), n) -> (t, n))",
-                    self.field
+                    "{found} | map((f, (t, _, least)) -> ((f, t), least)) \
+                     | join({frequency}, ((_, t), (least, n)) -> (t, (least, n))) \
+                     | filter((_, (least, n)) -> (n, least) gt) | map((t, (_, n)) -> (t, n))"
                 ),
             );
         }

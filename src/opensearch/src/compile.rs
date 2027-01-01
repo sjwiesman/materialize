@@ -26,12 +26,18 @@ use mz_search_functions::positions::{self, Candidate, Positional};
 use crate::error::{Error, Result};
 use crate::functions::{Combine, Computed, Function, Modifier, Number, Several, With};
 use crate::mapping::{Field, FieldType, GROUP_BITS, Index, KeywordKind, Scoring, Space};
-use crate::program::{self, BLOCKS, DOCS, FREQUENCY, NESTED, PAIRS, STATS, quantized};
+use crate::program::{
+    self, BLOCKS, DOCS, FIRST, FREQUENCY, NESTED, PAIRS, STARTS, STATS, VOCABULARY, quantized,
+};
 use crate::query::{Leaf, Limit, Pattern, Query, Relation, ScoreMode, Test, Word, any};
 use crate::value::{self, Shape, Value};
 
 /// The states of a pattern are bits of an integer.
 const MAX_STATES: usize = 60;
+
+/// Keeps the first `most` of `vals`. Unlike `reduce(limit ...)`, this can have another limit for each
+/// of several queries that run as one.
+const FIRST_ONES: &str = "((0, (vals len, most) min) range, vals) gather map ((v, _) -> (v, 1))";
 
 /// How many tokens one can read in the time that a position takes.
 const OCCURRENCE_COST: &str = "5.0";
@@ -277,6 +283,50 @@ impl<'a> Builder<'a> {
         ))
     }
 
+    /// Defines `(field, (term, similarity, extra))` with the terms of each field that match its
+    /// pattern.
+    pub fn terms<'p>(
+        &mut self,
+        patterns: impl IntoIterator<Item = (usize, &'p Pattern, Value)>,
+        extra: &str,
+    ) -> String {
+        let rows = patterns.into_iter().map(|(field, pattern, extra)| {
+            let start = literal_prefix(pattern);
+            let start = &start.as_bytes()[..start.len().min(FIRST)];
+            let json = serde_json::to_string(pattern).expect("has no maps");
+            (
+                Value::Tuple(vec![number(field), start.into()]),
+                Value::Tuple(vec![json.as_str().into(), extra]),
+            )
+        });
+        let shape = format!("((int, List(int)), (List(int), {extra}))");
+        let probes = self.param(&shape, rows);
+        let starts = self.read("starts", STARTS);
+        let vocabulary = self.read("vocabulary", VOCABULARY);
+        self.define(format!(
+            "{probes} | join({starts}, ((f, _), (probe, first)) -> ((f, first), probe)) \
+             | join({vocabulary}, ((f, _), ((pattern, extra), t)) -> \
+             (f, (t, (pattern, t) call search_term, extra))) \
+             | filter((_, (_, similarity, _)) -> (similarity, 0.0) gt)"
+        ))
+    }
+
+    /// Defines `(field, (term, documents))` with the first terms that start with this.
+    fn first_terms(&mut self, field: usize, start: &str, expansions: usize) -> String {
+        let pattern = Pattern::Prefix {
+            text: start.into(),
+            fold: false,
+        };
+        let found = self.terms([(field, &pattern, number(expansions))], "int");
+        let frequency = self.read("frequency", FREQUENCY);
+        self.define(format!(
+            "{found} | map((f, (t, _, most)) -> ((f, t), most)) \
+             | join({frequency}, ((f, t), (most, n)) -> ((f, most), (t, n))) \
+             | reduce(((_, most), vals) -> {FIRST_ONES}) \
+             | map(((f, _), v) -> (f, v))"
+        ))
+    }
+
     fn part<'q>(&self, query: &'q Query, leaves: &mut Vec<&'q Leaf>) -> Part {
         let mut all = |queries: &'q [Query]| {
             let parts = queries.iter().map(|query| self.part(query, leaves));
@@ -409,13 +459,9 @@ impl<'a> Builder<'a> {
                     prefix: Some(expansions),
                     boost,
                 } if terms.len() == 1 => {
-                    let frequency = self.read("frequency", FREQUENCY);
+                    let first = self.first_terms(*field, &terms[0], *expansions);
                     let expanded = self.define(format!(
-                        "{frequency} | filter(((f, t), _) -> ((f, {field}) eq, {}) and) \
-                         | map(((_, t), n) -> ((), (t, n))) \
-                         | reduce(limit {expansions}, (_, vals) -> vals map ((v, _) -> (v, 1))) \
-                         | map((_, (t, n)) -> ({field}, (t, {slot}, 0, {}, n)))",
-                        starts_with(&terms[0]),
+                        "{first} | map((f, (t, n)) -> (f, (t, {slot}, 0, {}, n)))",
                         value::float(*boost)
                     ));
                     found.extend(self.postings(&[expanded], vec![]));
@@ -588,6 +634,7 @@ impl<'a> Builder<'a> {
         let mut constant = vec![];
         let mut blended = vec![];
         let mut exact = (false, false);
+        let (mut fuzzy, mut patterns) = (vec![], vec![]);
         for (slot, leaf) in leaves.iter().enumerate() {
             let Leaf::Words {
                 field,
@@ -608,7 +655,6 @@ impl<'a> Builder<'a> {
             let leaf_scored = &(*leaf_scored && !boolean);
             for word in words {
                 let number = word.number;
-                let boost = value::float(word.boost);
                 match &word.pattern {
                     Pattern::Exact { text: term }
                         if let (Some(blend), true) = (word.blend, *leaf_scored) =>
@@ -628,35 +674,45 @@ impl<'a> Builder<'a> {
                         probes.push((posting(*field, term), probe(slot, number, word.boost, kind)));
                     }
                     pattern @ Pattern::Fuzzy { .. } if *leaf_scored => {
-                        let similarity = likeness(pattern);
-                        let prefix = starts_with(&literal_prefix(pattern));
-                        let frequency = self.read("frequency", FREQUENCY);
-                        // All terms count as if they were as frequent as the most frequent one.
-                        scored.push(self.define(format!(
-                            "{frequency} | filter(((f, t), _) -> ((f, {field}) eq, {prefix}) and) \
-                             | map(((_, t), n) -> ({similarity}, (t, n))) \
-                             | filter((s, _) -> (s, 0.0) gt) \
-                             | map((s, (t, n)) -> (({slot}, {number}), (s neg, t, n))) \
-                             | reduce(limit {}, (_, vals) -> \
-                             let most = vals map (((_, _, n), _) -> n) fold_max in \
-                             (most, vals) cap_list map ((most, ((s, t, _), _)) -> ((s, t, most), 1))) \
-                             | map(((k, w), (s, t, n)) -> \
-                             ({field}, (t, k, w, (s neg, {boost}) mul, n)))",
-                            word.expansions
-                        )));
+                        // The first tells patterns apart that are for the same word.
+                        let extra = Value::Tuple(vec![
+                            self::number(fuzzy.len()),
+                            self::number(slot),
+                            self::number(number),
+                            Value::Float(word.boost),
+                            self::number(word.expansions),
+                        ]);
+                        fuzzy.push((*field, pattern, extra));
                     }
                     pattern => {
-                        let test = matches(pattern);
-                        let prefix = starts_with(&literal_prefix(pattern));
-                        let frequency = self.read("frequency", FREQUENCY);
-                        constant.push(self.define(format!(
-                            "{frequency} | filter(((f, t), _) -> ((f, {field}) eq, {prefix}) and) \
-                             | filter(((_, t), _) -> {test}) \
-                             | map((term, _) -> (term, ({slot}, {number}, 0, {boost}, (0.0, 0.0))))"
-                        )));
+                        let extra = Value::Tuple(vec![
+                            self::number(slot),
+                            self::number(number),
+                            Value::Float(word.boost),
+                        ]);
+                        patterns.push((*field, pattern, extra));
                     }
                 }
             }
+        }
+        if !fuzzy.is_empty() {
+            let found = self.terms(fuzzy, "(int, int, int, float, int)");
+            let frequency = self.read("frequency", FREQUENCY);
+            // All terms count as if they were as frequent as the most frequent one.
+            scored.push(self.define(format!(
+                "{found} | map((f, (t, s, word)) -> ((f, t), (s, word))) \
+                 | join({frequency}, ((f, t), ((s, word), n)) -> ((f, word), (s neg, t, n))) \
+                 | reduce(((_, (_, _, _, _, most)), vals) -> let terms = {FIRST_ONES} in \
+                 let most = terms map (((_, _, n), _) -> n) fold_max in \
+                 (most, terms) cap_list map ((most, ((s, t, _), _)) -> ((s, t, most), 1))) \
+                 | map(((f, (_, k, w, b, _)), (s, t, n)) -> (f, (t, k, w, (s neg, b) mul, n)))"
+            )));
+        }
+        if !patterns.is_empty() {
+            let found = self.terms(patterns, "(int, int, float)");
+            constant.push(self.define(format!(
+                "{found} | map((f, (t, _, (k, w, b))) -> ((f, t), (k, w, 0, b, (0.0, 0.0))))"
+            )));
         }
         if !blended.is_empty() {
             let frequency = self.read("frequency", FREQUENCY);
@@ -781,12 +837,7 @@ impl<'a> Builder<'a> {
             idf()
         ))];
         for (term, expansions) in open.iter().zip(prefix) {
-            let test = starts_with(term);
-            let expanded = self.define(format!(
-                "{frequency} | filter(((f, t), _) -> ((f, {field}) eq, {test}) and) \
-                 | map(((f, t), n) -> (f, (t, n))) \
-                 | reduce(limit {expansions}, (_, vals) -> vals map ((v, _) -> (v, 1)))"
-            ));
+            let expanded = self.first_terms(field, term, expansions);
             places.push(format!(
                 "({expanded} | map((_, (t, _)) -> ((), (t, {}, {}))))",
                 exact.len(),
@@ -952,13 +1003,13 @@ impl<'a> Builder<'a> {
             ))
         } else {
             let frequency = self.read("frequency", FREQUENCY);
-            let tests = times
+            let patterns = times
                 .iter()
-                .map(|(pattern, times)| format!("({}, {times}, 0) select", matches(pattern)));
-            let times = nest(tests, "add", "0");
+                .map(|(pattern, times)| (field, pattern, number(*times)));
+            let found = self.terms(patterns, "int");
             self.define(format!(
-                "{frequency} | filter(((f, _), _) -> (f, {field}) eq) \
-                 | map(((f, t), n) -> (f, (n, {times}))) | filter((_, (_, times)) -> times) \
+                "{found} | map((f, (t, _, times)) -> ((f, t), times)) | scale | count \
+                 | join({frequency}, ((f, _), (times, n)) -> (f, (n, times))) \
                  | join({stats}, (_, ((n, times), (docs, length))) -> \
                  ((), (({}, times to_float) mul, (length to_float, docs to_float) div))) \
                  | reduce((_, vals) -> ((vals map (((w, _), n) -> (w, n to_float) mul) fold_add, \

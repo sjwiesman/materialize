@@ -135,12 +135,18 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+impl From<&[u8]> for Value {
+    fn from(bytes: &[u8]) -> Self {
+        match bytes.is_empty() {
+            true => Value::List(vec![]),
+            false => Value::Bytes(Bytes::copy_from_slice(bytes)),
+        }
+    }
+}
+
 impl From<&str> for Value {
     fn from(text: &str) -> Self {
-        match text.is_empty() {
-            true => Value::List(vec![]),
-            false => Value::Bytes(Bytes::copy_from_slice(text.as_bytes())),
-        }
+        text.as_bytes().into()
     }
 }
 

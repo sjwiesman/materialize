@@ -18,6 +18,10 @@
 //! * `children`: `(document, child)` for each document that names another as its parent.
 //! * `column` and the number of a field: `(document, values)`, with a row for every document.
 //! * `frequency`: `((field, term), documents)`.
+//! * `vocabulary`: `((field, first), term)` with the first [`FIRST`] bytes of each term.
+//! * `starts`: `((field, start), first)` with all that such a `first` starts with, which are nothing
+//!   and itself too. So a pattern finds its terms in the same way however much of their start it
+//!   fixes.
 //! * `stats`: `(field, (documents, tokens))` for the documents with any tokens. Fields without words
 //!   have as many tokens as documents, since their scores do not depend on lengths.
 //! * `blocks`: `((field, term), (block, [(document, length, occurrences)], [positions]))`. Queries
@@ -39,12 +43,18 @@ use crate::value;
 /// The rows of [`docs`](self).
 pub const DOCS: &str = "(int, (List(int), List(int)))";
 pub const FREQUENCY: &str = "((int, List(int)), int)";
+pub const VOCABULARY: &str = "((int, List(int)), List(int))";
+pub const STARTS: &str = "((int, List(int)), List(int))";
 pub const STATS: &str = "(int, (int, int))";
 pub const BLOCKS: &str = "((int, List(int)), (int, List((int, int, int)), List(List(int))))";
 pub const CONFLICTS: &str = "(int, List(int))";
 pub const NESTED: &str = "(int, (int, int, int))";
 /// The rows of `inside` and `children`.
 pub const PAIRS: &str = "(int, int)";
+
+/// How many bytes of a term are the key of the vocabulary. More would make patterns that start with a
+/// wildcard go through more keys.
+pub const FIRST: usize = 3;
 
 /// The name of an output of the index with this number.
 pub fn output(index: usize, name: &str) -> String {
@@ -271,6 +281,18 @@ fn add(manifest: &mut Manifest, number: usize, index: &Index) {
             "{} = {terms} | map((term, _) -> term) | count;",
             publish("frequency")
         ));
+        let vocabulary = output(number, "vocabulary");
+        line(format!(
+            "{} = {} | map(((f, t), _) -> ((f, ((0, (t len, {FIRST}) min) range, t) gather), t));",
+            publish("vocabulary"),
+            output(number, "frequency")
+        ));
+        line(format!(
+            "{} = {vocabulary} | map((key, _) -> key) | distinct \
+             | flatmap((f, t) -> ((f, t), (0, (t len, 1) add) range) cap_list \
+             map (((f, t), n) -> ((f, ((0, n) range, t) gather), t)));",
+            publish("starts")
+        ));
         line(format!(
             "{} = {terms} | map((term, entry) -> ((term, entry.0 {}), entry)) \
              | reduce((_, vals) -> ((vals map (((d, n, times, _), _) -> (d, n, times)), \
@@ -329,7 +351,9 @@ mod tests {
                 "i0_conflicts",
                 "i0_docs",
                 "i0_frequency",
-                "i0_stats"
+                "i0_starts",
+                "i0_stats",
+                "i0_vocabulary"
             ]
         );
     }
