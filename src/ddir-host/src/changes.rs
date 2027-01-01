@@ -307,7 +307,8 @@ impl Reader {
             steps: broadcast::Receiver<Arc<Step>>,
         }
         // The contents at the start can be later than the steps' beginning after a restart.
-        let after = |joined: Upper, start: u64| joined.map(|joined| joined.max(start + 1));
+        // Nothing is left for the steps if the outputs are finished.
+        let after = |joined: Upper, start: u64| Some(joined?.max(start.checked_add(1)?));
         let state = State {
             sent: Some(from.unwrap_or(0)),
             stored: Some(stored),

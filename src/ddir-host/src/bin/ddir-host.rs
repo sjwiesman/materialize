@@ -36,7 +36,7 @@ use mz_ddir_client::{
 };
 use mz_ddir_host::changes::{Frames, Reader, Side};
 use mz_ddir_host::metrics::Metrics;
-use mz_ddir_host::receive::{Arrived, Memory, Received, receive};
+use mz_ddir_host::receive::{Arrived, EVENT_BYTES, Memory, Received, receive};
 use mz_ddir_host::{
     Asker, Config, Host, HostError, Intake, Live, check, describe, install, installed,
 };
@@ -58,7 +58,7 @@ use mz_secrets_cli::SecretsReaderCliArgs;
 use mz_storage_types::sources::Timeline;
 use mz_timestamp_oracle::{TimestampOracle, TimestampOracleConfig};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 /// Persist stores writes below this size inline.
 const INLINE_WRITE_BYTES: usize = 64 * 1024;
@@ -207,6 +207,17 @@ async fn admit(
     }
 }
 
+/// A body that keeps its memory until the client has read nearly all of it.
+fn holding(body: Vec<u8>, taken: OwnedSemaphorePermit) -> Body {
+    /// How much is sent at a time.
+    const PIECE: usize = 1 << 20;
+    let pieces = stream::unfold((Bytes::from(body), taken), async |(mut rest, taken)| {
+        let piece = rest.split_to(rest.len().min(PIECE));
+        (!piece.is_empty()).then_some((Ok::<_, io::Error>(piece), (rest, taken)))
+    });
+    Body::from_stream(pieces)
+}
+
 fn router(server: Server, token: String) -> Router {
     Router::new()
         .route(
@@ -266,7 +277,9 @@ fn router(server: Server, token: String) -> Router {
             post(async |State(server): State<Server>, body: Bytes| {
                 let lookups = read_lookups(&body).map_err(malformed)?;
                 let found = server.send(|tx| Request::Lookup(lookups, tx)).await?;
-                Ok::<_, Failure>(write_found(&found))
+                let bytes = found.iter().flatten().map(|f| EVENT_BYTES + f.val.len());
+                let taken = server.memory.take(bytes.sum()).map_err(failure)?;
+                Ok::<_, Failure>(holding(write_found(&found), taken))
             }),
         )
         .route(
@@ -274,8 +287,9 @@ fn router(server: Server, token: String) -> Router {
             post(async |State(server): State<Server>, body: Bytes| {
                 let query = Query::from_binary(&body).map_err(malformed)?;
                 let asker = server.asker.get().ok_or_else(starting)?;
-                let answer = asker.query(query).await.map_err(failure)?;
-                Ok::<_, Failure>(answer.to_binary())
+                let answer = asker.query(query).await.map_err(failure)?.to_binary();
+                let taken = server.memory.take(answer.len()).map_err(failure)?;
+                Ok::<_, Failure>(holding(answer, taken))
             }),
         )
         .route(
