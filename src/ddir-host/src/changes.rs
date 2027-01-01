@@ -23,10 +23,11 @@ use mz_repr::Row;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::encoding::EncodedRow;
 use crate::live::{Live, Step};
 use crate::shard::{Upper, meet, passed, reached};
-use crate::value::{RowCodec, TextRow, plain_shapes};
-use crate::{HostError, program, shard, unpack_text};
+use crate::value::{RowCodec, plain_shapes};
+use crate::{HostError, program, shard, unpack_named};
 
 type Collections = BTreeMap<String, (Collection, RowCodec)>;
 type Named = Vec<(String, (Collection, RowCodec))>;
@@ -105,7 +106,7 @@ impl Reader {
         let at = upper.map_or(u64::MAX, |upper| upper - 1);
         let rows = shard::snapshot(&self.client, &self.log, at).await?;
         let events = rows.into_iter().filter_map(|(row, diff)| {
-            let (input, TextRow { key, val }) = unpack_text(&row);
+            let (input, EncodedRow { key, val }) = unpack_named(&row);
             self.kept.contains(&input).then_some(Event {
                 at: None,
                 input,
@@ -326,7 +327,7 @@ impl Reader {
     }
 }
 
-/// In the spelling and order of a [`Cut`].
+/// In the form and order of a [`Cut`].
 fn encode<'a>(
     codec: &RowCodec,
     rows: impl Iterator<Item = &'a (Row, u64, i64)>,
@@ -337,7 +338,7 @@ fn encode<'a>(
     consolidate_updates(&mut rows);
     let rows = rows
         .into_iter()
-        .map(|(TextRow { key, val }, time, diff)| Change {
+        .map(|(EncodedRow { key, val }, time, diff)| Change {
             key,
             val,
             time,

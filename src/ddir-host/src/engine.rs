@@ -17,16 +17,13 @@ use std::num::NonZero;
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::anyhow;
-use corgi::Shape;
 use differential_dataflow::consolidation::{consolidate, consolidate_updates};
 use futures::future::try_join_all;
-use interactive::runtime::container::Updates;
-use interactive::runtime::feed::FeedDecoder;
 use interactive::scope_ir::{InputId, Item, Program, Scope, Source};
 use interactive::server::{HostTime, Server, host_point, output_name};
 use interactive::shapes;
 use itertools::Itertools;
-use mz_ddir_client::{Answer, Query};
+use mz_ddir_client::{Answer, Bytes, Query};
 use mz_ore::task::AbortOnDropHandle;
 use mz_repr::Row;
 use timely::progress::Antichain;
@@ -34,9 +31,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 use crate::batch::{self, Merged, untag};
+use crate::encoding::{Decoder, EncodedRow, check_value, encode};
 use crate::index::Entry;
-use crate::value::{ColumnShapes, RowCodec, TextRow, Value, values};
-use crate::{HostError, pack_text};
+use crate::value::{ColumnShapes, RowCodec};
+use crate::{HostError, pack_named};
 
 const PROGRAM: &str = "program";
 
@@ -49,7 +47,7 @@ const MAX_WAITING: usize = 1024;
 /// A signed change to an input.
 #[derive(Clone, Debug)]
 pub struct Update {
-    pub row: TextRow,
+    pub row: EncodedRow,
     pub time: u64,
     pub diff: i64,
 }
@@ -66,13 +64,10 @@ pub enum Format {
 }
 
 impl Format {
-    fn pack(&self, key: Value, val: Value) -> Result<Row, anyhow::Error> {
+    fn pack(&self, row: &EncodedRow) -> Result<Row, anyhow::Error> {
         match self {
-            Format::Relation(codec) => codec.decode(key, val),
-            Format::State(name) => {
-                let (key, val) = (key.to_string(), val.to_string());
-                Ok(pack_text(name, &TextRow { key, val }))
-            }
+            Format::Relation(codec) => codec.decode(row),
+            Format::State(name) => Ok(pack_named(name, row)),
         }
     }
 }
@@ -89,7 +84,7 @@ pub struct Feed {
 #[derive(Debug, Default)]
 pub struct Completed {
     pub outputs: BTreeMap<String, Changes>,
-    /// The same as text, for the outputs that can be looked up. This has every change since the start
+    /// The same as keys and values, for the outputs that can be looked up. This has every change since the start
     /// of the dataflow, because only all of them add up to the contents.
     pub lookups: BTreeMap<String, Vec<Entry>>,
 }
@@ -501,7 +496,11 @@ fn prepare(query: Query) -> Result<Prepared, String> {
     for (label, rows) in &query.params {
         let shape = params.get(label);
         let (key, val) = shape.ok_or_else(|| format!("the query has no input {label}"))?;
-        decode(rows, key, val)?;
+        for row in rows {
+            for (bytes, shape) in [(&row.0, key), (&row.1, val)] {
+                check_value(bytes, shape).map_err(|e| format!("{label}: {e:#}"))?;
+            }
+        }
     }
     Ok(Prepared {
         parsed,
@@ -515,14 +514,6 @@ fn prepare(query: Query) -> Result<Prepared, String> {
 fn repeats(scope: &Scope) -> bool {
     let inner = |item: &Item| matches!(item, Item::Sub(scope) if repeats(scope));
     !scope.vars.is_empty() || scope.items.iter().any(inner)
-}
-
-fn decode(rows: &[(String, String)], key: &Shape, val: &Shape) -> Result<Updates, String> {
-    let mut decoder = FeedDecoder::new(key, val);
-    for (key, val) in rows {
-        decoder.push(key, Some(val), 1)?;
-    }
-    Ok(decoder.finish())
 }
 
 /// The results of all workers, in order.
@@ -631,12 +622,9 @@ fn answer(worker: &mut timely::worker::Worker, server: &mut Server, runs: &[Run]
             let changes = changes.into_iter().filter(|(_, time, _)| *time <= at);
             let tagged = run.tagged.contains(&output);
             let mut rows: Vec<_> = changes
-                .map(|((key, val), _, diff)| {
-                    let (query, key) = match tagged {
-                        true => untag(key).expect("the merged program made it"),
-                        false => (0, key),
-                    };
-                    ((query, key.to_string(), val.to_string()), diff)
+                .map(|(EncodedRow { key, val }, _, diff)| {
+                    let (query, key) = if tagged { untag(&key) } else { (0, key) };
+                    ((query, key, val), diff)
                 })
                 .collect();
             consolidate(&mut rows);
@@ -700,14 +688,17 @@ fn start(
     let point = host_point([at]).map_err(Refused::Invalid)?;
     let installed = server.install_at(worker, name, program, point);
     installed.map_err(Refused::Invalid)?;
-    for (label, (key, val)) in params {
+    for (label, shapes) in params {
         let id = InputId::parse(label);
         // One worker is enough, since operators distribute the rows.
         if worker.index() == 0
             && let Some(rows) = query.params.get(label)
         {
-            let rows = decode(rows, key, val).expect("checked before");
-            let fed = server.feed_columns(name, &id, rows, at);
+            let mut decoder = Decoder::new(shapes);
+            for (key, val) in rows {
+                decoder.push(key, val, 1).expect("checked before");
+            }
+            let fed = server.feed_columns(name, &id, decoder.finish(), at);
             fed.expect("the input starts at this time");
         }
         server
@@ -738,11 +729,11 @@ fn apply(
     for (input, feed) in feeds {
         let id = InputId::parse(&input);
         if !feed.updates.is_empty() {
-            let (key, val) = &inputs[&input];
-            let mut rows = FeedDecoder::new(key, val);
+            let mut rows = Decoder::new(&inputs[&input]);
             let mut times = Vec::with_capacity(feed.updates.len());
             for Update { row, time, diff } in feed.updates {
-                rows.push(&row.key, Some(&row.val), diff)?;
+                let pushed = rows.push(&row.key, &row.val, diff);
+                pushed.map_err(|e| format!("input {input}: {e:#}"))?;
                 times.push(time);
             }
             server.feed_timed(PROGRAM, &id, rows.finish(), times)?;
@@ -766,9 +757,10 @@ fn apply(
     for output in names {
         let changes = take(server, &output_name(PROGRAM, output));
         if lookups.contains(output) {
-            let entries = changes.iter().map(|((key, val), time, diff)| Entry {
-                key: key.to_string().into(),
-                val: val.to_string(),
+            let entries = changes.iter().map(|(row, time, diff)| Entry {
+                // The others of this batch share their memory and can be gone much earlier.
+                key: Bytes::copy_from_slice(&row.key),
+                val: Bytes::copy_from_slice(&row.val),
                 time: *time,
                 diff: *diff,
             });
@@ -779,8 +771,8 @@ fn apply(
         };
         let changes = changes.into_iter();
         let changes = changes.filter(|(_, time, _)| time >= first);
-        let changes = changes.map(|((key, val), time, diff)| {
-            let row = format.pack(key, val);
+        let changes = changes.map(|(row, time, diff)| {
+            let row = format.pack(&row);
             let row = row.map_err(|e| format!("output {output}: {e:#}"))?;
             Ok((row, time, diff))
         });
@@ -792,20 +784,16 @@ fn apply(
 }
 
 /// This worker's share of the changes to a trace since the last call.
-fn take(server: &mut Server, trace: &str) -> Vec<((Value, Value), u64, i64)> {
+fn take(server: &mut Server, trace: &str) -> Vec<(EncodedRow, u64, i64)> {
     let mut rows = vec![];
     for batch in server.take_changes(trace) {
         // A zero time has no lanes.
         let times = batch.times.to_lanes().into_iter().next();
         let times = times.unwrap_or_else(|| vec![0; batch.diffs.len()]);
-        let keys = values(batch.keys.root());
-        let vals = values(batch.vals.root());
+        let encoded = encode(batch.keys.root(), batch.vals.root());
         let diffs = batch.diffs.ints();
-        for (((key, val), time), diff) in
-            keys.into_iter().zip_eq(vals).zip_eq(times).zip_eq(&*diffs)
-        {
-            rows.push(((key, val), time, *diff));
-        }
+        let encoded = encoded.into_iter().zip_eq(times).zip_eq(&*diffs);
+        rows.extend(encoded.map(|((row, time), diff)| (row, time, *diff)));
     }
     rows
 }

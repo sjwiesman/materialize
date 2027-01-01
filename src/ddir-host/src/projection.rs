@@ -361,10 +361,10 @@ mod tests {
         let mut packer = row.packer();
         packer.extend([Datum::String("x"), Datum::Null, Datum::Null, Datum::True]);
         packer.extend([Datum::from(1.5), Datum::Null]);
-        let text = input(&optional, &optional).unwrap().encode(&row).unwrap();
+        let encoded = input(&optional, &optional).unwrap().encode(&row).unwrap();
         assert_eq!(
-            (&*text.key, &*text.val),
-            ("inject(1,1)", "inject(0,tuple())")
+            (&encoded.key[..], &encoded.val[..]),
+            (&[1, 2][..], &[0, 0][..])
         );
     }
 

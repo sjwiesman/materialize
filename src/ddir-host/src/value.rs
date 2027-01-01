@@ -16,35 +16,30 @@
 //! A `jsonb` column takes a field of any shape. Lists and tuples become arrays, and a variant becomes
 //! an object whose one key is the variant's position.
 
-use std::fmt::{self, Write};
-
 use anyhow::{anyhow, bail};
-use corgi::{Field, Shape};
-use interactive::runtime::feed::FeedDecoder;
+use corgi::Shape;
 use itertools::Itertools;
+use mz_ddir_client::Bytes;
+use mz_ddir_client::wire::{Input, write_byte_list, write_int, write_uint};
 use mz_repr::adt::jsonb::{JsonbPacker, JsonbRef};
-use mz_repr::{Datum, RelationDesc, Row, SqlColumnType, SqlScalarType};
+use mz_repr::{Datum, RelationDesc, Row, RowPacker, SqlColumnType, SqlScalarType};
 
 use crate::HostError;
+use crate::encoding::{
+    EncodedRow, ListOf, read_float, read_lane, read_list, read_unit, write_header, write_ints,
+};
 use crate::projection::Projection;
 
 /// The key and value shapes of a DDIR collection.
 pub type ColumnShapes = (Shape, Shape);
 
 /// `Option`'s lanes, in the order DDIR declares them.
-const NONE: usize = 0;
-const SOME: usize = 1;
+const NONE: u8 = 0;
+const SOME: u8 = 1;
 
-/// A key and a value in the text spelling that DDIR feeds read.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TextRow {
-    pub key: String,
-    pub val: String,
-}
-
-/// One DDIR value. Its `Display` is the spelling that a feed reads back.
+/// One DDIR value, for the columns whose shape says nothing about their type.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Value {
+enum Value {
     Int(i64),
     Float(f64),
     List(Vec<Value>),
@@ -52,143 +47,60 @@ pub enum Value {
     Variant(usize, Box<Value>),
 }
 
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut out = String::new();
-        self.write(&mut out);
-        f.write_str(&out)
-    }
-}
-
 impl Value {
-    /// Appends the spelling that DDIR feeds use.
-    ///
-    /// Text is a list of its bytes, so most of what this writes is small integers. Those skip the
-    /// formatting machinery, which made a replayed workload take 10% longer.
-    pub fn write(&self, out: &mut String) {
-        let list = |out: &mut String, name, values: &[Value]| {
-            out.push_str(name);
-            for (i, value) in values.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                value.write(out);
-            }
-            out.push(')');
-        };
-        let written = match self {
-            Value::Int(x @ 0..1000) => {
-                let digit = |n: i64| char::from(b'0' + u8::try_from(n % 10).expect("a digit"));
-                if *x >= 100 {
-                    out.push(digit(x / 100));
-                }
-                if *x >= 10 {
-                    out.push(digit(x / 10));
-                }
-                out.push(digit(*x));
-                Ok(())
-            }
-            Value::Int(x) => write!(out, "{x}"),
-            Value::Float(x) => write!(out, "{x:?}"),
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Value::Int(x) => write_int(out, *x),
+            Value::Float(x) => out.extend_from_slice(&x.to_le_bytes()),
             Value::List(values) => {
-                list(out, "list(", values);
-                Ok(())
-            }
-            Value::Tuple(values) => {
-                list(out, "tuple(", values);
-                Ok(())
-            }
-            Value::Variant(lane, value) => {
-                let lane = write!(out, "inject({lane},");
-                value.write(out);
-                out.push(')');
-                lane
-            }
-        };
-        written.expect("writing to a string succeeds");
-    }
-}
-
-/// The spelling of a key that [`Value`] has, if it fits the shape.
-pub fn spell(key: &str, shape: &Shape) -> Result<String, String> {
-    let mut rows = FeedDecoder::new(shape, &Shape::Unit);
-    rows.push(key, None, 1)?;
-    let rows = rows.finish();
-    Ok(values(rows.keys.root())[0].to_string())
-}
-
-fn decoder<'a>(
-    rows: impl IntoIterator<Item = &'a TextRow>,
-    (key, val): &ColumnShapes,
-) -> Result<FeedDecoder, String> {
-    let mut decoder = FeedDecoder::new(key, val);
-    for row in rows {
-        decoder.push(&row.key, Some(&row.val), 1)?;
-    }
-    Ok(decoder)
-}
-
-/// Fails unless all of these rows fit the shapes.
-pub fn check<'a>(
-    rows: impl IntoIterator<Item = &'a TextRow>,
-    shapes: &ColumnShapes,
-) -> Result<(), String> {
-    decoder(rows, shapes).map(drop)
-}
-
-/// Reads rows back from text, in order, if all of them fit the shapes.
-pub fn parse<'a>(
-    rows: impl IntoIterator<Item = &'a TextRow>,
-    shapes: &ColumnShapes,
-) -> Result<Vec<(Value, Value)>, String> {
-    let rows = decoder(rows, shapes)?.finish();
-    Ok(values(rows.keys.root())
-        .into_iter()
-        .zip_eq(values(rows.vals.root()))
-        .collect())
-}
-
-/// Reads every row of a DDIR column.
-pub fn values(field: Field<'_>) -> Vec<Value> {
-    let child = |i| values(field.child(i).expect("child of its own shape"));
-    match field.shape() {
-        Shape::Int => field.ints().iter().map(|x| Value::Int(*x)).collect(),
-        Shape::Float => field.floats().iter().map(|x| Value::Float(*x)).collect(),
-        Shape::Unit => vec![Value::Tuple(vec![]); field.len()],
-        Shape::Prod(fields) => {
-            let mut rows = vec![Vec::with_capacity(fields.len()); field.len()];
-            for i in 0..fields.len() {
-                for (row, value) in rows.iter_mut().zip_eq(child(i)) {
-                    row.push(value);
+                let ints = values.iter().map(|value| match value {
+                    Value::Int(x) => Some(*x),
+                    _ => None,
+                });
+                match ints.collect::<Option<Vec<_>>>() {
+                    Some(ints) => write_ints(out, &ints),
+                    None => {
+                        write_header(out, values.len());
+                        values.iter().for_each(|value| value.write(out));
+                    }
                 }
             }
-            rows.into_iter().map(Value::Tuple).collect()
+            Value::Tuple(values) if values.is_empty() => out.push(0),
+            Value::Tuple(values) => values.iter().for_each(|value| value.write(out)),
+            Value::Variant(lane, value) => {
+                write_uint(out, u64::try_from(*lane).expect("few lanes"));
+                value.write(out);
+            }
         }
-        Shape::List(_) => {
-            let mut elements = child(0).into_iter();
-            let mut start = 0;
-            let ends = field.ends();
-            ends.iter()
-                .map(|end| {
-                    let len = usize::try_from(end - start).expect("list ends ascend");
-                    start = *end;
-                    Value::List(elements.by_ref().take(len).collect())
-                })
-                .collect()
-        }
-        Shape::Sum(lanes) => {
-            let mut lanes: Vec<_> = (0..lanes.len()).map(|i| child(i).into_iter()).collect();
-            field
-                .tags()
-                .iter()
-                .map(|tag| {
-                    let tag = usize::from(*tag);
-                    let payload = lanes[tag].next().expect("a payload for each tag");
-                    Value::Variant(tag, Box::new(payload))
-                })
-                .collect()
-        }
-        Shape::Opaque(_) => unreachable!("data has concrete shapes"),
+    }
+
+    fn read(input: &mut Input<'_>, shape: &Shape) -> Result<Self, anyhow::Error> {
+        Ok(match shape {
+            Shape::Int => Value::Int(input.int()?),
+            Shape::Float => Value::Float(read_float(input)?),
+            Shape::Unit => {
+                read_unit(input)?;
+                Value::Tuple(vec![])
+            }
+            Shape::Prod(fields) => {
+                let fields = fields.iter().map(|field| Value::read(input, field));
+                Value::Tuple(fields.collect::<Result<_, _>>()?)
+            }
+            Shape::List(item) => match read_list(input, **item == Shape::Int)? {
+                ListOf::Bytes(bytes) => {
+                    Value::List(bytes.iter().map(|x| Value::Int((*x).into())).collect())
+                }
+                ListOf::Elements(len) => {
+                    let items = (0..len).map(|_| Value::read(input, item));
+                    Value::List(items.collect::<Result<_, _>>()?)
+                }
+            },
+            Shape::Sum(lanes) => {
+                let lane = read_lane(input, lanes.len())?;
+                Value::Variant(lane, Box::new(Value::read(input, &lanes[lane])?))
+            }
+            Shape::Opaque(_) => bail!("data has concrete shapes"),
+        })
     }
 }
 
@@ -405,8 +317,8 @@ impl RowCodec {
         })
     }
 
-    /// Spells a Materialize row as DDIR text.
-    pub fn encode(&self, row: &Row) -> Result<TextRow, HostError> {
+    /// The DDIR row of a Materialize row.
+    pub fn encode(&self, row: &Row) -> Result<EncodedRow, HostError> {
         let projected;
         let row = match &self.projection {
             Some(projection) => {
@@ -416,69 +328,52 @@ impl RowCodec {
             }
             None => row,
         };
-        let mut fields = row
-            .iter()
-            .zip_eq(&self.columns)
-            .map(|(datum, (typ, shape))| {
+        let mut out = vec![];
+        let mut fields = row.iter().zip_eq(&self.columns);
+        let mut group = |group: Group| {
+            if group.arity() == 0 {
+                out.push(0);
+            }
+            for (datum, (typ, shape)) in fields.by_ref().take(group.arity()) {
                 if typ.scalar_type == SqlScalarType::Jsonb {
                     let json = JsonbRef::from_datum(datum).to_serde_json();
                     let value = from_json(json, shape).expect("written by `decode`");
-                    return value.to_string();
+                    value.write(&mut out);
+                } else {
+                    write_datum(&mut out, datum, typ);
                 }
-                let mut out = String::new();
-                write_datum(&mut out, datum, typ);
-                out
-            });
-        let mut group = |group: Group| match group {
-            Group::Single => fields.next().expect("arity checked"),
-            Group::Tuple(n) => {
-                let fields: Vec<_> = fields.by_ref().take(n).collect();
-                format!("tuple({})", fields.join(","))
             }
+            out.len()
         };
-        Ok(TextRow {
-            key: group(self.key),
-            val: group(self.val),
+        let middle = group(self.key);
+        group(self.val);
+        let bytes = Bytes::from(out);
+        Ok(EncodedRow {
+            key: bytes.slice(..middle),
+            val: bytes.slice(middle..),
         })
     }
 
-    /// Packs a DDIR row as a Materialize row. Fails if a value is out of range for its column.
-    pub fn decode(&self, key: Value, val: Value) -> Result<Row, anyhow::Error> {
-        let mut fields = Vec::with_capacity(self.columns.len());
-        for (group, value) in [(self.key, key), (self.val, val)] {
-            match (group, value) {
-                (Group::Tuple(_), Value::Tuple(values)) => fields.extend(values),
-                (_, value) => fields.push(value),
-            }
-        }
-        debug_assert_eq!(fields.len(), self.key.arity() + self.val.arity());
+    /// Packs a DDIR row as a Materialize row. Fails if it does not fit the shapes, or a value is out of
+    /// range for its column.
+    pub fn decode(&self, encoded: &EncodedRow) -> Result<Row, anyhow::Error> {
         let mut row = Row::default();
         let mut packer = row.packer();
-        for (value, (typ, _)) in fields.into_iter().zip_eq(&self.columns) {
-            if typ.scalar_type == SqlScalarType::Jsonb {
-                JsonbPacker::new(&mut packer).pack_serde_json(to_json(value)?)?;
-                continue;
+        let mut columns = self.columns.iter();
+        for (group, bytes) in [(self.key, &encoded.key), (self.val, &encoded.val)] {
+            let mut input = Input(bytes);
+            if group.arity() == 0 {
+                read_unit(&mut input)?;
             }
-            let value = match value {
-                Value::Variant(NONE, _) => {
-                    packer.push(Datum::Null);
-                    continue;
+            for (typ, shape) in columns.by_ref().take(group.arity()) {
+                if typ.scalar_type == SqlScalarType::Jsonb {
+                    let value = Value::read(&mut input, shape)?;
+                    JsonbPacker::new(&mut packer).pack_serde_json(to_json(value)?)?;
+                } else {
+                    read_datum(&mut input, typ, &mut packer)?;
                 }
-                Value::Variant(SOME, value) => *value,
-                value => value,
-            };
-            match (&typ.scalar_type, value) {
-                (SqlScalarType::Bool, Value::Int(x)) => packer.push(Datum::from(x != 0)),
-                (SqlScalarType::Int16, Value::Int(x)) => packer.push(Datum::Int16(x.try_into()?)),
-                (SqlScalarType::Int32, Value::Int(x)) => packer.push(Datum::Int32(x.try_into()?)),
-                (SqlScalarType::Int64, Value::Int(x)) => packer.push(Datum::Int64(x)),
-                (SqlScalarType::Float64, Value::Float(x)) => packer.push(Datum::from(x)),
-                (SqlScalarType::Bytes, value) => packer.push(Datum::Bytes(&bytes(value)?)),
-                (SqlScalarType::String, value) => {
-                    packer.push(Datum::String(std::str::from_utf8(&bytes(value)?)?))
-                }
-                (typ, value) => bail!("cannot store {value} as {typ:?}"),
             }
+            input.end()?;
         }
         Ok(row)
     }
@@ -542,58 +437,60 @@ pub fn column_shape(typ: &SqlColumnType) -> Option<Shape> {
     })
 }
 
-fn write_datum(out: &mut String, datum: Datum<'_>, typ: &SqlColumnType) {
+fn write_datum(out: &mut Vec<u8>, datum: Datum<'_>, typ: &SqlColumnType) {
     if typ.nullable {
-        if datum.is_null() {
-            write!(out, "inject({NONE},tuple())").expect("infallible");
-            return;
-        }
-        write!(out, "inject({SOME},").expect("infallible");
+        out.push(if datum.is_null() { NONE } else { SOME });
     }
     match datum {
-        Datum::True => out.push('1'),
-        Datum::False => out.push('0'),
-        Datum::Int16(x) => write!(out, "{x}").expect("infallible"),
-        Datum::Int32(x) => write!(out, "{x}").expect("infallible"),
-        Datum::Int64(x) => write!(out, "{x}").expect("infallible"),
-        Datum::Float64(x) => write!(out, "{:?}", *x).expect("infallible"),
-        Datum::String(x) => write_bytes(out, x.as_bytes()),
-        Datum::Bytes(x) => write_bytes(out, x),
+        Datum::Null => out.push(0),
+        Datum::True => write_int(out, 1),
+        Datum::False => write_int(out, 0),
+        Datum::Int16(x) => write_int(out, x.into()),
+        Datum::Int32(x) => write_int(out, x.into()),
+        Datum::Int64(x) => write_int(out, x),
+        Datum::Float64(x) => out.extend_from_slice(&x.to_le_bytes()),
+        Datum::String(x) => write_byte_list(out, x.as_bytes()),
+        Datum::Bytes(x) => write_byte_list(out, x),
         other => unreachable!("{other:?} in a column of type {typ:?}"),
     }
-    if typ.nullable {
-        out.push(')');
-    }
 }
 
-fn write_bytes(out: &mut String, bytes: &[u8]) {
-    out.push_str("list(");
-    for (i, byte) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write!(out, "{byte}").expect("infallible");
+fn read_datum(
+    input: &mut Input<'_>,
+    typ: &SqlColumnType,
+    packer: &mut RowPacker<'_>,
+) -> Result<(), anyhow::Error> {
+    if typ.nullable && read_lane(input, 2)? == usize::from(NONE) {
+        read_unit(input)?;
+        packer.push(Datum::Null);
+        return Ok(());
     }
-    out.push(')');
+    packer.push(match typ.scalar_type {
+        SqlScalarType::Bool => Datum::from(input.int()? != 0),
+        SqlScalarType::Int16 => Datum::Int16(input.int()?.try_into()?),
+        SqlScalarType::Int32 => Datum::Int32(input.int()?.try_into()?),
+        SqlScalarType::Int64 => Datum::Int64(input.int()?),
+        SqlScalarType::Float64 => Datum::from(read_float(input)?),
+        SqlScalarType::Bytes => Datum::Bytes(read_bytes(input)?),
+        SqlScalarType::String => Datum::String(std::str::from_utf8(read_bytes(input)?)?),
+        _ => unreachable!("other types have no shape"),
+    });
+    Ok(())
 }
 
-fn bytes(value: Value) -> Result<Vec<u8>, anyhow::Error> {
-    let Value::List(values) = value else {
-        bail!("expected a list of bytes, found {value}");
-    };
-    let mut bytes = Vec::with_capacity(values.len());
-    for value in values {
-        match value {
-            Value::Int(x) => bytes.push(u8::try_from(x)?),
-            other => bail!("expected a byte, found {other}"),
-        }
+/// Reads a list whose elements must all be bytes.
+fn read_bytes<'a>(input: &mut Input<'a>) -> Result<&'a [u8], anyhow::Error> {
+    match read_list(input, true)? {
+        ListOf::Bytes(bytes) => Ok(bytes),
+        ListOf::Elements(0) => Ok(&[]),
+        ListOf::Elements(_) => bail!("expected a list of bytes"),
     }
-    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::check_row;
 
     #[mz_ore::test]
     fn jsonb_columns_take_any_shape() {
@@ -615,11 +512,15 @@ mod tests {
         let list = Value::List(vec![Value::Int(1), Value::Int(2)]);
         let val = Value::Tuple(vec![Value::Tuple(vec![list, some(i64::MIN)]), none]);
         let codec = RowCodec::new(&desc, &shapes).unwrap();
-        let row = codec.decode(Value::Int(7), val.clone()).unwrap();
-        let expected = TextRow {
-            key: "7".into(),
-            val: val.to_string(),
+        let (mut key, mut bytes) = (vec![], vec![]);
+        Value::Int(7).write(&mut key);
+        val.write(&mut bytes);
+        let encoded = EncodedRow {
+            key: key.into(),
+            val: bytes.into(),
         };
-        assert_eq!(codec.encode(&row).unwrap(), expected);
+        check_row(&encoded, &shapes).unwrap();
+        let row = codec.decode(&encoded).unwrap();
+        assert_eq!(codec.encode(&row).unwrap(), encoded);
     }
 }

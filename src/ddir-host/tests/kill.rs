@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use mz_build_info::build_info;
-use mz_ddir_client::{Collection, HostConfig, Output, Status, request, status};
+use mz_ddir_client::wire::{write_byte_list, write_int};
+use mz_ddir_client::{Collection, Event, Events, HostConfig, Output, Status, request, status};
 use mz_ddir_host::shard;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::SYSTEM_TIME;
@@ -52,10 +53,26 @@ const TOKEN: &str = "secret";
 /// Sends every event before `until` that is not known to be processed, until all are.
 async fn drive(addr: &str, done: &mut u64, until: u64) {
     while *done < until {
-        let key = format!("tuple(list(97),{done})");
-        let event = json!({"input": "claims", "key": key, "val": "1"});
-        let body = json!({"wait": true, "events": [event]}).to_string();
-        match request(addr, TOKEN, Method::POST, "/events", body.into_bytes()).await {
+        let (mut key, mut val) = (vec![], vec![]);
+        write_byte_list(&mut key, b"a");
+        write_int(&mut key, i64::try_from(*done).unwrap());
+        write_int(&mut val, 1);
+        let event = Event {
+            at: None,
+            input: "claims".into(),
+            key: key.into(),
+            val: val.into(),
+            diff: 1,
+        };
+        let events = Events {
+            at: 0,
+            after: None,
+            wait: true,
+            hold: None,
+            events: vec![event],
+        };
+        let body = events.to_binary().unwrap();
+        match request(addr, TOKEN, Method::POST, "/events", body).await {
             Ok((StatusCode::OK, _)) => *done += 1,
             // The host is starting, or dead.
             _ => tokio::time::sleep(Duration::from_millis(5)).await,

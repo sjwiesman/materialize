@@ -29,9 +29,10 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::StreamExt;
 use mz_build_info::{BuildInfo, build_info};
+use mz_ddir_client::wire::{read_lookups, write_found};
 use mz_ddir_client::{
-    Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, InputDesc, Lookup, Manifest, Query,
-    Status,
+    Bytes, Clock, Events, Found, HOLD_DURATION, Hold, HostConfig, InputDesc, Lookup, Manifest,
+    Query, Status,
 };
 use mz_ddir_host::changes::{Reader, Side};
 use mz_ddir_host::metrics::Metrics;
@@ -195,18 +196,17 @@ fn router(server: Server, token: String) -> Router {
         )
         .route(
             "/events",
-            post(
-                async |State(server): State<Server>, Json(events): Json<Events>| {
-                    let time = server.send(|tx| Request::Commit(events, tx)).await?;
-                    Ok::<_, Failure>(Json(BTreeMap::from([("committed", time)])))
-                },
-            ),
+            post(async |State(server): State<Server>, body: Bytes| {
+                let events = Events::from_binary(&body).map_err(malformed)?;
+                let time = server.send(|tx| Request::Commit(events, tx)).await?;
+                Ok::<_, Failure>(Json(BTreeMap::from([("committed", time)])))
+            }),
         )
         .route(
             "/events",
             get(async |State(server): State<Server>| {
                 let source = server.reader.get().ok_or_else(starting)?;
-                Ok::<_, Failure>(Json(source.kept().await.map_err(failure)?))
+                Ok::<_, Failure>(source.kept().await.map_err(failure)?.to_binary())
             }),
         )
         .route(
@@ -222,22 +222,20 @@ fn router(server: Server, token: String) -> Router {
         )
         .route(
             "/lookup",
-            post(
-                async |State(server): State<Server>, Json(lookups): Json<Vec<Lookup>>| {
-                    let found = server.send(|tx| Request::Lookup(lookups, tx)).await?;
-                    Ok::<_, Failure>(Json(found))
-                },
-            ),
+            post(async |State(server): State<Server>, body: Bytes| {
+                let lookups = read_lookups(&body).map_err(malformed)?;
+                let found = server.send(|tx| Request::Lookup(lookups, tx)).await?;
+                Ok::<_, Failure>(write_found(&found))
+            }),
         )
         .route(
             "/query",
-            post(
-                async |State(server): State<Server>, Json(query): Json<Query>| {
-                    let asker = server.asker.get().ok_or_else(starting)?;
-                    let answer = asker.query(query).await.map_err(failure)?;
-                    Ok::<_, Failure>(Json(answer))
-                },
-            ),
+            post(async |State(server): State<Server>, body: Bytes| {
+                let query = Query::from_binary(&body).map_err(malformed)?;
+                let asker = server.asker.get().ok_or_else(starting)?;
+                let answer = asker.query(query).await.map_err(failure)?;
+                Ok::<_, Failure>(answer.to_binary())
+            }),
         )
         .route(
             "/inputs",
@@ -310,12 +308,12 @@ async fn follow(
         }
     };
     let cuts = cuts.map_err(failure)?;
-    let lines = cuts.map(|cut| {
-        let mut line = serde_json::to_vec(&cut?).map_err(anyhow::Error::from)?;
-        line.push(b'\n');
-        Ok::<_, HostError>(line)
-    });
-    Ok(Body::from_stream(lines))
+    let cuts = cuts.map(|cut| Ok::<_, HostError>(cut?.to_binary()?));
+    Ok(Body::from_stream(cuts))
+}
+
+fn malformed(error: anyhow::Error) -> Failure {
+    (StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
 }
 
 fn starting() -> Failure {

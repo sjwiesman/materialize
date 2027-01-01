@@ -89,8 +89,8 @@ query TTTT
 SHOW COLUMNS FROM home.claims_log
 ----
 input  false  text  (empty)
-key  false  text  (empty)
-val  false  text  (empty)
+key  false  bytea  (empty)
+val  false  bytea  (empty)
 
 # Only the host writes the runtime's tables, and only Materialize creates them.
 
@@ -122,7 +122,7 @@ ALTER MATERIALIZED VIEW limits_mv RENAME TO limits_view
 query T
 SELECT regexp_replace(create_sql, '\[[us]\d+ AS', '[id AS', 'g') FROM mz_tables WHERE name = 'claims_log'
 ----
-CREATE TABLE "materialize"."renamed"."claims_log" ("input" [id AS "pg_catalog"."text"] NOT NULL, "key" [id AS "pg_catalog"."text"] NOT NULL, "val" [id AS "pg_catalog"."text"] NOT NULL) FROM DDIR RUNTIME [id AS "materialize"."renamed"."claims"] (LOG)
+CREATE TABLE "materialize"."renamed"."claims_log" ("input" [id AS "pg_catalog"."text"] NOT NULL, "key" [id AS "pg_catalog"."bytea"] NOT NULL, "val" [id AS "pg_catalog"."bytea"] NOT NULL) FROM DDIR RUNTIME [id AS "materialize"."renamed"."claims"] (LOG)
 
 statement ok
 CREATE VIEW log_inputs AS SELECT input FROM renamed.claims_log

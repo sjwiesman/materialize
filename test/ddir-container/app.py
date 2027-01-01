@@ -20,12 +20,10 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 HOST = urllib.parse.urlparse(os.environ["MZ_DDIR_RUNTIME_URL"]).netloc
-HEADERS = {
-    "Authorization": f"Bearer {os.environ['MZ_DDIR_RUNTIME_TOKEN']}",
-    "Content-Type": "application/json",
-}
+TOKEN = os.environ["MZ_DDIR_RUNTIME_TOKEN"]
 CLAIMS = int(os.environ.get("CLAIMS", "200"))
 MANIFEST = {
     "program": Path("claims.ddp").read_text(),
@@ -45,15 +43,98 @@ MANIFEST = {
 }
 
 
-def request(method: str, path: str, body: object = None) -> http.client.HTTPResponse:
+# `src/ddir-client/src/wire.rs` describes these forms.
+def uint(x: int) -> bytes:
+    return bytes([x]) if x < 128 else bytes([x % 128 + 128]) + uint(x // 128)
+
+
+def integer(x: int) -> bytes:
+    return uint(2 * x if x >= 0 else -2 * x - 1)
+
+
+def sized(x: bytes) -> bytes:
+    return uint(len(x)) + x
+
+
+# The value that the program has as a list of the bytes of a text.
+ADA = uint(2 * len(b"ada") + 1) + b"ada"
+
+
+class Input:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.position = 0
+
+    def take(self, count: int) -> bytes:
+        self.position += count
+        return self.data[self.position - count : self.position]
+
+    def uint(self) -> int:
+        byte = self.take(1)[0]
+        return byte if byte < 128 else byte - 128 + 128 * self.uint()
+
+    def integer(self) -> int:
+        x = self.uint()
+        return -(x // 2) - 1 if x % 2 else x // 2
+
+    def sized(self) -> bytes:
+        return self.take(self.uint())
+
+
+def request(
+    method: str, path: str, body: bytes | dict[str, Any] = b""
+) -> http.client.HTTPResponse:
+    """Sends bytes as they are and a dict as JSON."""
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    if isinstance(body, dict):
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body).encode()
     connection = http.client.HTTPConnection(HOST, timeout=30)
-    connection.request(method, path, json.dumps(body), HEADERS)
+    connection.request(method, path, body, headers)
     return connection.getresponse()
 
 
 def claim(id: int) -> None:
-    event = {"input": "claims", "key": f"tuple(list(97,100,97),{id})", "val": "1"}
-    request("POST", "/events", {"events": [event]}).read()
+    # At no time in particular, after nothing, without waiting, and holding nothing.
+    header = uint(0) + uint(0) + uint(0) + uint(0)
+    names = uint(1) + sized(b"claims")
+    # The first name, at the time of the commit, once.
+    event = (
+        uint(0) + uint(0) + integer(1) + sized(ADA + integer(id)) + sized(integer(1))
+    )
+    request("POST", "/events", header + names + uint(1) + event).read()
+
+
+def available(at: int) -> list[int]:
+    """What the account has left. There is no row for nothing."""
+    lookup = sized(b"available") + sized(ADA) + uint(at)
+    found = Input(request("POST", "/lookup", uint(1) + lookup).read())
+    assert found.uint() == 1
+    rows = []
+    for _ in range(found.uint()):
+        assert found.integer() == 1
+        rows.append(Input(found.sized()).integer())
+    return rows
+
+
+def read_cut(
+    changes: http.client.HTTPResponse,
+) -> tuple[int | None, list[bytes]] | None:
+    """The `upper` of the next cut and the keys that changed, or nothing at the end."""
+    length = changes.read(4)
+    if len(length) < 4:
+        return None
+    cut = Input(changes.read(int.from_bytes(length, "little")))
+    upper = cut.uint() if cut.uint() else None
+    keys = []
+    for _ in range(cut.uint()):
+        cut.sized()
+        for _ in range(cut.uint()):
+            cut.integer()
+            cut.integer()
+            keys.append(cut.sized())
+            cut.sized()
+    return upper, keys
 
 
 class Progress(BaseHTTPRequestHandler):
@@ -73,20 +154,20 @@ def run() -> None:
     if changes.status != 200:
         raise RuntimeError(f"{changes.status}: {changes.read().decode()}")
     # The stream starts with every earlier decision, so nothing needs to be remembered here.
-    decided: set[str] = set()
+    decided: set[bytes] = set()
     sent = None
-    while line := changes.readline():
-        cut = json.loads(line)
-        decided.update(c["key"] for c in cut["changes"].get("decisions", []))
+    while cut := read_cut(changes):
+        upper, keys = cut
+        decided.update(keys)
         id = Progress.decided = len(decided)
         if id != sent and id < CLAIMS:
             claim(id)
             sent = id
         elif id == CLAIMS and sent != id:
-            at = cut["upper"] - 1
+            assert upper is not None
+            at = upper - 1
             assert request("POST", "/hold", {"at": at}).status == 200
-            query = {"output": "available", "key": "list(97,100,97)", "at": at}
-            print("available", request("POST", "/lookup", [query]).read(), flush=True)
+            print("available", available(at), flush=True)
             sent = id
 
 

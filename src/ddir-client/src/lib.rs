@@ -18,14 +18,14 @@
 //! * `POST /events` takes [`Events`] and returns `{"committed": time}`. Fails with 409 if `after` is
 //!   not the time of the last commit.
 //! * `GET /events` returns [`Kept`], for a client that has lost track of what it sent.
-//! * `GET /changes?outputs=a,b&from=time` streams a [`Cut`] per line. Without `from`, the first line
-//!   has the outputs' contents. Fails with 410 if some change at `from` is no longer available, which
-//!   can only be after a minute. A line can come before SQL can read its changes, but no restart takes
+//! * `GET /changes?outputs=a,b&from=time` streams [`Cut`]s. Without `from`, the first one has the
+//!   outputs' contents. Fails with 410 if some change at `from` is no longer available, which
+//!   can only be after a minute. A cut can come before SQL can read its changes, but no restart takes
 //!   them back. `inputs=a,b` instead streams what the program's collections hold,
 //!   which the outputs may not reflect yet.
 //! * `GET /changes?inputs=a,b&parts=true&at=time` starts with the contents at a time, over as many
-//!   lines as that takes. Those have this time as their `upper`, and their order can differ from one
-//!   request to the next. A line without changes follows them, whose `upper` is later. Without `at`,
+//!   cuts as that takes. Those have this time as their `upper`, and their order can differ from one
+//!   request to the next. A cut without changes follows them, whose `upper` is later. Without `at`,
 //!   the time is the latest that is complete. Fails with 410 if it is no longer available, and with
 //!   425 if it is not complete. It stays available while no commit is more than 100 ms later.
 //! * `GET /now` returns `{"now": time}`, a time no earlier than that of any write to Materialize that
@@ -37,13 +37,17 @@
 //! * `GET /program` returns the installed [`Manifest`], or fails with 404.
 //! * `GET /inputs` returns an [`InputDesc`] for each collection that the program may read, by name.
 //! * `POST /hold` takes a [`Hold`]. Fails with 410 if the time is no longer available.
+//!
+//! Messages with keys and values have a [binary form](wire), and all others are JSON.
+
+pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+pub use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use mz_ore::netio::Stream;
@@ -108,20 +112,20 @@ pub struct Collection {
 
 /// The columns of a log shard.
 pub fn log_desc() -> RelationDesc {
-    text_desc(["input", "key", "val"])
+    encoded_desc("input")
 }
 
 /// The columns of a state shard.
 pub fn state_desc() -> RelationDesc {
-    text_desc(["name", "key", "val"])
+    encoded_desc("name")
 }
 
-fn text_desc(columns: [&str; 3]) -> RelationDesc {
-    let mut desc = RelationDesc::builder();
-    for column in columns {
-        desc = desc.with_column(column, SqlScalarType::String.nullable(false));
-    }
-    desc.finish()
+fn encoded_desc(name: &str) -> RelationDesc {
+    RelationDesc::builder()
+        .with_column(name, SqlScalarType::String.nullable(false))
+        .with_column("key", SqlScalarType::Bytes.nullable(false))
+        .with_column("val", SqlScalarType::Bytes.nullable(false))
+        .finish()
 }
 
 /// How long an event stays in its input.
@@ -134,7 +138,7 @@ pub enum Retention {
     Keep,
     /// The program has no such input. The event changes the stored output of the same name, whose
     /// contents the host never reads again. The key is a tuple of all columns, each an `Option`, and
-    /// the value is `tuple()`.
+    /// the value is `()`.
     Append,
 }
 
@@ -154,7 +158,7 @@ pub struct Manifest {
     /// gives all of its columns with their own types.
     ///
     /// The host does not read a collection that the program does not declare, and only serves its
-    /// changes to clients. The key of a change is a tuple of all columns, and the value is `tuple()`.
+    /// changes to clients. The key of a change is a tuple of all columns, and the value is `()`.
     #[serde(default)]
     pub inputs: BTreeMap<String, Vec<(String, String)>>,
     /// The outputs in each schema, with the name and SQL type of each column. An output is a table
@@ -188,7 +192,7 @@ pub enum Clock {
 }
 
 /// The events that are in effect at a time, for the inputs with [`Retention::Keep`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Kept {
     pub at: u64,
     pub events: Vec<Event>,
@@ -205,82 +209,58 @@ pub enum Status {
     Running { upper: Option<u64> },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Events {
     /// The earliest time to commit at.
-    #[serde(default)]
     pub at: u64,
     /// Commits only if this is the time of the last commit. A client that starts with an empty commit
     /// thereby stops an earlier one that always sends this.
-    #[serde(default)]
     pub after: Option<u64>,
     /// Whether to respond only once the program's outputs durably reflect the events.
-    #[serde(default)]
     pub wait: bool,
     /// Does the same as a [`Hold`] at this time. Nothing commits if that fails.
-    #[serde(default)]
     pub hold: Option<u64>,
     pub events: Vec<Event>,
 }
 
 /// A signed row for an event input.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Event {
     /// A time before that of the commit. Without one, the event has the time of the commit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     pub input: String,
-    /// The key and value in the spelling that DDIR feeds use, such as `tuple(1,list(2,3))`.
-    pub key: String,
-    #[serde(default = "unit")]
-    pub val: String,
-    #[serde(default = "one")]
+    pub key: Bytes,
+    pub val: Bytes,
     pub diff: i64,
 }
 
-fn unit() -> String {
-    "tuple()".into()
-}
-
-fn one() -> i64 {
-    1
-}
-
 /// Asks for the rows of an output that have some key, as of a time.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Lookup {
     pub output: String,
-    pub key: String,
+    pub key: Bytes,
     pub at: u64,
 }
 
 /// Asks for the outputs of a program that runs once, over indexes that the installed program keeps.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default)]
 pub struct Query {
     /// The DDIR text.
     pub program: String,
     /// Which of [`Manifest::queries`] each input reads, by the input's label.
-    #[serde(default)]
     pub inputs: BTreeMap<String, String>,
-    /// The rows of every other input, by label. Each has a key and a value in the spelling of
-    /// [`Event`].
-    #[serde(default)]
-    pub params: BTreeMap<String, Vec<(String, String)>>,
+    /// The rows of every other input, by label. Each has a key and a value.
+    pub params: BTreeMap<String, Vec<(Bytes, Bytes)>>,
     /// The time to read at. Without one, this is the latest that is complete.
-    #[serde(default)]
     pub at: Option<u64>,
 }
 
 /// The contents of a [`Query`]'s outputs at a time.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Answer {
     pub at: u64,
     /// The rows of each output as key, value and number of copies, in no particular order.
-    pub outputs: BTreeMap<String, Vec<(String, String, i64)>>,
+    pub outputs: BTreeMap<String, Vec<(Bytes, Bytes, i64)>>,
 }
 
 /// The columns of a collection that a program may read.
@@ -312,24 +292,24 @@ pub struct Hold {
 pub const HOLD_DURATION: Duration = Duration::from_secs(60);
 
 /// A row and how many copies of it exist.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Found {
-    pub val: String,
+    pub val: Bytes,
     pub diff: i64,
 }
 
 /// A signed change to an output.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Change {
-    pub key: String,
-    pub val: String,
+    pub key: Bytes,
+    pub val: Bytes,
     pub time: u64,
     pub diff: i64,
 }
 
-/// A line of a change stream. It has every change to the stream's collections since the previous line
-/// and before `upper`. Nothing follows a line without an `upper`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A part of a change stream. It has every change to the stream's collections since the previous one
+/// and before `upper`. Nothing follows a cut without an `upper`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cut {
     pub upper: Option<u64>,
     /// The changes by input or output, without those that have none.
