@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query as Params, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -32,7 +32,7 @@ use mz_build_info::{BuildInfo, build_info};
 use mz_ddir_client::wire::{read_lookups, write_found};
 use mz_ddir_client::{
     Bytes, Clock, Committed, Found, HOLD_DURATION, Header, Hold, HostConfig, InputDesc, Lookup,
-    Manifest, Query, Status,
+    MAX_HOLDER_BYTES, MAX_HOLDERS, Manifest, Query, Status,
 };
 use mz_ddir_host::changes::{Frames, Reader, Side};
 use mz_ddir_host::metrics::Metrics;
@@ -179,6 +179,34 @@ async fn authorize(
     next.run(request).await
 }
 
+/// The largest body, except that of a commit, which [`receive`] limits.
+const MAX_BODY: usize = 64 << 20;
+
+/// How many times its size a body can take once it is decoded, roughly.
+const DECODED: usize = 32;
+
+/// Takes the memory for the body of a request and for what it says.
+async fn admit(
+    State(memory): State<Memory>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let reads = request.method() == Method::GET || request.uri().path() == "/events";
+    if reads {
+        return next.run(request).await;
+    }
+    let len = request.headers().get(CONTENT_LENGTH);
+    let len = len.and_then(|len| len.to_str().ok()?.parse().ok());
+    let len = len.unwrap_or(MAX_BODY);
+    if len > MAX_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    match memory.take(len * DECODED) {
+        Ok(_taken) => next.run(request).await,
+        Err(e) => failure(e).into_response(),
+    }
+}
+
 fn router(server: Server, token: String) -> Router {
     Router::new()
         .route(
@@ -270,8 +298,8 @@ fn router(server: Server, token: String) -> Router {
                 },
             ),
         )
-        // Events that belong together must come in one request, however many there are.
-        .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(server.memory.clone(), admit))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(Arc::from(token), authorize))
         .with_state(server)
 }
@@ -598,8 +626,8 @@ async fn run(
     holds.add(String::new(), host.floor());
     let mut ticks = tokio::time::interval(tick);
     // The times and sizes of commits that are in the log but not in all outputs, and the sum.
-    let mut backlog: VecDeque<(u64, usize)> = VecDeque::new();
-    let mut backlog_bytes = 0;
+    let mut backlog_bytes = host.outstanding();
+    let mut backlog = VecDeque::from([(host.committed().unwrap_or(0), backlog_bytes)]);
     // The commits whose clients wait for the outputs.
     let mut waiting: Vec<(u64, oneshot::Sender<Result<u64, Failure>>)> = vec![];
     // The commits that have arrived, and when they stop to wait for the one before them.
@@ -650,6 +678,8 @@ async fn run(
                     let _ = tx.send(result);
                 }
             }
+            // Some requests below go on without this, and nothing else may come for long.
+            host.step().await?;
         }
         let waits = arrived.iter().filter(|(_, received, _)| early(received));
         let patience = waits.map(|(until, _, _)| *until).min();
@@ -668,12 +698,10 @@ async fn run(
                     continue;
                 }
                 Request::Hold(Hold { at, holder }, tx) => {
-                    let result = if at < host.floor() {
-                        Err(failure(HostError::TooOld(host.floor())))
-                    } else {
+                    let result = holds.check(&host, &holder, at);
+                    if result.is_ok() {
                         holds.add(holder, at);
-                        Ok(())
-                    };
+                    }
                     let _ = tx.send(result);
                 }
                 request @ Request::Install(..) => refuse(request, manifest),
@@ -705,6 +733,21 @@ const PREDECESSOR: Duration = Duration::from_secs(60);
 struct Holds(BTreeMap<String, (u64, Instant)>);
 
 impl Holds {
+    fn check(&self, host: &Host, holder: &str, at: u64) -> Result<(), Failure> {
+        if at < host.floor() {
+            return Err(failure(HostError::TooOld(host.floor())));
+        }
+        if holder.len() > MAX_HOLDER_BYTES {
+            let error = format!("the name of a holder has more than {MAX_HOLDER_BYTES} bytes");
+            return Err((StatusCode::UNPROCESSABLE_ENTITY, error));
+        }
+        if self.0.len() >= MAX_HOLDERS && !self.0.contains_key(holder) {
+            let error = format!("there are {MAX_HOLDERS} holders already");
+            return Err((StatusCode::TOO_MANY_REQUESTS, error));
+        }
+        Ok(())
+    }
+
     fn add(&mut self, holder: String, at: u64) {
         self.0.insert(holder, (at, Instant::now() + HOLD_DURATION));
     }
@@ -734,9 +777,11 @@ async fn commit(
         let error = format!("the last commit is {id:?} at {at}");
         return Ok(Err((StatusCode::CONFLICT, error)));
     }
-    if received.header.hold.is_some_and(|at| at < host.floor()) {
+    if let Some(at) = received.header.hold
+        && let Err(e) = holds.check(host, &received.header.holder, at)
+    {
         received.discard().await;
-        return Ok(Err(failure(HostError::TooOld(host.floor()))));
+        return Ok(Err(e));
     }
     let Received { header, events, .. } = received;
     let (frames, interval) = match events {

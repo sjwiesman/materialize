@@ -429,24 +429,37 @@ impl Appender {
     ) -> Result<(), HostError> {
         let groups = groups(parts).into_iter();
         let built = groups.map(|parts| build(&self.writer, parts, self.upper, upper));
+        let mut failed = None;
         for batch in join_all(built).await {
-            batches.push(batch?);
+            match batch {
+                Ok(batch) => batches.push(batch),
+                Err(e) => failed = Some(e),
+            }
+        }
+        if let Some(e) = failed {
+            join_all(batches.into_iter().map(Batch::delete)).await;
+            return Err(e.into());
         }
         let mut all: Vec<_> = batches.iter_mut().collect();
         let (expected, new) = (to_antichain(self.upper), to_antichain(upper));
         let appended = self
             .writer
             .compare_and_append_batch(&mut all, expected, new, true)
-            .await
-            .map_err(anyhow::Error::from)?;
-        if let Err(mismatch) = appended {
-            // Nothing refers to these, and nobody else knows them.
-            join_all(batches.into_iter().map(Batch::delete)).await;
-            return Err(HostError::Fenced {
+            .await;
+        let failed = match appended {
+            Ok(Ok(())) => None,
+            Ok(Err(mismatch)) => Some(HostError::Fenced {
                 shard: self.writer.shard_id(),
                 expected: self.upper,
                 found: from_antichain(&mismatch.current),
-            });
+            }),
+            Err(invalid) => Some(anyhow::Error::from(invalid).into()),
+        };
+        if let Some(e) = failed {
+            // Nothing refers to these, and nobody else knows them. Persist retries by itself while it does
+            // not know whether an append happened.
+            join_all(batches.into_iter().map(Batch::delete)).await;
+            return Err(e);
         }
         self.upper = upper;
         Ok(())

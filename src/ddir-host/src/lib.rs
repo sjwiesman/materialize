@@ -51,8 +51,8 @@ use futures::StreamExt;
 use futures::future::join_all;
 use mz_ddir_client::wire::{Input, write_uint};
 use mz_ddir_client::{
-    Bytes, Clock, Collection, Committed, Event, Found, InputColumn, InputDesc, Lookup, Manifest,
-    Output, Retention,
+    Bytes, Clock, Collection, Committed, Event, Found, InputColumn, InputDesc, Lookup, MAX_TIME,
+    Manifest, Output, Retention,
 };
 use mz_ore::task::AbortOnDropHandle;
 use mz_persist_client::read::ListenEvent;
@@ -70,6 +70,7 @@ pub use crate::live::Live;
 use crate::live::Step;
 use crate::metrics::Metrics;
 use crate::program::{Replay, Saved};
+use crate::receive::EVENT_BYTES;
 use crate::save::Saver;
 use crate::shard::{Appender, Batch, Batches, Upper, from_antichain, meet, passed, reached, row};
 use crate::value::{RowCodec, plain_shapes};
@@ -170,6 +171,8 @@ pub struct Host {
     metrics: Metrics,
     /// The time that this incarnation resumed from.
     start: u64,
+    /// How much memory the events took that the outputs did not have at the start, roughly.
+    outstanding: usize,
     /// The engine has completed every time before this.
     frontier: Upper,
     /// The outputs that can be looked up, with the shape of their keys.
@@ -423,6 +426,10 @@ impl Host {
 
         let appender = shard::appender(client, &log).await?;
         let (updates, last) = read_log(client, &log, begin, appender.upper()).await?;
+        let late = updates.iter().filter(|(_, update)| update.time > start);
+        let outstanding = late
+            .map(|(_, Update { row, .. })| EVENT_BYTES + row.key.len() + row.val.len())
+            .sum();
         for label in config.events.keys() {
             if !appends.contains_key(label) {
                 pending.insert(label.clone(), Feed::default());
@@ -547,6 +554,7 @@ impl Host {
             start,
             frontier: Some(start),
             lookups,
+            outstanding,
             floor: start,
             threads,
             pending,
@@ -578,6 +586,12 @@ impl Host {
     /// The time up to which every output is durable.
     pub fn upper(&self) -> Upper {
         meet(self.sinks.iter().map(|sink| sink.upper))
+    }
+
+    /// How much memory the events take that were committed before this host started, but after its
+    /// outputs, roughly.
+    pub fn outstanding(&self) -> usize {
+        self.outstanding
     }
 
     /// The time of the last commit, or one that no commit can have anymore.
@@ -634,8 +648,8 @@ impl Host {
     fn interval(&self, at: u64) -> Result<Interval, HostError> {
         let lower = self.log.appender.upper().ok_or(HostError::Finished)?;
         let at = at.max(lower).max(self.start);
-        if at == u64::MAX {
-            return Err(HostError::InvalidEvent(format!("no time follows {at}")));
+        if at > MAX_TIME {
+            return Err(HostError::InvalidEvent(format!("{at} is too late")));
         }
         Ok(Interval { lower, at })
     }

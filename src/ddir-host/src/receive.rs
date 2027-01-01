@@ -16,7 +16,7 @@ use anyhow::{anyhow, ensure};
 use futures::future::join_all;
 use futures::{Stream, StreamExt};
 use mz_ddir_client::wire::{Events, Totals};
-use mz_ddir_client::{Bytes, Header};
+use mz_ddir_client::{Bytes, Header, MAX_TIME};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::HostError;
@@ -29,7 +29,7 @@ const ALL_BYTES: usize = 8 << 30;
 
 /// What each frame and each event takes besides its bytes, roughly.
 const FRAME_BYTES: usize = 4 << 10;
-const EVENT_BYTES: usize = 200;
+pub(crate) const EVENT_BYTES: usize = 200;
 
 /// Semaphores can not count as many bytes.
 const UNIT: usize = 1 << 10;
@@ -37,13 +37,23 @@ const UNIT: usize = 1 << 10;
 /// How long a client may take to send more.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// The memory for events that arrive.
+/// The memory for requests.
 #[derive(Clone, Debug)]
 pub struct Memory(Arc<Semaphore>);
 
 impl Default for Memory {
     fn default() -> Self {
         Memory(Arc::new(Semaphore::new(ALL_BYTES / UNIT)))
+    }
+}
+
+impl Memory {
+    /// Takes some until the permit is dropped. This does not wait, since those who have the memory may
+    /// be waiting for the same client.
+    pub fn take(&self, bytes: usize) -> Result<OwnedSemaphorePermit, HostError> {
+        let units = u32::try_from(bytes.div_ceil(UNIT)).map_err(anyhow::Error::from)?;
+        let taken = Arc::clone(&self.0).try_acquire_many_owned(units);
+        taken.map_err(|_| HostError::Memory { alone: false })
     }
 }
 
@@ -92,8 +102,8 @@ pub async fn receive(
     let header = messages.next().await?;
     let header = header.ok_or_else(|| malformed(anyhow!("there is no header")))?;
     let header = Header::from_binary(&header).map_err(malformed)?;
-    if header.at == u64::MAX {
-        return Err(malformed(anyhow!("no time follows {}", header.at)));
+    if header.at > MAX_TIME {
+        return Err(malformed(anyhow!("{} is too late", header.at)));
     }
 
     let Some(after) = header.after else {
@@ -238,11 +248,7 @@ where
         if self.bytes > COMMIT_BYTES {
             return Err(HostError::Memory { alone: true });
         }
-        let units = u32::try_from(bytes.div_ceil(UNIT)).expect("limited above");
-        let taken = Arc::clone(&self.memory.0).try_acquire_many_owned(units);
-        // Waiting could be forever, since those who have the memory may be waiting for this commit.
-        self.taken
-            .push(taken.map_err(|_| HostError::Memory { alone: false })?);
+        self.taken.push(self.memory.take(bytes)?);
         Ok(())
     }
 

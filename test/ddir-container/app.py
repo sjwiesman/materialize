@@ -111,7 +111,9 @@ def claim(id: int) -> None:
     # One frame with one event.
     end = bytes(4) + (1).to_bytes(4, "little") + (1).to_bytes(8, "little")
     body = message(header) + message(names + uint(1) + event) + end
-    request("POST", "/events", body).read()
+    committed = request("POST", "/events", body)
+    if committed.status != 200:
+        raise RuntimeError(f"{committed.status}: {committed.read().decode()}")
 
 
 def available(at: int) -> list[int]:

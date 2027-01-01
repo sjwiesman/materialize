@@ -39,7 +39,7 @@
 //!                 found   = list (list (diff: int, val: bytes))
 //! ```
 //!
-//! The `input` of an event is a position in the frame's `names`. Its `before` is 0 for an event at the
+//! The `input` of an event is a position in the frame's `names`, of which there are at most [`MAX_NAMES`]. Its `before` is 0 for an event at the
 //! time of the commit, or else one more than how long before the header's `at` it is. The `time` of a
 //! change is relative to the cut's `upper`, or to 0 without one. An empty text stands for none.
 //!
@@ -80,6 +80,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, bail, ensure};
 use hyper::body::Bytes;
+
+/// More than any program has inputs. Names can be as short as a byte but take more memory than that.
+pub const MAX_NAMES: usize = 4096;
 
 use crate::{Answer, Change, Cut, Event, Found, Header, Kept, Lookup, Query};
 
@@ -177,8 +180,12 @@ impl<'a> Input<'a> {
     }
 
     fn text(&mut self) -> Result<String, anyhow::Error> {
+        Ok(self.str()?.into())
+    }
+
+    fn str(&mut self) -> Result<&'a str, anyhow::Error> {
         let len = self.count()?;
-        Ok(std::str::from_utf8(self.take(len)?)?.into())
+        Ok(std::str::from_utf8(self.take(len)?)?)
     }
 
     /// A part of `body`, which this reads.
@@ -253,7 +260,7 @@ pub fn write_events(events: &[Event], at: u64) -> Result<Vec<u8>, anyhow::Error>
 
 /// The events of a frame, in order. Each comes with the position of its input in `names`.
 pub struct Events<'a> {
-    pub names: Vec<String>,
+    pub names: Vec<&'a str>,
     input: Input<'a>,
     body: &'a Bytes,
     at: u64,
@@ -264,7 +271,12 @@ impl<'a> Events<'a> {
     /// Takes a frame of a commit at `at`, without its length.
     pub fn new(body: &'a Bytes, at: u64) -> Result<Self, anyhow::Error> {
         let mut input = Input(body);
-        let names = (0..input.count()?).map(|_| input.text());
+        let names = input.count()?;
+        ensure!(
+            names <= MAX_NAMES,
+            "a frame has more than {MAX_NAMES} names"
+        );
+        let names = (0..names).map(|_| input.str());
         let names = names.collect::<Result<Vec<_>, _>>()?;
         let left = input.count()?;
         Ok(Events {
@@ -334,7 +346,7 @@ pub fn read_events(body: &Bytes, at: u64) -> Result<Vec<Event>, anyhow::Error> {
         let (name, EventRow { at, key, val, diff }) = event?;
         Ok(Event {
             at,
-            input: names[name].clone(),
+            input: names[name].into(),
             key,
             val,
             diff,
