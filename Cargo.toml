@@ -97,6 +97,7 @@ members = [
     "src/rocksdb-types",
     "src/row-spine",
     "src/s3-datagen",
+    "src/search-functions",
     "src/secrets",
     "src/secrets-cli",
     "src/secrets-loader",
@@ -119,6 +120,7 @@ members = [
     "src/storage-types",
     "src/system-parameter-catalog",
     "src/testdrive",
+    "src/text-analysis",
     "src/timely-util",
     "src/timestamp-oracle",
     "src/tls-util",
@@ -511,6 +513,7 @@ rayon = "1.12.0"
 rdkafka = { version = "0.29.0", features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
 rdkafka-sys = { version = "4.3.0", features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
 regex = "1.12.3"
+regex-automata = "0.4.19"
 regex-syntax = "0.8.10"
 # reqsign-core 3.3.4 requires jiff 1.x. opendal-core still requires jiff 0.2.
 reqsign-core = "=3.3.3"
@@ -612,6 +615,8 @@ tungstenite = "0.29.0"
 turmoil = "0.7.2"
 uncased = "0.9.10"
 unicode-normalization = "0.1.25"
+unicode-properties = "0.1.4"
+unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 url = "2.5.9"
 urlencoding = "2.1.3"
