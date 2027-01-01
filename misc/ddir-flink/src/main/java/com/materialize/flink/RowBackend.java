@@ -14,12 +14,15 @@ import static org.apache.flink.runtime.state.metainfo.StateMetaInfoSnapshotReade
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.util.*;
+import org.apache.flink.api.common.state.v2.StateDescriptor;
 import org.apache.flink.api.common.typeutils.*;
 import org.apache.flink.core.memory.*;
 import org.apache.flink.runtime.state.*;
 import org.apache.flink.runtime.state.hashmap.HashMapStateBackend;
 import org.apache.flink.runtime.state.heap.*;
 import org.apache.flink.runtime.state.metainfo.*;
+import org.apache.flink.runtime.state.v2.adaptor.AsyncKeyedStateBackendAdaptor;
+import org.apache.flink.runtime.state.v2.internal.InternalKeyedState;
 
 @SuppressWarnings({"rawtypes", "unchecked"})
 final class RowBackend implements StateBackend {
@@ -47,6 +50,28 @@ final class RowBackend implements StateBackend {
     this.uid = uid;
     operators = new OperatorStates(uid);
     this.old = old;
+  }
+
+  @Override
+  public boolean supportsAsyncKeyedStateBackend() {
+    return true;
+  }
+
+  @Override
+  public <K> AsyncKeyedStateBackend<K> createAsyncKeyedStateBackend(
+      KeyedStateBackendParameters<K> p) throws Exception {
+    return new AsyncKeyedStateBackendAdaptor<K>(createKeyedStateBackend(p)) {
+      @Override
+      public <N, S extends InternalKeyedState, V> S createStateInternal(
+          N namespace, TypeSerializer<N> serializer, StateDescriptor<V> descriptor)
+          throws Exception {
+        // Flink 2.4 drops TTL when converting v2 descriptors to v1.
+        if (descriptor.getTtlConfig().isEnabled())
+          throw new UnsupportedOperationException(
+              "TTL is unsupported for async state " + uid + "/" + descriptor.getStateId());
+        return super.createStateInternal(namespace, serializer, descriptor);
+      }
+    };
   }
 
   @Override
