@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use mz_ddir_client::Bytes;
+use mz_search_functions::evaluate::{Evaluation, Exact, Node, is_too_deep};
 use mz_search_functions::pattern::literal_prefix;
 use mz_search_functions::positions::{self, Candidate, Positional};
 
@@ -74,12 +75,8 @@ pub struct Builder<'a> {
     failures: Vec<String>,
 }
 
-/// Expressions for what a part of a query makes of a document.
 struct Part {
-    /// 1 if it matches and 0 otherwise.
-    matched: String,
-    /// Zero unless it matches.
-    score: String,
+    node: Node,
     /// Whether it matches documents that no leaf does.
     without_hits: bool,
     /// The slots of leaves that must all match for this to match.
@@ -91,13 +88,6 @@ struct Check {
     field: usize,
     condition: String,
     boost: f64,
-}
-
-/// The parts of a reduction by document.
-#[derive(Default)]
-struct Evaluation<'q> {
-    lets: String,
-    leaves: Vec<&'q Leaf>,
 }
 
 impl<'a> Builder<'a> {
@@ -255,29 +245,24 @@ impl<'a> Builder<'a> {
         if flags.len() > MAX_STATES {
             return Err(Error::illegal("the request has too many filters"));
         }
-        let mut evaluation = Evaluation::default();
-        let main = self.part(query, &mut evaluation)?;
-        let mut bits = "0".to_string();
-        for (i, flag) in flags.iter().enumerate() {
-            let part = self.part(flag, &mut evaluation)?;
-            bits = format!("({bits}, ({}, {}) mul) add", part.matched, 1u64 << i);
-        }
-        let hits = self.hits(&evaluation.leaves, &main)?;
-        let matched = match min_score {
-            Some(min) => format!(
-                "({}, ({}, {}) call fge) and",
-                main.matched,
-                main.score,
-                value::float(min)
-            ),
-            None => main.matched,
+        let mut leaves = vec![];
+        let main = self.part(query, &mut leaves);
+        let flags = flags.iter().map(|flag| self.part(flag, &mut leaves).node);
+        let flags = flags.collect();
+        let hits = self.hits(&leaves, &main)?;
+        let evaluation = Evaluation {
+            query: main.node,
+            flags,
+            min_score: min_score.map(Exact::from),
         };
+        let json = serde_json::to_vec(&evaluation).expect("has no maps");
+        if is_too_deep(&json) {
+            return Err(Error::illegal("the query is nested too deeply"));
+        }
+        let evaluation = code(&evaluation);
         Ok(self.define(format!(
-            "{hits} | reduce((_, vals) -> \
-             let ds = vals map ((l, _) -> l) flatten group map ((d, es) -> let es = es dedup in \
-             {}({matched}, (d, {}, {bits}))) filter in \
-             (ds len, (ds, 1)) enlist filter)",
-            evaluation.lets, main.score
+            "{hits} | reduce((_, vals) -> let ds = ({evaluation}, vals) call search_evaluate in \
+             (ds len, (ds, 1)) enlist filter)"
         )))
     }
 
@@ -288,35 +273,31 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    fn part<'q>(&mut self, query: &'q Query, evaluation: &mut Evaluation<'q>) -> Result<Part> {
-        let mut all = |queries: &'q [Query], evaluation: &mut Evaluation<'q>| {
-            let parts = queries.iter().map(|query| self.part(query, evaluation));
-            parts.collect::<Result<Vec<_>>>()
+    fn part<'q>(&self, query: &'q Query, leaves: &mut Vec<&'q Leaf>) -> Part {
+        let mut all = |queries: &'q [Query]| {
+            let parts = queries.iter().map(|query| self.part(query, leaves));
+            parts.collect::<Vec<_>>()
         };
-        let (matched, score, without_hits, needed) = match query {
-            Query::All(boost) => ("1".to_string(), value::float(*boost), true, vec![]),
+        let nodes = |parts: Vec<Part>| parts.into_iter().map(|part| part.node).collect();
+        let (node, without_hits, needed) = match query {
+            Query::All(boost) => (Node::All((*boost).into()), true, vec![]),
             // This finds nothing, and no leaf could check the documents that it finds.
             Query::Leaf(Leaf::Words { words, .. }) if words.is_empty() => {
-                ("0".to_string(), "0.0".to_string(), false, vec![])
+                (Node::None, false, vec![])
             }
-            Query::None => ("0".to_string(), "0.0".to_string(), false, vec![]),
+            Query::None => (Node::None, false, vec![]),
             Query::Leaf(leaf) => {
-                let slot = evaluation.leaves.len();
-                evaluation.leaves.push(leaf);
-                let hits = format!("h{}", self.fresh());
-                write!(
-                    evaluation.lets,
-                    "let {hits} = es map ((k, w, _, s) -> ((k, {slot}) eq, (w, s))) filter in "
-                )
-                .expect("infallible");
-                let matched = match leaf {
-                    Leaf::Words { minimum, .. } if *minimum > 1 => {
-                        format!("({hits} map ((w, _) -> w) dedup len, {minimum}) ge")
-                    }
-                    _ => format!("({hits} len, 0) gt"),
+                let slot = leaves.len();
+                leaves.push(leaf);
+                let minimum = match leaf {
+                    Leaf::Words { minimum, .. } => *minimum,
+                    _ => 1,
                 };
-                let score = format!("{hits} map ((_, s) -> s) fold_add");
-                (matched, score, false, vec![slot])
+                let node = Node::Leaf {
+                    slot: i64::try_from(slot).expect("few leaves"),
+                    minimum,
+                };
+                (node, false, vec![slot])
             }
             Query::Bool {
                 must,
@@ -326,26 +307,8 @@ impl<'a> Builder<'a> {
                 minimum,
                 boost,
             } => {
-                let must = all(must, evaluation)?;
-                let filter = all(filter, evaluation)?;
-                let should = all(should, evaluation)?;
-                let must_not = all(must_not, evaluation)?;
-                let mut tests: Vec<_> = must
-                    .iter()
-                    .chain(&filter)
-                    .map(|p| p.matched.clone())
-                    .collect();
-                tests.extend(must_not.iter().map(|p| format!("({}, 0) eq", p.matched)));
-                if *minimum > 0 {
-                    let count = nest(should.iter().map(|p| p.matched.clone()), "add", "0");
-                    tests.push(format!("({count}, {minimum}) ge"));
-                }
-                let scores = must.iter().chain(&should).map(|p| p.score.clone());
-                let score = format!(
-                    "({}, {}) mul",
-                    nest(scores, "add", "0.0"),
-                    value::float(*boost)
-                );
+                let [must, filter] = [all(must), all(filter)];
+                let [should, must_not] = [all(should), all(must_not)];
                 let empty = should.iter().filter(|p| p.without_hits).count() >= *minimum
                     && must.iter().chain(&filter).all(|p| p.without_hits)
                     && !must_not.iter().any(|p| p.without_hits);
@@ -355,37 +318,38 @@ impl<'a> Builder<'a> {
                 };
                 let needed = must.iter().chain(&filter).chain(only);
                 let needed = needed.flat_map(|p| p.needed.clone()).collect();
-                (nest(tests, "and", "1"), score, empty, needed)
+                let node = Node::Bool {
+                    must: nodes(must),
+                    filter: nodes(filter),
+                    should: nodes(should),
+                    must_not: nodes(must_not),
+                    minimum: *minimum,
+                    boost: (*boost).into(),
+                };
+                (node, empty, needed)
             }
             Query::DisMax {
                 queries,
                 tie,
                 boost,
             } => {
-                let parts = all(queries, evaluation)?;
-                let scores = || parts.iter().map(|p| p.score.clone());
-                let best = nest(scores(), "max", "0.0");
-                let score = if *tie == 0.0 {
-                    best
-                } else {
-                    let tie = value::float(*tie);
-                    let rest = format!("({}, {best}) sub", nest(scores(), "add", "0.0"));
-                    format!("({best}, ({rest}, {tie}) mul) add")
+                let parts = all(queries);
+                let empty = parts.iter().any(|p| p.without_hits);
+                let needed = match &parts[..] {
+                    [only] => only.needed.clone(),
+                    _ => vec![],
                 };
-                (
-                    nest(parts.iter().map(|p| p.matched.clone()), "or", "0"),
-                    format!("({score}, {}) mul", value::float(*boost)),
-                    parts.iter().any(|p| p.without_hits),
-                    match &parts[..] {
-                        [only] => only.needed.clone(),
-                        _ => vec![],
-                    },
-                )
+                let node = Node::DisMax {
+                    queries: nodes(parts),
+                    tie: (*tie).into(),
+                    boost: (*boost).into(),
+                };
+                (node, empty, needed)
             }
             Query::Constant(query, boost) => {
-                let part = self.part(query, evaluation)?;
-                let score = value::float(*boost);
-                (part.matched, score, part.without_hits, part.needed)
+                let part = self.part(query, leaves);
+                let node = Node::Constant(Box::new(part.node), (*boost).into());
+                (node, part.without_hits, part.needed)
             }
             Query::Boosting {
                 positive,
@@ -393,37 +357,26 @@ impl<'a> Builder<'a> {
                 factor,
                 boost,
             } => {
-                let positive = self.part(positive, evaluation)?;
-                let negative = self.part(negative, evaluation)?;
-                let factor = format!(
-                    "({}, {}, 1.0) select",
-                    negative.matched,
-                    value::float(*factor)
-                );
-                let score = format!("({}, {}) mul", positive.score, value::float(*boost));
-                (
-                    positive.matched,
-                    format!("({score}, {factor}) mul"),
-                    positive.without_hits,
-                    positive.needed,
-                )
+                let positive = self.part(positive, leaves);
+                let negative = self.part(negative, leaves);
+                let node = Node::Boosting {
+                    positive: Box::new(positive.node),
+                    negative: Box::new(negative.node),
+                    factor: (*factor).into(),
+                    boost: (*boost).into(),
+                };
+                (node, positive.without_hits, positive.needed)
             }
         };
-        let n = self.fresh();
-        write!(
-            evaluation.lets,
-            "let m{n} = {matched} in let s{n} = (m{n}, {score}, 0.0) select in "
-        )
-        .expect("infallible");
-        Ok(Part {
-            matched: format!("m{n}"),
-            score: format!("s{n}"),
+        Part {
+            node,
             without_hits,
             needed,
-        })
+        }
     }
 
-    /// Defines `(group, hits)` with everything that the leaves find.
+    /// Defines `(group, ((slot, word, tag, weight, (base, slope)), [(document, length, times)]))`
+    /// with everything that the leaves find. See [`Hits`](mz_search_functions::evaluate::Hits).
     fn hits(&mut self, leaves: &[&Leaf], main: &Part) -> Result<String> {
         // Only what this leaf finds can match, so there is no need to look at anything else. It
         // does not go through all documents, and preferably is one that nothing else can check.
@@ -556,8 +509,8 @@ impl<'a> Builder<'a> {
         let mut among = driver.map(|driver| {
             let hits = found.join(" + ");
             self.define(format!(
-                "({hits}) | flatmap((_, hits) -> \
-                 hits map ((d, (k, _, _, _)) -> ((k, {driver}) eq, (d, ()))) filter)"
+                "({hits}) | filter((_, ((k, _, _, _, _), _)) -> (k, {driver}) eq) \
+                 | flatmap((_, (_, entries)) -> entries map ((d, _, _) -> (d, ())))"
             ))
         });
         // Each check that must succeed leaves less for the ones after it.
@@ -762,10 +715,8 @@ impl<'a> Builder<'a> {
         let group = self.index.group_of_block();
         vec![self.define(format!(
             "({}) | join({blocks}, (_, (word, (block, entries))) -> \
-             (block {group}, (word, entries) cap_list map (((k, w, tag, weight, (base, slope)), (d, n, times)) -> \
-             (d, (k, w, tag, ((base, 0.0) gt, {}, weight) select)))))",
-            constant.join(" + "),
-            saturated()
+             (block {group}, (word, entries)))",
+            constant.join(" + ")
         ))]
     }
 
@@ -1381,7 +1332,7 @@ fn candidates(field: usize, candidate: Candidate) -> Query {
 
 /// The hit of a leaf without words, as a row.
 fn hit(group: &str, slot: usize, score: &str) -> String {
-    format!("(d {group}, (d, ({slot}, 0, 0, {score})) enlist)")
+    format!("(d {group}, (({slot}, 0, 0, {score}, (0.0, 0.0)), (d, 0, 0) enlist))")
 }
 
 /// Combines expressions with an operation on two.

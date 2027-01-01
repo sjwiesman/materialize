@@ -181,6 +181,13 @@ async fn queries_find_documents() {
             json!({"query_string": {"query": format!("{}fox", "title:".repeat(50_000))}}),
             vec![1],
         ),
+        (
+            (0..40).fold(
+                title("match", json!("fox")),
+                |query, _| json!({"bool": {"must": [query]}}),
+            ),
+            vec![1],
+        ),
         (title("wildcard", json!("ca??")), vec![3]),
         (title("wildcard", json!("ca?")), vec![3]),
         (title("wildcard", json!("*o*")), vec![1, 2]),

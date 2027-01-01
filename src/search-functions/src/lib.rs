@@ -16,6 +16,7 @@ mod automaton;
 mod cache;
 pub mod compute;
 pub mod digest;
+pub mod evaluate;
 mod fold;
 mod geo;
 mod heap;

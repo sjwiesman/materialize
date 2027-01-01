@@ -19,10 +19,12 @@
 //! | `search_number` | code, score, longs, doubles, texts | a number, or NaN if that fails |
 //! | `search_texts` | code, score, longs, doubles, texts | texts |
 //! | `search_digest` | code, sorted values with counts | numbers |
+//! | `search_evaluate` | code, lists of hits | the documents that match, in ascending order |
 
 use std::sync::{Arc, Once};
 
 use corgi::{Field, Handle, Heap, HostKernel, Shape};
+use mz_search_functions::evaluate::{self, Hits};
 use mz_search_functions::{compute, digest, pattern, positions};
 
 struct Function {
@@ -70,9 +72,15 @@ pub fn register() {
     });
 }
 
-fn functions() -> [Function; 5] {
+fn functions() -> [Function; 6] {
     let list = |shape| Shape::List(Box::new(shape));
     let text = || list(Shape::Int);
+    let hits = || {
+        let damping = Shape::Prod(vec![Shape::Float, Shape::Float]);
+        let word = vec![Shape::Int, Shape::Int, Shape::Int, Shape::Float, damping];
+        let entry = vec![Shape::Int, Shape::Int, Shape::Int];
+        Shape::Prod(vec![Shape::Prod(word), list(Shape::Prod(entry))])
+    };
     let values = || {
         vec![
             text(),
@@ -172,7 +180,55 @@ fn functions() -> [Function; 5] {
                     .expect("ends do not descend")
             },
         },
+        Function {
+            name: "search_evaluate",
+            input: Shape::Prod(vec![text(), list(Shape::Prod(vec![hits(), Shape::Int]))]),
+            output: list(Shape::Prod(vec![Shape::Int, Shape::Float, Shape::Int])),
+            eval: |heap, args, rows| {
+                let codes = Texts::new(args[0]);
+                let groups = Lists::new(args[1]);
+                let found = field(groups.inner, 0);
+                let (words, lists) = (field(found, 0), Lists::new(field(found, 1)));
+                let [slots, numbers, tags] = [0, 1, 2].map(|i| field(words, i).ints());
+                let (weights, damping) = (field(words, 3).floats(), field(words, 4));
+                let [bases, slopes] = [0, 1].map(|i| field(damping, i).floats());
+                let [documents, tokens, times] = [0, 1, 2].map(|i| field(lists.inner, i).ints());
+                let (mut hits, mut matches) = (vec![], vec![]);
+                let (mut all, mut ends) = (vec![], Vec::with_capacity(rows));
+                for i in 0..rows {
+                    hits.clear();
+                    for j in groups.range(i) {
+                        let found = Hits {
+                            slot: slots[j],
+                            word: numbers[j],
+                            tag: tags[j],
+                            weight: weights[j],
+                            damping: (bases[j], slopes[j]),
+                        };
+                        let range = lists.range(j);
+                        hits.extend(range.map(|k| found.hit(documents[k], tokens[k], times[k])));
+                    }
+                    matches.clear();
+                    contained((), || {
+                        evaluate::evaluate(codes.get(i), &mut hits, &mut matches)
+                    });
+                    all.extend_from_slice(&matches);
+                    ends.push(all.len());
+                }
+                let documents = heap.i64(all.iter().map(|(document, _, _)| *document).collect());
+                let scores = all.iter().map(|(_, score, _)| *score);
+                let scores = heap.f64(scores.collect());
+                let flags = heap.i64(all.iter().map(|(_, _, flags)| *flags).collect());
+                let matches = heap.prod([documents, scores, flags]);
+                heap.list_from_ends(ends, matches)
+                    .expect("ends do not descend")
+            },
+        },
     ]
+}
+
+fn field(of: Field<'_>, i: usize) -> Field<'_> {
+    of.child(i).expect("has the declared shape")
 }
 
 /// Runs a function on one row. The dataflow of every query and index is on this thread, and a panic
