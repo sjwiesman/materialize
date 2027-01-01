@@ -191,6 +191,10 @@ async fn events_are_processed_once_across_kills() {
 /// Shards on disk and a host without inputs, unless there is no database for them.
 async fn setup() -> Option<(PersistClient, HostConfig, TempDir)> {
     let Ok(consensus) = std::env::var("MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL") else {
+        assert!(
+            !mz_ore::env::is_var_truthy("CI"),
+            "CI needs MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL"
+        );
         eprintln!("skipping: MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL is not set");
         return None;
     };
