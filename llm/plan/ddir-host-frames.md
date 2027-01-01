@@ -152,6 +152,9 @@ reports memory, compaction that is behind, and results for skewed keys and wide 
    CPU with the mix. This needs a design of its own first: all batches of an interval have to be applied in one
    append, a committed batch belongs to the log and is never deleted by a process that lost a race, retractions
    go along with the next real commit, and followers of the output need a handoff without gaps.
+   **Not built.** We measured the host without any log writes for appended rows, which is the most this can save:
+   4.34 to 3.50 us of CPU per input row with 4 frames (19%), and 5.89 to 4.97 with 8 (16%). References,
+   recovery and retractions would take some of that back.
 6. **Only if measured as the limit:** direct reads at the timely worker that owns a key (`/query` ends near 2M keys/s),
    and several host processes.
 
@@ -163,6 +166,20 @@ including empty ones, and an expiry. We do not build it until something needs it
 
 The assumption most likely to be wrong: that what follows the decoding of a part is most of the input's cost
 with real rows. Wide rows or JSON could shift that.
+
+## Results
+
+On a laptop with 16 cores, a host with 4 workers, and steps of 200,000 rows. Medians.
+
+| What | Parallelism 1 | 2 | 4 |
+|---|---|---|---|
+| `WindowSums`, rows/s, new job | 341,000 | 416,000 | 466,000 |
+| `WindowSums`, ms from input to durable output at 1,000 rows/s | 34 | | 32 |
+| Synthetic client, rows/s from input to outputs | 490,000 | | 1,160,000 |
+
+`WindowSums` gains little from 4 to 8. Its steps wait for the slowest subtask at each operator, for the host's
+input and for the commit before. A restarted job does not know which keys are new and has to ask the host,
+which was slower in the one run we made.
 
 ## Not now
 
