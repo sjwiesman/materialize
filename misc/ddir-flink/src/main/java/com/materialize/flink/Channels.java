@@ -17,7 +17,7 @@ import org.apache.flink.streaming.runtime.streamrecord.*;
 import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 import org.apache.flink.util.OutputTag;
 
-final class Channels implements Output<StreamRecord<Object>> {
+class Channels implements Output<StreamRecord<Object>> {
   interface Target {
     void record(StreamRecord<?> record) throws Exception;
 

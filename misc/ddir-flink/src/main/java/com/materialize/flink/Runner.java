@@ -74,13 +74,14 @@ public final class Runner implements PipelineExecutorFactory {
 
   public static void main(String[] args) throws Exception {
     String schema = "public", job = "job";
-    boolean existing = true, allowRemoved = false;
+    boolean existing = true, allowRemoved = false, asyncDrain = false;
     long cacheMb = Worker.DEFAULT_CACHE_MB;
     int i = 0;
     while (i < args.length && args[i].startsWith("--")) {
       switch (args[i++]) {
         case "--schema" -> schema = args[i++];
         case "--cache-mb" -> cacheMb = Long.parseLong(args[i++]);
+        case "--async-drain" -> asyncDrain = true;
         case "--job" -> job = args[i++];
         case "--new-only" -> existing = false;
         case "--allow-removed" -> allowRemoved = true;
@@ -89,7 +90,7 @@ public final class Runner implements PipelineExecutorFactory {
     }
     if (i == args.length) throw new IllegalArgumentException("Expected job main class");
     var plan = capture(args[i], Arrays.copyOfRange(args, i + 1, args.length));
-    var options = new Worker.Options(schema, job, existing, allowRemoved, cacheMb);
+    var options = new Worker.Options(schema, job, existing, allowRemoved, cacheMb, asyncDrain);
     try (var host =
         new HttpHost(
             System.getenv("MZ_DDIR_RUNTIME_URL"), System.getenv("MZ_DDIR_RUNTIME_TOKEN"))) {

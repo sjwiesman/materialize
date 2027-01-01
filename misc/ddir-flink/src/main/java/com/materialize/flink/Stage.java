@@ -16,6 +16,7 @@ import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.state.StateSnapshotContextSynchronousImpl;
 import org.apache.flink.streaming.api.graph.*;
 import org.apache.flink.streaming.api.operators.*;
+import org.apache.flink.streaming.api.operators.async.AsyncWaitOperator;
 import org.apache.flink.streaming.api.watermark.Watermark;
 import org.apache.flink.streaming.runtime.io.RecordProcessorUtils;
 import org.apache.flink.streaming.runtime.operators.TimestampsAndWatermarksOperator;
@@ -87,6 +88,7 @@ final class Stage implements AutoCloseable {
   void open(StateRows old) throws Exception {
     operator.initializeState(task.initializer(backend));
     operator.open();
+    if (task.async != null) task.async.opened((AsyncWaitOperator<?, ?>) operator);
     if (uid == null && backend.hasOperatorState())
       throw new IllegalArgumentException("Set uid on " + node.getOperatorName());
     if (operator instanceof TimestampsAndWatermarksOperator wm)
@@ -97,7 +99,12 @@ final class Stage implements AutoCloseable {
         if (inputs.length != marks.length * 8)
           throw new IllegalStateException("Changed input channels for " + uid);
         ByteBuffer buf = ByteBuffer.wrap(inputs);
-        for (int i = 0; i < marks.length; i++) advance(i, new Watermark(buf.getLong()));
+        // An unchanged async queue already contains every unconsumed watermark.
+        boolean replay = task.async == null || old.get(uid, "redistributed") != null;
+        for (int i = 0; i < marks.length; i++) {
+          if (replay) advance(i, new Watermark(buf.getLong()));
+          else marks[i] = buf.getLong();
+        }
       }
     }
     System.arraycopy(marks, 0, queuedMarks, 0, marks.length);
@@ -200,6 +207,7 @@ final class Stage implements AutoCloseable {
   }
 
   void run(long time, boolean tick, boolean prepare) throws Exception {
+    if (task.async != null) task.async.begin();
     for (int start = 0; start < queue.size(); start += SLICE) {
       int end = Math.min(start + SLICE, queue.size());
       Runnable fetch = null;
@@ -216,7 +224,8 @@ final class Stage implements AutoCloseable {
     prefetched = 0;
     queue.clear();
     if (tick) task.clock.advance(task.clock.absoluteTimeMillis());
-    task.drain();
+    if (task.async == null) task.drain();
+    else task.async.finish();
     if (prepare) operator.prepareSnapshotPreBarrier(time);
   }
 
@@ -236,6 +245,7 @@ final class Stage implements AutoCloseable {
     rows.put(uid, "width", StateRows.number(node.getParallelism()));
     if (generator != null) generator.save(rows);
     backend.save(rows);
+    if (task.async != null) task.async.saved();
   }
 
   void submitted() {

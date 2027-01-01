@@ -29,6 +29,23 @@ event-time windows write `window_sums(k, window_end, total)`. Each source subtas
 needs an event at least one second beyond the window end to advance the
 watermark. An idle subtask can hold the window open.
 
+### Async lookups
+
+[AsyncLookups](src/main/java/com/materialize/flink/AsyncLookups.java) uses the
+same input schema on a fresh runtime. Run it with parallelism, `ordered` or
+`unordered`, median and maximum simulated delay in milliseconds, and the
+fraction of calls that fail once (0 to 1). A failed call retries after 10 ms.
+
+```sh
+java -cp 'target/ddir-flink.jar:target/dependency/*' com.materialize.flink.Runner \
+  com.materialize.flink.AsyncLookups 4 unordered 20 500 0.1
+```
+
+For append-only input with unique IDs, `enriched(id, k, answer)` should
+eventually have one row per event with `answer = 2 * v`. The downstream
+keyed operator writes `counted(k, id, n)` with consecutive counts starting
+at one per key. Counts follow result arrival order.
+
 ## Write a job
 
 Use `StreamExecutionEnvironment.getExecutionEnvironment()` and end with
@@ -68,6 +85,41 @@ generators. Async state uses Flink's synchronous adapter. The worker runs
 stages in topological order. Each stage consumes records and watermarks
 in arrival order and takes the minimum watermark across its input channels.
 Key selectors must be pure because prefetch also calls them.
+
+## Async I/O
+
+Use `AsyncDataStream.orderedWait`, `unorderedWait` or their `WithRetry`
+variants. Give each operator a stable UID and a positive timeout in
+milliseconds. Use nonblocking functions, leave inputs and returned results
+unchanged, and cancel outstanding requests and release resources in
+`close()`. The worker does not wait for outstanding calls on shutdown.
+Timeouts and retry delays use wall time. The lane runs their callbacks.
+An unhandled timeout or terminal exception fails the worker.
+
+A step commits without waiting for its calls. A result appears in the first
+step after its call completes, so it takes the time of the call and up to one
+tick, which is about a second with idle inputs. A read at T can miss results
+for inputs through T. With `--async-drain` every live step waits for its calls,
+so the outputs at T include the effects of all lookups through T, and one slow
+call delays the whole job.
+
+Capacity applies per subtask and includes queued watermarks. A full queue
+blocks admission, which can stall the whole step in either mode.
+Ordered mode also holds completed results behind earlier calls. Unordered
+mode permits reordering between watermarks. Results keep their Flink event
+timestamps. Split snapshots still become visible one chunk at a time.
+
+Each commit saves un-emitted inputs and queued watermarks. Removing an
+input and committing its downstream effects are atomic. DDIR effects are
+exactly once. **External calls happen at least once** and may return
+different answers on replay. Retry counts and timeout clocks restart on
+recovery. Use idempotent services for external writes.
+
+When an async operator changes parallelism, the worker divides pending
+records into contiguous ranges and queues each new subtask's restored
+input watermark behind its range. This can delay watermarks. Even in
+ordered mode, a newer record for a key can overtake a pending one after
+rescaling.
 
 ## Program and recovery
 
@@ -220,5 +272,5 @@ and accumulates until its cut can advance beyond the last commit.
   can change on replay. Only DDIR writes participate in the commit.
   Checkpoint listeners are rejected because a lost commit reply can
   prevent notification. External effects, idle channels, source throttling,
-  bounded inputs, async I/O and custom operators are outside the prototype.
+  bounded inputs and custom operators are outside the prototype.
   See [Plan](src/main/java/com/materialize/flink/Plan.java) for supported operators.

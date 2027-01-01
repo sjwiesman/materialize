@@ -15,8 +15,11 @@ import static org.apache.flink.runtime.state.metainfo.StateMetaInfoSnapshotReade
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.*;
+import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
+import org.apache.flink.runtime.state.RegisteredOperatorStateBackendMetaInfo;
 import org.apache.flink.runtime.state.metainfo.StateMetaInfoSnapshot;
+import org.apache.flink.streaming.runtime.streamrecord.StreamElement;
 
 final class StateRows {
   record Label(String uid, String name) {}
@@ -88,7 +91,36 @@ final class StateRows {
     return value == null ? 1 : Math.toIntExact(ByteBuffer.wrap(value).getLong());
   }
 
-  StateRows restore(String uid, int index, int width, Exchange.Channel[] channels) {
+  private static final String ASYNC_QUEUE = "list:_async_wait_operator_state_";
+
+  Map<String, List<byte[]>> asyncRecords(Plan plan) throws IOException {
+    var result = new HashMap<String, List<byte[]>>();
+    for (int id : plan.async) {
+      var node = plan.graph.getStreamNode(id);
+      var uid = node.getTransformationUID();
+      int previous = width(uid);
+      if (previous == node.getParallelism()) continue;
+      var schema =
+          entries(uid, "serializer")
+              .get(new Bytes(ASYNC_QUEUE.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+      if (schema == null) continue;
+      var in = new DataInputDeserializer(schema);
+      var meta = getReader(in.readInt()).readStateMetaInfoSnapshot(in, getClass().getClassLoader());
+      var serializer =
+          new RegisteredOperatorStateBackendMetaInfo<>(meta).getPartitionStateSerializer();
+      var records = new ArrayList<byte[]>();
+      // A watermark belongs to its old channel. Stage queues the new minimum after replay.
+      for (int i = 0; i < previous; i++)
+        for (var value : entries(uid, scoped(i, ASYNC_QUEUE)).values())
+          if (((StreamElement) StateCache.decode(serializer, value, false)).isRecord())
+            records.add(value);
+      result.put(uid, records);
+    }
+    return result;
+  }
+
+  StateRows restore(
+      String uid, int index, int width, Exchange.Channel[] channels, List<byte[]> records) {
     var local = new StateRows();
     if (uid == null) return local;
     int previous = width(uid);
@@ -105,6 +137,14 @@ final class StateRows {
       boolean union = get(uid, "union:" + name) != null;
       if (previous == width && !union) continue;
       var merged = new TreeMap<Bytes, byte[]>();
+      if (records != null && name.equals(ASYNC_QUEUE)) {
+        int first = (int) ((long) records.size() * index / width);
+        int end = (int) ((long) records.size() * (index + 1) / width);
+        for (var value : records.subList(first, end))
+          merged.put(new Bytes(number(merged.size())), value);
+        local.data.put(new Label(uid, name), merged);
+        continue;
+      }
       long n = 0;
       for (int i = 0; i < previous; i++)
         for (var value : entries(uid, scoped(i, name)).values())

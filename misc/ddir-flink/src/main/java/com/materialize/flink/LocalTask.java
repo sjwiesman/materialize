@@ -30,25 +30,41 @@ import org.apache.flink.runtime.taskmanager.TaskManagerRuntimeInfo;
 import org.apache.flink.streaming.api.graph.*;
 import org.apache.flink.streaming.api.operators.*;
 import org.apache.flink.streaming.runtime.tasks.*;
+import org.apache.flink.streaming.runtime.tasks.mailbox.MailboxExecutorFactory;
 import org.apache.flink.util.SimpleUserCodeClassLoader;
 
 final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
   final StepClock clock;
+  final AsyncIo.Mailbox async;
 
-  LocalTask(Plan plan, StepClock clock, Optional<Long> checkpoint, StreamNode node, int index)
+  LocalTask(
+      Plan plan,
+      StepClock clock,
+      Optional<Long> checkpoint,
+      StreamNode node,
+      int index,
+      AsyncIo.Mailbox async)
       throws Exception {
-    super(environment(plan, checkpoint, node, index), clock);
+    super(environment(plan, checkpoint, node, index, async), clock);
+    this.async = async;
     this.clock = clock;
   }
 
   protected void init() {}
 
   @Override
+  public MailboxExecutorFactory getMailboxExecutorFactory() {
+    var factory = super.getMailboxExecutorFactory();
+    return async == null ? factory : index -> async.bind(factory.createExecutor(index));
+  }
+
+  @Override
   public ProcessingTimeServiceFactory getProcessingTimeServiceFactory() {
-    return executor -> clock;
+    return executor -> async == null ? clock : async;
   }
 
   void drain() throws Exception {
+    if (async != null) return;
     while (hasMail()) runMailboxStep();
   }
 
@@ -61,7 +77,7 @@ final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
   }
 
   private static Environment environment(
-      Plan plan, Optional<Long> checkpoint, StreamNode node, int index) {
+      Plan plan, Optional<Long> checkpoint, StreamNode node, int index, AsyncIo.Mailbox async) {
     var graph = plan.graph;
     var job = plan.job;
     var execution = ExecutionAttemptID.randomId();
@@ -135,8 +151,12 @@ final class LocalTask extends StreamTask<Object, StreamOperator<Object>> {
                 new ChannelStateWriteRequestExecutorFactory(job);
             case "getUserCodeClassLoader" ->
                 SimpleUserCodeClassLoader.create(Thread.currentThread().getContextClassLoader());
-            case "failExternally" ->
+            case "failExternally" -> {
+              if (async == null)
                 throw new IllegalStateException("Operator failed", (Throwable) args[0]);
+              async.fail((Throwable) args[0]);
+              yield null;
+            }
             default -> throw new UnsupportedOperationException(name);
           };
         });

@@ -21,6 +21,7 @@ import org.apache.flink.runtime.state.KeyGroupRangeAssignment;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
 import org.apache.flink.streaming.api.graph.*;
 import org.apache.flink.streaming.api.operators.*;
+import org.apache.flink.streaming.api.operators.async.*;
 import org.apache.flink.streaming.api.operators.co.*;
 import org.apache.flink.streaming.runtime.operators.TimestampsAndWatermarksOperator;
 import org.apache.flink.streaming.runtime.operators.sink.SinkWriterOperatorFactory;
@@ -42,6 +43,7 @@ final class Plan {
   @SuppressWarnings("deprecation")
   private static final Set<Class<?>> SUPPORTED =
       Set.of(
+          AsyncWaitOperator.class,
           StreamMap.class,
           StreamFilter.class,
           StreamFlatMap.class,
@@ -77,6 +79,7 @@ final class Plan {
   final Map<String, Integer> inputs = new TreeMap<>();
   final Set<String> operators = new HashSet<>();
 
+  final Set<Integer> async = new HashSet<>();
   int width = 1;
   int frames = 1;
 
@@ -164,6 +167,12 @@ final class Plan {
         String uid = n.getTransformationUID();
         Object udf =
             f instanceof UdfStreamOperatorFactory<?> factory ? factory.getUserFunction() : null;
+        if (f instanceof AsyncWaitOperatorFactory<?, ?>) {
+          async.add(n.getId());
+          if ((long) FlinkInternals.get(f, "timeout") <= 0)
+            throw new IllegalArgumentException("Set a positive async timeout on " + n);
+          udf = FlinkInternals.get(f, "asyncFunction");
+        }
         while (udf instanceof org.apache.flink.api.common.functions.WrappingFunction<?> wrapped
             && !(udf instanceof CheckpointListener)) udf = wrapped.getWrappedFunction();
         if (udf instanceof CheckpointListener)
@@ -173,6 +182,7 @@ final class Plan {
             && (n.getStateKeySerializer() != null
                 || n.getInEdges().size() > 1
                 || type == TimestampsAndWatermarksOperator.class
+                || type == AsyncWaitOperator.class
                 || type == ProcessOperator.class
                 || udf instanceof CheckpointedFunction))
           throw new IllegalArgumentException("Set uid on " + n);

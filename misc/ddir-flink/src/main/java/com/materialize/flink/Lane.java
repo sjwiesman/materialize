@@ -32,7 +32,7 @@ final class Lane implements AutoCloseable {
   StateRows metadata;
   long bytes;
 
-  Lane(int index, Plan plan, Queries queries, long capacity, long time) {
+  Lane(int index, Plan plan, Queries queries, long capacity, long time, AsyncIo async) {
     this.index = index;
     this.plan = plan;
     this.thread = Executors.newSingleThreadExecutor(r -> new Thread(r, "flink-subtask-" + index));
@@ -40,12 +40,17 @@ final class Lane implements AutoCloseable {
     clock = new StepClock(time);
     for (var node : plan.order)
       if (node.getParallelism() > index) {
-        outputs.put(node.getId(), new Channels());
+        outputs.put(
+            node.getId(),
+            plan.async.contains(node.getId())
+                ? async.new Mailbox(thread, node.getTypeSerializerOut())
+                : new Channels());
         inputs.put(node.getId(), new ArrayList<>());
       }
   }
 
-  void open(StateRows saved, Optional<Long> checkpoint) throws Exception {
+  void open(StateRows saved, Optional<Long> checkpoint, Map<String, List<byte[]>> records)
+      throws Exception {
     for (var node : plan.order) {
       int id = node.getId();
       var pipes = inputs.get(id);
@@ -64,8 +69,21 @@ final class Lane implements AutoCloseable {
         continue;
       }
       var channels = pipes.stream().map(p -> p.channel).toArray(Exchange.Channel[]::new);
-      var old = saved.restore(node.getTransformationUID(), index, node.getParallelism(), channels);
-      var task = new LocalTask(plan, clock, checkpoint, node, index);
+      var old =
+          saved.restore(
+              node.getTransformationUID(),
+              index,
+              node.getParallelism(),
+              channels,
+              records == null ? null : records.get(node.getTransformationUID()));
+      var task =
+          new LocalTask(
+              plan,
+              clock,
+              checkpoint,
+              node,
+              index,
+              outputs.get(id) instanceof AsyncIo.Mailbox mailbox ? mailbox : null);
       tasks.add(task);
       Stage stage = new Stage(node, task, outputs.get(id), old, cache, channels);
       stages.put(id, stage);

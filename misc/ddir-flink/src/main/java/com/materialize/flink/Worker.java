@@ -21,7 +21,17 @@ final class Worker implements AutoCloseable {
 
   static final int GROUP_ROWS = 50_000;
 
-  record Options(String schema, String job, boolean existing, boolean allowRemoved, long cacheMb) {
+  record Options(
+      String schema,
+      String job,
+      boolean existing,
+      boolean allowRemoved,
+      long cacheMb,
+      boolean asyncDrain) {
+    Options(String schema, String job, boolean existing, boolean allowRemoved, long cacheMb) {
+      this(schema, job, existing, allowRemoved, cacheMb, false);
+    }
+
     Options(String schema, String job, boolean existing, boolean allowRemoved) {
       this(schema, job, existing, allowRemoved, DEFAULT_CACHE_MB);
     }
@@ -35,6 +45,7 @@ final class Worker implements AutoCloseable {
   private final Options options;
   private final Host host;
   private final Queries queries;
+  private final AsyncIo async;
   private StateRows state;
   private final List<Lane> lanes = new ArrayList<>();
   private final ExecutorService writer = Executors.newSingleThreadExecutor();
@@ -58,6 +69,8 @@ final class Worker implements AutoCloseable {
       } catch (Exception e) {
         worker.queries.check();
         for (var lane : worker.lanes) lane.check();
+        if (worker.async != null && worker.async.failure.getNow(null) instanceof Exception failure)
+          throw failure;
         throw e;
       }
     }
@@ -70,6 +83,7 @@ final class Worker implements AutoCloseable {
     this.last = last;
     host.hold(last.at(), holder);
     queries = new Queries(host, last.at());
+    async = plan.async.isEmpty() ? null : new AsyncIo(options.asyncDrain);
   }
 
   private void execute(int chunkSize) throws Exception {
@@ -79,6 +93,7 @@ final class Worker implements AutoCloseable {
             host.hold(last.at(), holder);
           } catch (Exception e) {
             expired = e;
+            if (async != null) async.failure.complete(e);
           }
         },
         20,
@@ -101,10 +116,13 @@ final class Worker implements AutoCloseable {
               plan,
               queries,
               Math.multiplyExact(options.cacheMb, 1048576L) / plan.width,
-              saved == null ? last.at() : saved.clock()));
+              saved == null ? last.at() : saved.clock(),
+              async));
     // Restore each operator's input watermarks before connecting its outputs.
     var links = wire();
-    each(l -> l.open(state, resume ? Optional.of(last.at()) : Optional.empty()));
+    var records = async == null ? null : state.asyncRecords(plan);
+    each(l -> l.open(state, resume ? Optional.of(last.at()) : Optional.empty(), records));
+    if (records != null) records.clear();
     links.forEach(Runnable::run);
     if (!parts && !resume) {
       long start = Math.max(host.now(), Math.incrementExact(last.at()));
@@ -173,7 +191,12 @@ final class Worker implements AutoCloseable {
       jobs.add(
           lane.thread.submit(
               () -> {
-                action.run(lane);
+                try {
+                  action.run(lane);
+                } catch (Throwable e) {
+                  if (async != null) async.failure.complete(e);
+                  throw e;
+                }
                 return null;
               }));
     // A failed snapshot must still wait for other threads to finish using their spill files.
@@ -184,6 +207,7 @@ final class Worker implements AutoCloseable {
           job.get();
           break;
         } catch (InterruptedException e) {
+          if (async != null) async.failure.complete(e);
           if (failure == null) failure = e;
         } catch (ExecutionException e) {
           if (failure == null) failure = e.getCause();
@@ -199,8 +223,15 @@ final class Worker implements AutoCloseable {
     var work = new ArrayList<Future<Host.Cut>>();
     for (int i = 0; i < layout.frames(); i++) {
       if (flight != null) {
-        if (!cursor.ready()) cursor.awaitInputOr(flight);
+        if (!cursor.ready()) {
+          if (async == null) cursor.awaitInputOr(flight);
+          else cursor.awaitInputOr(flight, async.failure);
+        }
         if (flight.isDone()) acknowledge();
+      }
+      if (async != null) {
+        if (flight == null && !cursor.ready()) cursor.awaitInputOr(null, async.failure);
+        async.check();
       }
       var frame = cursor.next();
       if (frame == null) {
@@ -458,6 +489,7 @@ final class Worker implements AutoCloseable {
   private void submit(long time) throws Exception {
     acknowledge();
     if (expired != null) throw expired;
+    if (async != null) async.check();
     var after = last;
     submitted = new Host.Position(time, UUID.randomUUID().toString());
     var frames = lanes.stream().map(l -> l.submit(after.at(), time)).toList();
@@ -473,6 +505,7 @@ final class Worker implements AutoCloseable {
                   throw retry;
                 }
               } catch (Exception e) {
+                if (async != null) async.failure.complete(e);
                 throw new CompletionException(e);
               }
             },
@@ -481,6 +514,10 @@ final class Worker implements AutoCloseable {
 
   private void acknowledge() throws Exception {
     if (flight == null) return;
+    if (async != null) {
+      CompletableFuture.anyOf(flight, async.failure).handle((v, e) -> null).get();
+      if (!flight.isDone()) async.check();
+    }
     long committed = result(flight);
     if (committed != submitted.at())
       throw new IllegalStateException(
@@ -494,6 +531,7 @@ final class Worker implements AutoCloseable {
   public void close() throws Exception {
     // Normal completion acknowledges every submission. On failure the next attempt
     // reads the durable position, even if the interrupted request reached the log.
+    if (async != null) async.close();
     renewal.shutdownNow();
     writer.shutdownNow();
     try {

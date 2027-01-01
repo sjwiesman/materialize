@@ -67,6 +67,11 @@ interface Host {
       commit.handle((result, error) -> null).get();
     }
 
+    public void awaitInputOr(CompletableFuture<?> commit, CompletableFuture<?> failure)
+        throws Exception {
+      if (commit != null) awaitInputOr(CompletableFuture.anyOf(commit, failure));
+    }
+
     abstract Frame next() throws Exception;
 
     public abstract void close() throws Exception;

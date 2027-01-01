@@ -325,6 +325,15 @@ final class HttpHost implements Host, AutoCloseable {
         CompletableFuture.anyOf(pending, commit).handle((r, e) -> null).get();
       }
 
+      public void awaitInputOr(CompletableFuture<?> commit, CompletableFuture<?> failure)
+          throws Exception {
+        var ready =
+            commit == null
+                ? CompletableFuture.anyOf(pending, failure)
+                : CompletableFuture.anyOf(pending, commit, failure);
+        ready.handle((v, e) -> null).get();
+      }
+
       public boolean ready() {
         return pending.isDone();
       }
