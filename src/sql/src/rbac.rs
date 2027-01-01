@@ -39,8 +39,8 @@ use crate::session::metadata::SessionMetadata;
 use crate::session::user::{MZ_SUPPORT_ROLE_ID, MZ_SYSTEM_ROLE_ID, SUPPORT_USER, SYSTEM_USER};
 use crate::session::vars::SystemVars;
 
-/// Common checks that need to be performed before we can start checking a role's privileges.
-fn rbac_check_preamble(
+/// Checks that the session's current, session, and authenticated roles still exist.
+pub fn check_session_roles(
     catalog: &impl SessionCatalog,
     session_meta: &dyn SessionMetadata,
 ) -> Result<(), UnauthorizedError> {
@@ -123,6 +123,7 @@ static RESTRICT_TO_USER_OBJECTS_ALLOWED_OIDS: LazyLock<BTreeSet<u32>> = LazyLock
     btreeset! {
         oid::VIEW_MZ_MCP_DATA_PRODUCTS_OID,
         oid::VIEW_MZ_MCP_DATA_PRODUCT_DETAILS_OID,
+        oid::VIEW_MZ_MCP_DATA_PRODUCT_READS_OID,
         oid::VIEW_MZ_SHOW_MY_CLUSTER_PRIVILEGES_OID,
     }
 });
@@ -362,7 +363,7 @@ pub fn check_usage(
     resolved_ids: &ResolvedIds,
     item_types: &BTreeSet<CatalogItemType>,
 ) -> Result<(), UnauthorizedError> {
-    rbac_check_preamble(catalog, session)?;
+    check_session_roles(catalog, session)?;
 
     // See: doc/developer/design/20260508_restrict_to_user_objects.md
     check_restrict_to_user_objects(catalog, session, resolved_ids)?;
@@ -414,7 +415,7 @@ pub fn check_purification(
     // Like `check_plan`: `validate` reads the current role's membership through
     // the panicking `get_role`, so the concurrent-role-drop case must be turned
     // into a clean error before anything else runs.
-    rbac_check_preamble(catalog, session)?;
+    check_session_roles(catalog, session)?;
 
     let role_id = session.role_metadata().current_role;
     let mut requirements = RbacRequirements {
@@ -454,7 +455,7 @@ pub fn check_plan(
     resolved_ids: &ResolvedIds,
     sql_impl_resolved_ids: &ResolvedIds,
 ) -> Result<(), UnauthorizedError> {
-    rbac_check_preamble(catalog, session)?;
+    check_session_roles(catalog, session)?;
 
     // Check sql_impl function body dependencies against restrict_to_user_objects.
     // These are checked separately from the main resolved_ids because they are
@@ -474,6 +475,23 @@ pub fn check_plan(
         PlanKind::from(plan)
     );
     rbac_requirements.validate(catalog, session, resolved_ids)
+}
+
+/// Checks that a role may create objects in databases or schemas while it has no session.
+pub fn check_create_without_session(
+    catalog: &impl SessionCatalog,
+    role_id: RoleId,
+    containers: impl IntoIterator<Item = ObjectId>,
+) -> Result<(), UnauthorizedError> {
+    if role_id.is_system() || !catalog.system_vars().enable_rbac_checks() {
+        return Ok(());
+    }
+    let privileges = containers
+        .into_iter()
+        .map(|id| (SystemObjectId::Object(id), AclMode::CREATE, role_id))
+        .collect();
+    let role_membership = catalog.collect_role_membership(&role_id);
+    check_object_privileges(catalog, privileges, role_membership, role_id)
 }
 
 /// Returns true if RBAC is turned on for a session, false otherwise.
@@ -558,6 +576,15 @@ fn generate_rbac_requirements(
                 }
             }
         }
+        Plan::CreateQueryPolicy(plan::CreateQueryPolicyPlan { .. }) => RbacRequirements {
+            privileges: vec![(
+                SystemObjectId::System,
+                AclMode::CREATE_QUERY_POLICY,
+                role_id,
+            )],
+            item_usage: &CREATE_ITEM_USAGE,
+            ..Default::default()
+        },
         Plan::CreateNetworkPolicy(plan::CreateNetworkPolicyPlan { .. }) => RbacRequirements {
             privileges: vec![(
                 SystemObjectId::System,
@@ -572,11 +599,22 @@ fn generate_rbac_requirements(
             variant: _,
             workload_class: _,
             if_not_exists: _,
-        }) => RbacRequirements {
-            privileges: vec![(SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id)],
-            item_usage: &CREATE_ITEM_USAGE,
-            ..Default::default()
-        },
+            query_policy,
+        }) => {
+            let mut privileges = vec![(SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id)];
+            if let Some(id) = query_policy {
+                privileges.push((
+                    SystemObjectId::Object(ObjectId::QueryPolicy(*id)),
+                    AclMode::USAGE,
+                    role_id,
+                ));
+            }
+            RbacRequirements {
+                privileges,
+                item_usage: &CREATE_ITEM_USAGE,
+                ..Default::default()
+            }
+        }
         Plan::CreateClusterReplica(plan::CreateClusterReplicaPlan {
             cluster_id,
             name: _,
@@ -778,6 +816,48 @@ fn generate_rbac_requirements(
                 ..Default::default()
             }
         }
+        Plan::CreateContainer(plan::CreateContainerPlan {
+            name,
+            container,
+            if_not_exists: _,
+        }) => RbacRequirements {
+            // The container decides what the runtime does.
+            ownership: container.runtime.into_iter().map(ObjectId::Item).collect(),
+            privileges: vec![
+                (SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id),
+                (
+                    SystemObjectId::Object(name.qualifiers.clone().into()),
+                    AclMode::CREATE,
+                    role_id,
+                ),
+            ],
+            item_usage: &CREATE_ITEM_USAGE,
+            ..Default::default()
+        },
+        Plan::CreateDdirRuntime(plan::CreateDdirRuntimePlan {
+            name,
+            runtime,
+            if_not_exists: _,
+        }) => {
+            // The program can copy its inputs into tables that others may read.
+            let items = runtime
+                .inputs
+                .values()
+                .map(|id| catalog.resolve_item_id(id));
+            let mut privileges = generate_read_privileges(catalog, items, role_id);
+            privileges.push((SystemObjectId::System, AclMode::CREATE_CLUSTER, role_id));
+            for object_id in [
+                name.qualifiers.clone().into(),
+                ObjectId::Database(runtime.output_database),
+            ] {
+                privileges.push((SystemObjectId::Object(object_id), AclMode::CREATE, role_id));
+            }
+            RbacRequirements {
+                privileges,
+                item_usage: &CREATE_ITEM_USAGE,
+                ..Default::default()
+            }
+        }
         Plan::CreateMetricSink(plan::CreateMetricSinkPlan {
             name,
             metric_sink,
@@ -835,6 +915,7 @@ fn generate_rbac_requirements(
             }
         }
         Plan::DropObjects(plan::DropObjectsPlan {
+            cascade: _,
             referenced_ids,
             drop_ids: _,
             object_type,
@@ -869,7 +950,8 @@ fn generate_rbac_requirements(
                         ObjectId::Cluster(_)
                         | ObjectId::Database(_)
                         | ObjectId::Role(_)
-                        | ObjectId::NetworkPolicy(_) => None,
+                        | ObjectId::NetworkPolicy(_)
+                        | ObjectId::QueryPolicy(_) => None,
                     })
                     .collect()
             };
@@ -881,6 +963,7 @@ fn generate_rbac_requirements(
             }
         }
         Plan::DropOwned(plan::DropOwnedPlan {
+            cascade: _,
             role_ids,
             drop_ids: _,
             privilege_revokes: _,
@@ -902,7 +985,8 @@ fn generate_rbac_requirements(
                 | ObjectId::ClusterReplica(_)
                 | ObjectId::Database(_)
                 | ObjectId::Role(_)
-                | ObjectId::NetworkPolicy(_) => None,
+                | ObjectId::NetworkPolicy(_)
+                | ObjectId::QueryPolicy(_) => None,
             };
             let privileges = match container_id {
                 Some(id) => vec![(id, AclMode::USAGE, role_id)],
@@ -1169,13 +1253,54 @@ fn generate_rbac_requirements(
         Plan::AlterCluster(plan::AlterClusterPlan {
             id,
             name: _,
-            options: _,
+            options,
             strategy: _,
-        }) => RbacRequirements {
-            ownership: vec![ObjectId::Cluster(*id)],
-            item_usage: &CREATE_ITEM_USAGE,
-            ..Default::default()
-        },
+        }) => {
+            use plan::AlterOptionParameter::{Reset, Set, Unchanged};
+            // New cluster options must explicitly participate in this ownership exemption.
+            let attachment_only = matches!(
+                options,
+                plan::PlanClusterOption {
+                    availability_zones: Unchanged,
+                    introspection_debugging: Unchanged,
+                    introspection_interval: Unchanged,
+                    arrangement_compression: Unchanged,
+                    managed: Unchanged,
+                    replicas: Unchanged,
+                    replication_factor: Unchanged,
+                    size: Unchanged,
+                    schedule: Unchanged,
+                    workload_class: Unchanged,
+                    auto_scaling_strategy: Unchanged,
+                    query_policy: Set(_) | Reset,
+                }
+            );
+            let mut privileges = Vec::new();
+            if !matches!(options.query_policy, Unchanged) {
+                privileges.push((
+                    SystemObjectId::Object(ObjectId::Cluster(*id)),
+                    AclMode::CREATE,
+                    role_id,
+                ));
+            }
+            if let Set(Some(policy)) = options.query_policy {
+                privileges.push((
+                    SystemObjectId::Object(ObjectId::QueryPolicy(policy)),
+                    AclMode::USAGE,
+                    role_id,
+                ));
+            }
+            RbacRequirements {
+                ownership: if attachment_only {
+                    vec![]
+                } else {
+                    vec![ObjectId::Cluster(*id)]
+                },
+                privileges,
+                item_usage: &CREATE_ITEM_USAGE,
+                ..Default::default()
+            }
+        }
         Plan::AlterSetCluster(plan::AlterSetClusterPlan { id, set_cluster }) => RbacRequirements {
             ownership: vec![ObjectId::Item(*id)],
             privileges: vec![(
@@ -1429,7 +1554,8 @@ fn generate_rbac_requirements(
                 ObjectId::Cluster(_)
                 | ObjectId::Database(_)
                 | ObjectId::Role(_)
-                | ObjectId::NetworkPolicy(_) => Vec::new(),
+                | ObjectId::NetworkPolicy(_)
+                | ObjectId::QueryPolicy(_) => Vec::new(),
             };
             RbacRequirements {
                 role_membership: BTreeSet::from([*new_owner]),
@@ -1448,6 +1574,10 @@ fn generate_rbac_requirements(
         ) => RbacRequirements {
             ownership: vec![ObjectId::Item(*id), ObjectId::Item(*replacement_id)],
             item_usage: &CREATE_ITEM_USAGE,
+            ..Default::default()
+        },
+        Plan::AlterQueryPolicy(plan::AlterQueryPolicyPlan { id, .. }) => RbacRequirements {
+            ownership: vec![ObjectId::QueryPolicy(*id)],
             ..Default::default()
         },
         Plan::AlterNetworkPolicy(plan::AlterNetworkPolicyPlan { id, .. }) => RbacRequirements {
@@ -1569,7 +1699,8 @@ fn generate_rbac_requirements(
                         ObjectId::Cluster(_)
                         | ObjectId::Database(_)
                         | ObjectId::Role(_)
-                        | ObjectId::NetworkPolicy(_) => {}
+                        | ObjectId::NetworkPolicy(_)
+                        | ObjectId::QueryPolicy(_) => {}
                     },
                     SystemObjectId::System => {}
                 }
@@ -1779,6 +1910,10 @@ fn ownership_err(
                     ObjectType::NetworkPolicy,
                     catalog.get_network_policy(&id).name().to_string(),
                 ),
+                ObjectId::QueryPolicy(id) => (
+                    ObjectType::QueryPolicy,
+                    catalog.get_query_policy(&id).name().to_string(),
+                ),
                 ObjectId::Role(_) => unreachable!("roles have no owner"),
             })
             .collect();
@@ -1862,6 +1997,8 @@ fn generate_read_privileges_inner(
                 }
                 CatalogItemType::Sink
                 | CatalogItemType::MetricSink
+                | CatalogItemType::DdirRuntime
+                | CatalogItemType::Container
                 | CatalogItemType::Index
                 | CatalogItemType::Func => {}
             }
@@ -1968,7 +2105,8 @@ pub const fn all_object_privileges(object_type: SystemObjectType) -> AclMode {
     const ALL_SYSTEM_PRIVILEGES: AclMode = AclMode::CREATE_ROLE
         .union(AclMode::CREATE_DB)
         .union(AclMode::CREATE_CLUSTER)
-        .union(AclMode::CREATE_NETWORK_POLICY);
+        .union(AclMode::CREATE_NETWORK_POLICY)
+        .union(AclMode::CREATE_QUERY_POLICY);
 
     const EMPTY_ACL_MODE: AclMode = AclMode::empty();
     match object_type {
@@ -1978,6 +2116,8 @@ pub const fn all_object_privileges(object_type: SystemObjectType) -> AclMode {
         SystemObjectType::Object(ObjectType::Source) => AclMode::SELECT,
         SystemObjectType::Object(ObjectType::Sink) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::MetricSink) => EMPTY_ACL_MODE,
+        SystemObjectType::Object(ObjectType::DdirRuntime) => EMPTY_ACL_MODE,
+        SystemObjectType::Object(ObjectType::Container) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::Index) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::Type) => AclMode::USAGE,
         SystemObjectType::Object(ObjectType::Role) => EMPTY_ACL_MODE,
@@ -1985,6 +2125,7 @@ pub const fn all_object_privileges(object_type: SystemObjectType) -> AclMode {
         SystemObjectType::Object(ObjectType::ClusterReplica) => EMPTY_ACL_MODE,
         SystemObjectType::Object(ObjectType::Secret) => AclMode::USAGE,
         SystemObjectType::Object(ObjectType::NetworkPolicy) => AclMode::USAGE,
+        SystemObjectType::Object(ObjectType::QueryPolicy) => AclMode::USAGE,
         SystemObjectType::Object(ObjectType::Connection) => AclMode::USAGE,
         SystemObjectType::Object(ObjectType::Database) => USAGE_CREATE_ACL_MODE,
         SystemObjectType::Object(ObjectType::Schema) => USAGE_CREATE_ACL_MODE,
@@ -2010,6 +2151,8 @@ const fn default_builtin_object_acl_mode(object_type: ObjectType) -> AclMode {
         ObjectType::Type | ObjectType::Schema => AclMode::USAGE,
         ObjectType::Sink
         | ObjectType::MetricSink
+        | ObjectType::DdirRuntime
+        | ObjectType::Container
         | ObjectType::Index
         | ObjectType::Role
         | ObjectType::Cluster
@@ -2018,7 +2161,8 @@ const fn default_builtin_object_acl_mode(object_type: ObjectType) -> AclMode {
         | ObjectType::Connection
         | ObjectType::Database
         | ObjectType::Func
-        | ObjectType::NetworkPolicy => AclMode::empty(),
+        | ObjectType::NetworkPolicy
+        | ObjectType::QueryPolicy => AclMode::empty(),
     }
 }
 

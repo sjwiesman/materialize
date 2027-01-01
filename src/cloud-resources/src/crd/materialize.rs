@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use k8s_openapi::{
-    api::core::v1::{EnvVar, Probe, ResourceRequirements},
+    api::core::v1::{EnvVar, Probe, ResourceRequirements, Toleration},
     apimachinery::pkg::{
         api::resource::Quantity,
         apis::meta::v1::{Condition, Time},
@@ -30,14 +30,76 @@ use schemars::JsonSchema;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::crd::{ManagedResource, MaterializeCertSpec, new_resource_id};
+use crate::crd::{
+    ManagedResource, MaterializeCertSpec, MaterializeExternalCertSpec, is_valid_resource_id,
+    new_resource_id,
+};
 use mz_server_core::listeners::AuthenticatorKind;
 
 pub const LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION: &str =
     "materialize.cloud/last-known-active-generation";
+/// Sets the resource ID of a new Materialize resource, so that a resource
+/// recreated on existing data, for example after a restore, keeps the names of
+/// the resource it replaces.
+///
+/// The operator refuses an ID that another Materialize resource still has.
+/// The prior resource must be entirely cleaned up (`--cascade=foreground`)
+/// before redeploying. Otherwise, you may hit collisions with resources that
+/// are actively being deleted.
+pub const LAST_KNOWN_RESOURCE_ID_ANNOTATION: &str = "materialize.cloud/last-known-resource-id";
 pub const FORCE_ROLLOUT_ANNOTATION: &str = "materialize.cloud/force-rollout";
+
+/// Values for a Materialize resource's initial status, taken from the old
+/// resource's status when a resource is recreated on existing data.
+///
+/// These are read from annotations only when the status is first created.
+/// Changing the annotations afterward has no effect. An invalid value is
+/// logged and ignored, as if the annotation weren't set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitialStatusAnnotations {
+    /// From [`LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION`]. Without it, the
+    /// environment would crash loop indefinitely, as its catalog durably
+    /// recorded a greater generation.
+    pub active_generation: Option<u64>,
+    /// From [`LAST_KNOWN_RESOURCE_ID_ANNOTATION`]. Without it, the resource
+    /// gets a new random ID, and so new names for everything named after it,
+    /// such as its services.
+    pub resource_id: Option<String>,
+}
+
+impl InitialStatusAnnotations {
+    pub fn parse(annotations: &BTreeMap<String, String>) -> Result<Self, anyhow::Error> {
+        let active_generation = annotations
+            .get(LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION)
+            .map(|generation| {
+                generation.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid {LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION} annotation {generation:?}: must be a non-negative integer"
+                    )
+                })
+            })
+            .transpose()?;
+        let resource_id = annotations
+            .get(LAST_KNOWN_RESOURCE_ID_ANNOTATION)
+            .map(|resource_id| {
+                if is_valid_resource_id(resource_id) {
+                    Ok(resource_id.clone())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "invalid {LAST_KNOWN_RESOURCE_ID_ANNOTATION} annotation {resource_id:?}: must be the status.resourceId of a previous Materialize resource (10 lowercase letters or digits)"
+                    ))
+                }
+            })
+            .transpose()?;
+        Ok(Self {
+            active_generation,
+            resource_id,
+        })
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub enum MaterializeRolloutStrategy {
@@ -115,6 +177,55 @@ impl Default for RolloutRequestTimeout {
     }
 }
 
+/// A key in a ConfigMap or Secret whose value holds one or more PEM-encoded
+/// CA certificates.
+///
+/// Set exactly one of `configMapKeyRef` or `secretKeyRef`. The ConfigMap or
+/// Secret must be in the same namespace as the Materialize resource. Only the
+/// referenced key is mounted into the pods.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdditionalTrustBundle {
+    /// A key in a ConfigMap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_map_key_ref: Option<TrustBundleKeyRef>,
+    /// A key in a Secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_key_ref: Option<TrustBundleKeyRef>,
+}
+
+impl AdditionalTrustBundle {
+    /// The ConfigMap or Secret key holding the certificates. Errors unless
+    /// exactly one of `configMapKeyRef` and `secretKeyRef` is set.
+    pub fn source(&self) -> Result<TrustBundleSource<'_>, anyhow::Error> {
+        match (&self.config_map_key_ref, &self.secret_key_ref) {
+            (Some(key_ref), None) => Ok(TrustBundleSource::ConfigMap(key_ref)),
+            (None, Some(key_ref)) => Ok(TrustBundleSource::Secret(key_ref)),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("set only one of configMapKeyRef and secretKeyRef, not both")
+            }
+            (None, None) => anyhow::bail!("set one of configMapKeyRef or secretKeyRef"),
+        }
+    }
+}
+
+/// Where an [`AdditionalTrustBundle`] holds its certificates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrustBundleSource<'a> {
+    ConfigMap(&'a TrustBundleKeyRef),
+    Secret(&'a TrustBundleKeyRef),
+}
+
+/// A key in a ConfigMap or Secret.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustBundleKeyRef {
+    /// The name of the ConfigMap or Secret.
+    pub name: String,
+    /// The key whose value holds the PEM-encoded certificates.
+    pub key: String,
+}
+
 pub mod v1alpha1 {
     use super::*;
 
@@ -190,6 +301,22 @@ pub mod v1alpha1 {
         /// default TCP check against environmentd's SQL port is used.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub environmentd_startup_probe: Option<Probe>,
+        /// Node selector for the environmentd pod, merged over the operator's
+        /// environmentd node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for the environmentd pod, added to the operator's
+        /// environmentd tolerations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_tolerations: Option<Vec<Toleration>>,
+        /// Node selector for clusterd pods, merged over the operator's clusterd
+        /// node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for clusterd pods, added to the operator's clusterd
+        /// tolerations. Ignored for environmentd versions before v0.144.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_tolerations: Option<Vec<Toleration>>,
         /// Resource requirements for the balancerd pod.
         pub balancerd_resource_requirements: Option<ResourceRequirements>,
         /// The name of an externally managed ConfigMap in this namespace containing
@@ -321,16 +448,25 @@ pub mod v1alpha1 {
         ///     }
         /// ```
         pub system_parameter_configmap_name: Option<String>,
+        /// PEM-encoded CA certificates that environmentd and clusterd trust for
+        /// outbound TLS connections, in addition to the CAs in their image.
+        /// Use this when an OIDC provider, a source, a sink, or object storage
+        /// presents a certificate signed by a private or self-signed CA.
+        ///
+        /// environmentd and clusterd read the certificates when they start, so
+        /// changes to the contents of the ConfigMap or Secret take effect the
+        /// next time their pods restart.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub additional_trust_bundle: Option<AdditionalTrustBundle>,
 
-        /// The configuration for generating an x509 certificate using cert-manager for balancerd
-        /// to present to incoming connections.
-        /// The `dnsNames` and `issuerRef` fields are required.
-        pub balancerd_external_certificate_spec: Option<MaterializeCertSpec>,
-        /// The configuration for generating an x509 certificate using cert-manager for the console
-        /// to present to incoming connections.
-        /// The `dnsNames` and `issuerRef` fields are required.
-        /// Not yet implemented.
-        pub console_external_certificate_spec: Option<MaterializeCertSpec>,
+        /// The x509 certificate balancerd presents to incoming connections.
+        /// Either set `issuerRef` (and `dnsNames`) to have cert-manager issue it,
+        /// or set `secretName` to use an existing Secret.
+        pub balancerd_external_certificate_spec: Option<MaterializeExternalCertSpec>,
+        /// The x509 certificate the console presents to incoming connections.
+        /// Either set `issuerRef` (and `dnsNames`) to have cert-manager issue it,
+        /// or set `secretName` to use an existing Secret.
+        pub console_external_certificate_spec: Option<MaterializeExternalCertSpec>,
         /// The cert-manager Issuer or ClusterIssuer to use for database internal communication.
         /// The `issuerRef` field is required.
         /// This currently is only used for environmentd, but will eventually support clusterd.
@@ -785,19 +921,18 @@ pub mod v1alpha1 {
             self.status.clone().unwrap_or_else(|| {
                 let mut status = MaterializeStatus::default();
 
-                status.resource_id = new_resource_id();
+                // If we're creating the initial status on a recreated
+                // Environment, restore what the old resource's status held.
+                let initial =
+                    InitialStatusAnnotations::parse(self.annotations()).unwrap_or_else(|e| {
+                        warn!("ignoring initial status annotations: {e}");
+                        InitialStatusAnnotations::default()
+                    });
 
-                // If we're creating the initial status on an un-soft-deleted
-                // Environment we need to ensure that the last active generation
-                // is restored, otherwise the env will crash loop indefinitely
-                // as its catalog would have durably recorded a greater generation
-                if let Some(last_active_generation) = self
-                    .annotations()
-                    .get(LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION)
-                {
-                    status.active_generation = last_active_generation
-                        .parse()
-                        .expect("valid int generation");
+                status.resource_id = initial.resource_id.unwrap_or_else(new_resource_id);
+
+                if let Some(active_generation) = initial.active_generation {
+                    status.active_generation = active_generation;
                 }
 
                 // Initialize the last completed rollout environmentd image ref to
@@ -896,6 +1031,10 @@ pub mod v1alpha1 {
                     environmentd_readiness_probe: value.spec.environmentd_readiness_probe,
                     environmentd_liveness_probe: value.spec.environmentd_liveness_probe,
                     environmentd_startup_probe: value.spec.environmentd_startup_probe,
+                    environmentd_node_selector: value.spec.environmentd_node_selector,
+                    environmentd_tolerations: value.spec.environmentd_tolerations,
+                    clusterd_node_selector: value.spec.clusterd_node_selector,
+                    clusterd_tolerations: value.spec.clusterd_tolerations,
                     balancerd_resource_requirements: value.spec.balancerd_resource_requirements,
                     balancerd_configmap_name: value.spec.balancerd_configmap_name,
                     console_resource_requirements: value.spec.console_resource_requirements,
@@ -916,6 +1055,7 @@ pub mod v1alpha1 {
                     enable_rbac: value.spec.enable_rbac,
                     environment_id: value.spec.environment_id,
                     system_parameter_configmap_name: value.spec.system_parameter_configmap_name,
+                    additional_trust_bundle: value.spec.additional_trust_bundle,
                     balancerd_external_certificate_spec: value
                         .spec
                         .balancerd_external_certificate_spec,
@@ -1016,6 +1156,30 @@ pub mod v1alpha1 {
             skip_serializing_if = "Option::is_none"
         )]
         pub environmentd_startup_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_tolerations: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_tolerations: PartialField,
         #[serde(
             default,
             with = "double_option",
@@ -1153,6 +1317,12 @@ pub mod v1alpha1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub additional_trust_bundle: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_external_certificate_spec: PartialField,
         #[serde(
             default,
@@ -1251,6 +1421,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -1273,6 +1447,7 @@ pub mod v1alpha1 {
                 enable_rbac,
                 environment_id,
                 system_parameter_configmap_name,
+                additional_trust_bundle,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1290,6 +1465,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe: present_opt(environmentd_readiness_probe),
                 environmentd_liveness_probe: present_opt(environmentd_liveness_probe),
                 environmentd_startup_probe: present_opt(environmentd_startup_probe),
+                environmentd_node_selector: present_opt(environmentd_node_selector),
+                environmentd_tolerations: present_opt(environmentd_tolerations),
+                clusterd_node_selector: present_opt(clusterd_node_selector),
+                clusterd_tolerations: present_opt(clusterd_tolerations),
                 balancerd_resource_requirements: present_opt(balancerd_resource_requirements),
                 balancerd_configmap_name: present_opt(balancerd_configmap_name),
                 console_resource_requirements: present_opt(console_resource_requirements),
@@ -1312,6 +1491,7 @@ pub mod v1alpha1 {
                 enable_rbac: present(enable_rbac),
                 environment_id: present(environment_id),
                 system_parameter_configmap_name: present_opt(system_parameter_configmap_name),
+                additional_trust_bundle: present_opt(additional_trust_bundle),
                 balancerd_external_certificate_spec: present_opt(
                     balancerd_external_certificate_spec,
                 ),
@@ -1380,6 +1560,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -1400,6 +1584,7 @@ pub mod v1alpha1 {
                 enable_rbac,
                 environment_id,
                 system_parameter_configmap_name,
+                additional_trust_bundle,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1416,6 +1601,10 @@ pub mod v1alpha1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -1442,6 +1631,7 @@ pub mod v1alpha1 {
                 enable_rbac,
                 environment_id,
                 system_parameter_configmap_name,
+                additional_trust_bundle,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1565,6 +1755,22 @@ pub mod v1 {
         /// default TCP check against environmentd's SQL port is used.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub environmentd_startup_probe: Option<Probe>,
+        /// Node selector for the environmentd pod, merged over the operator's
+        /// environmentd node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for the environmentd pod, added to the operator's
+        /// environmentd tolerations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_tolerations: Option<Vec<Toleration>>,
+        /// Node selector for clusterd pods, merged over the operator's clusterd
+        /// node selector. Keys set here take precedence.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_node_selector: Option<BTreeMap<String, String>>,
+        /// Tolerations for clusterd pods, added to the operator's clusterd
+        /// tolerations. Ignored for environmentd versions before v0.144.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub clusterd_tolerations: Option<Vec<Toleration>>,
         /// Resource requirements for the balancerd pod.
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
@@ -1684,20 +1890,29 @@ pub mod v1 {
         ///     }
         /// ```
         pub system_parameter_configmap_name: Option<String>,
+        /// PEM-encoded CA certificates that environmentd and clusterd trust for
+        /// outbound TLS connections, in addition to the CAs in their image.
+        /// Use this when an OIDC provider, a source, a sink, or object storage
+        /// presents a certificate signed by a private or self-signed CA.
+        ///
+        /// environmentd and clusterd read the certificates when they start, so
+        /// changes to the contents of the ConfigMap or Secret take effect the
+        /// next time their pods restart.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub additional_trust_bundle: Option<AdditionalTrustBundle>,
 
-        /// The configuration for generating an x509 certificate using cert-manager for balancerd
-        /// to present to incoming connections.
-        /// The `dnsNames` and `issuerRef` fields are required.
+        /// The x509 certificate balancerd presents to incoming connections.
+        /// Either set `issuerRef` (and `dnsNames`) to have cert-manager issue it,
+        /// or set `secretName` to use an existing Secret.
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
-        pub balancerd_external_certificate_spec: Option<MaterializeCertSpec>,
-        /// The configuration for generating an x509 certificate using cert-manager for the console
-        /// to present to incoming connections.
-        /// The `dnsNames` and `issuerRef` fields are required.
-        /// Not yet implemented.
+        pub balancerd_external_certificate_spec: Option<MaterializeExternalCertSpec>,
+        /// The x509 certificate the console presents to incoming connections.
+        /// Either set `issuerRef` (and `dnsNames`) to have cert-manager issue it,
+        /// or set `secretName` to use an existing Secret.
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
-        pub console_external_certificate_spec: Option<MaterializeCertSpec>,
+        pub console_external_certificate_spec: Option<MaterializeExternalCertSpec>,
         /// The cert-manager Issuer or ClusterIssuer to use for database internal communication.
         /// The `issuerRef` field is required.
         /// This currently is only used for environmentd, but will eventually support clusterd.
@@ -1729,6 +1944,10 @@ pub mod v1 {
                 environmentd_readiness_probe: self.spec.environmentd_readiness_probe.clone(),
                 environmentd_liveness_probe: self.spec.environmentd_liveness_probe.clone(),
                 environmentd_startup_probe: self.spec.environmentd_startup_probe.clone(),
+                environmentd_node_selector: self.spec.environmentd_node_selector.clone(),
+                environmentd_tolerations: self.spec.environmentd_tolerations.clone(),
+                clusterd_node_selector: self.spec.clusterd_node_selector.clone(),
+                clusterd_tolerations: self.spec.clusterd_tolerations.clone(),
                 balancerd_resource_requirements: None,
                 balancerd_configmap_name: None,
                 console_resource_requirements: None,
@@ -1749,6 +1968,7 @@ pub mod v1 {
                 enable_rbac: self.spec.enable_rbac,
                 environment_id: self.spec.environment_id,
                 system_parameter_configmap_name: self.spec.system_parameter_configmap_name.clone(),
+                additional_trust_bundle: self.spec.additional_trust_bundle.clone(),
                 balancerd_external_certificate_spec: None,
                 console_external_certificate_spec: None,
                 internal_certificate_spec: self.spec.internal_certificate_spec.clone(),
@@ -2098,19 +2318,18 @@ pub mod v1 {
             self.status.clone().unwrap_or_else(|| {
                 let mut status = MaterializeStatus::default();
 
-                status.resource_id = new_resource_id();
+                // If we're creating the initial status on a recreated
+                // Environment, restore what the old resource's status held.
+                let initial =
+                    InitialStatusAnnotations::parse(self.annotations()).unwrap_or_else(|e| {
+                        warn!("ignoring initial status annotations: {e}");
+                        InitialStatusAnnotations::default()
+                    });
 
-                // If we're creating the initial status on an un-soft-deleted
-                // Environment we need to ensure that the last active generation
-                // is restored, otherwise the env will crash loop indefinitely
-                // as its catalog would have durably recorded a greater generation
-                if let Some(last_active_generation) = self
-                    .annotations()
-                    .get(LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION)
-                {
-                    status.active_generation = last_active_generation
-                        .parse()
-                        .expect("valid int generation");
+                status.resource_id = initial.resource_id.unwrap_or_else(new_resource_id);
+
+                if let Some(active_generation) = initial.active_generation {
+                    status.active_generation = active_generation;
                 }
 
                 // Initialize the last completed rollout environmentd image ref to
@@ -2210,6 +2429,10 @@ pub mod v1 {
                     environmentd_readiness_probe: value.spec.environmentd_readiness_probe,
                     environmentd_liveness_probe: value.spec.environmentd_liveness_probe,
                     environmentd_startup_probe: value.spec.environmentd_startup_probe,
+                    environmentd_node_selector: value.spec.environmentd_node_selector,
+                    environmentd_tolerations: value.spec.environmentd_tolerations,
+                    clusterd_node_selector: value.spec.clusterd_node_selector,
+                    clusterd_tolerations: value.spec.clusterd_tolerations,
                     balancerd_resource_requirements: value.spec.balancerd_resource_requirements,
                     balancerd_configmap_name: value.spec.balancerd_configmap_name,
                     console_resource_requirements: value.spec.console_resource_requirements,
@@ -2236,6 +2459,7 @@ pub mod v1 {
                     enable_rbac: value.spec.enable_rbac,
                     environment_id: value.spec.environment_id,
                     system_parameter_configmap_name: value.spec.system_parameter_configmap_name,
+                    additional_trust_bundle: value.spec.additional_trust_bundle,
                     balancerd_external_certificate_spec: value
                         .spec
                         .balancerd_external_certificate_spec,
@@ -2353,6 +2577,30 @@ pub mod v1 {
             skip_serializing_if = "Option::is_none"
         )]
         pub environmentd_startup_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_tolerations: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_node_selector: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub clusterd_tolerations: PartialField,
         #[serde(
             default,
             with = "double_option",
@@ -2478,6 +2726,12 @@ pub mod v1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub additional_trust_bundle: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_external_certificate_spec: PartialField,
         #[serde(
             default,
@@ -2569,6 +2823,10 @@ pub mod v1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -2589,6 +2847,7 @@ pub mod v1 {
                 enable_rbac,
                 environment_id,
                 system_parameter_configmap_name,
+                additional_trust_bundle,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2605,6 +2864,10 @@ pub mod v1 {
                 environmentd_readiness_probe: present_opt(environmentd_readiness_probe),
                 environmentd_liveness_probe: present_opt(environmentd_liveness_probe),
                 environmentd_startup_probe: present_opt(environmentd_startup_probe),
+                environmentd_node_selector: present_opt(environmentd_node_selector),
+                environmentd_tolerations: present_opt(environmentd_tolerations),
+                clusterd_node_selector: present_opt(clusterd_node_selector),
+                clusterd_tolerations: present_opt(clusterd_tolerations),
                 balancerd_resource_requirements: present_opt(balancerd_resource_requirements),
                 balancerd_configmap_name: present_opt(balancerd_configmap_name),
                 console_resource_requirements: present_opt(console_resource_requirements),
@@ -2625,6 +2888,7 @@ pub mod v1 {
                 enable_rbac: present(enable_rbac),
                 environment_id: present(environment_id),
                 system_parameter_configmap_name: present_opt(system_parameter_configmap_name),
+                additional_trust_bundle: present_opt(additional_trust_bundle),
                 balancerd_external_certificate_spec: present_opt(
                     balancerd_external_certificate_spec,
                 ),
@@ -2692,6 +2956,10 @@ pub mod v1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -2714,6 +2982,7 @@ pub mod v1 {
                 enable_rbac,
                 environment_id,
                 system_parameter_configmap_name,
+                additional_trust_bundle,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2739,6 +3008,10 @@ pub mod v1 {
                 environmentd_readiness_probe,
                 environmentd_liveness_probe,
                 environmentd_startup_probe,
+                environmentd_node_selector,
+                environmentd_tolerations,
+                clusterd_node_selector,
+                clusterd_tolerations,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
@@ -2759,6 +3032,7 @@ pub mod v1 {
                 enable_rbac,
                 environment_id,
                 system_parameter_configmap_name,
+                additional_trust_bundle,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2971,6 +3245,7 @@ fn parse_image_ref(image_ref: &str) -> Option<Version> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
@@ -2979,7 +3254,90 @@ mod tests {
     use semver::Version;
 
     use super::v1alpha1::{Materialize, MaterializeSpec, MaterializeStatus};
-    use super::{DEFAULT_ROLLOUT_REQUEST_TIMEOUT, FORCE_ROLLOUT_ANNOTATION, RolloutRequestTimeout};
+    use super::{
+        AdditionalTrustBundle, DEFAULT_ROLLOUT_REQUEST_TIMEOUT, FORCE_ROLLOUT_ANNOTATION,
+        InitialStatusAnnotations, LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION,
+        LAST_KNOWN_RESOURCE_ID_ANNOTATION, RolloutRequestTimeout, TrustBundleKeyRef,
+        TrustBundleSource,
+    };
+
+    #[mz_ore::test]
+    fn initial_status_from_annotations() {
+        let mz = |annotations: &[(&str, &str)]| Materialize {
+            spec: MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta {
+                annotations: Some(
+                    annotations
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            status: None,
+        };
+
+        // Without the annotations, the resource ID is random and the
+        // generation starts at 0.
+        let status = mz(&[]).status();
+        assert!(crate::crd::is_valid_resource_id(&status.resource_id));
+        assert_eq!(status.active_generation, 0);
+
+        // Both annotations seed the initial status.
+        let restored = mz(&[
+            (LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, "3"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "abcde01234"),
+        ]);
+        InitialStatusAnnotations::parse(restored.metadata.annotations.as_ref().unwrap()).unwrap();
+        let status = restored.status();
+        assert_eq!(status.resource_id, "abcde01234");
+        assert_eq!(status.active_generation, 3);
+
+        // The v1 resource reads them the same way.
+        let status = super::v1::Materialize {
+            spec: Default::default(),
+            metadata: restored.metadata.clone(),
+            status: None,
+        }
+        .status();
+        assert_eq!(status.resource_id, "abcde01234");
+        assert_eq!(status.active_generation, 3);
+
+        // An existing status wins over the annotations.
+        let mut existing = restored.clone();
+        existing.status = Some(MaterializeStatus {
+            resource_id: "zzzzz99999".to_owned(),
+            active_generation: 7,
+            ..Default::default()
+        });
+        let status = existing.status();
+        assert_eq!(status.resource_id, "zzzzz99999");
+        assert_eq!(status.active_generation, 7);
+
+        // Invalid values are reported, and never panic or reach the status.
+        for (annotation, value) in [
+            (LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, "two"),
+            (LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, "-1"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, ""),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "short"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "ABCDE01234"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "abcde-1234"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "abcde012345"),
+        ] {
+            let invalid = mz(&[(annotation, value)]);
+            let err =
+                InitialStatusAnnotations::parse(invalid.metadata.annotations.as_ref().unwrap())
+                    .unwrap_err();
+            assert!(err.to_string().contains(annotation), "{err}");
+            let status = invalid.status();
+            assert!(crate::crd::is_valid_resource_id(&status.resource_id));
+            assert_ne!(status.resource_id, value);
+            assert_eq!(status.active_generation, 0);
+        }
+    }
 
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)] // can't call foreign function `sha256_compress` on OS `linux`
@@ -3115,6 +3473,56 @@ mod tests {
 
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)]
+    fn node_placement_triggers_rollout_and_survives_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting unset fields preserves hashes calculated by older operators.
+        let spec = serde_json::to_value(&mz.spec).unwrap();
+        for field in [
+            "environmentdNodeSelector",
+            "environmentdTolerations",
+            "clusterdNodeSelector",
+            "clusterdTolerations",
+        ] {
+            assert!(spec.get(field).is_none(), "{field} serialized when unset");
+        }
+
+        let selector = BTreeMap::from([("pool".to_owned(), "trial".to_owned())]);
+        let tolerations = vec![k8s_openapi::api::core::v1::Toleration {
+            key: Some("pool".to_owned()),
+            operator: Some("Exists".to_owned()),
+            ..Default::default()
+        }];
+        let mut hashes = vec![hash];
+        mz.spec.environmentd_node_selector = Some(selector.clone());
+        hashes.push(mz.generate_rollout_hash());
+        mz.spec.environmentd_tolerations = Some(tolerations.clone());
+        hashes.push(mz.generate_rollout_hash());
+        mz.spec.clusterd_node_selector = Some(selector);
+        hashes.push(mz.generate_rollout_hash());
+        mz.spec.clusterd_tolerations = Some(tolerations);
+        hashes.push(mz.generate_rollout_hash());
+        hashes.sort();
+        hashes.dedup();
+        assert_eq!(
+            hashes.len(),
+            5,
+            "each field change must change the rollout hash"
+        );
+
+        let roundtrip = super::v1::Materialize::from(Materialize::from(mz.clone()));
+        assert_eq!(roundtrip.spec, mz.spec);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
     fn environmentd_probes_trigger_rollout_and_survive_conversion() {
         let mut mz = super::v1::Materialize {
             spec: super::v1::MaterializeSpec {
@@ -3184,6 +3592,86 @@ mod tests {
         let v1 = super::convert_v1alpha1_to_v1(subset.clone()).unwrap();
         assert_eq!(v1["spec"], subset["spec"]);
         assert_eq!(super::convert_v1_to_v1alpha1(v1).unwrap(), subset);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn additional_trust_bundle_triggers_rollout_and_survives_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting the unset field preserves hashes calculated by older operators.
+        assert!(
+            serde_json::to_value(&mz.spec)
+                .unwrap()
+                .get("additionalTrustBundle")
+                .is_none()
+        );
+
+        mz.spec.additional_trust_bundle = Some(AdditionalTrustBundle {
+            config_map_key_ref: Some(TrustBundleKeyRef {
+                name: "private-ca".to_owned(),
+                key: "ca.crt".to_owned(),
+            }),
+            secret_key_ref: None,
+        });
+        assert_ne!(mz.generate_rollout_hash(), hash);
+
+        let alpha = Materialize::from(mz.clone());
+        assert_eq!(
+            alpha.spec.additional_trust_bundle,
+            mz.spec.additional_trust_bundle
+        );
+        assert_eq!(
+            super::v1::Materialize::from(alpha)
+                .spec
+                .additional_trust_bundle,
+            mz.spec.additional_trust_bundle
+        );
+
+        let key_ref = TrustBundleKeyRef {
+            name: "private-ca".to_owned(),
+            key: "ca.crt".to_owned(),
+        };
+        let both = AdditionalTrustBundle {
+            config_map_key_ref: Some(key_ref.clone()),
+            secret_key_ref: Some(key_ref.clone()),
+        };
+        assert!(both.source().is_err(), "both refs set must be rejected");
+        let neither = AdditionalTrustBundle {
+            config_map_key_ref: None,
+            secret_key_ref: None,
+        };
+        assert!(neither.source().is_err(), "no ref set must be rejected");
+        let secret = AdditionalTrustBundle {
+            config_map_key_ref: None,
+            secret_key_ref: Some(key_ref.clone()),
+        };
+        assert_eq!(
+            secret.source().unwrap(),
+            TrustBundleSource::Secret(&key_ref)
+        );
+
+        for value in [
+            serde_json::json!({"secretKeyRef": {"name": "private-ca", "key": "ca.crt"}}),
+            serde_json::Value::Null,
+        ] {
+            let subset = serde_json::json!({
+                "apiVersion": "materialize.cloud/v1alpha1",
+                "kind": "Materialize",
+                "metadata": {"name": "mz"},
+                "spec": {"additionalTrustBundle": value},
+            });
+            let v1 = super::convert_v1alpha1_to_v1(subset.clone()).unwrap();
+            assert_eq!(v1["spec"]["additionalTrustBundle"], value);
+            assert_eq!(super::convert_v1_to_v1alpha1(v1).unwrap(), subset);
+        }
     }
 
     #[mz_ore::test]
@@ -3391,6 +3879,35 @@ mod tests {
             &serde_json::json!(DEFAULT_ROLLOUT_REQUEST_TIMEOUT),
             "rolloutRequestTimeout schema default missing/wrong in generated CRD",
         );
+    }
+
+    #[mz_ore::test]
+    fn external_certificate_secret_name_in_crd_schema() {
+        // `secretName` must sit beside the flattened cert-manager fields in
+        // both CRD versions, or the API server prunes it.
+        for crd in [
+            <Materialize as kube::CustomResourceExt>::crd(),
+            <super::v1::Materialize as kube::CustomResourceExt>::crd(),
+        ] {
+            let crd = serde_json::to_value(crd).expect("CRD serializes");
+            let spec = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+                ["properties"];
+            for field in [
+                "balancerdExternalCertificateSpec",
+                "consoleExternalCertificateSpec",
+            ] {
+                let properties = &spec[field]["properties"];
+                assert!(
+                    properties["secretName"].is_object(),
+                    "{field}: {properties}"
+                );
+                assert!(properties["issuerRef"].is_object(), "{field}: {properties}");
+            }
+            assert!(
+                spec["internalCertificateSpec"]["properties"]["secretName"].is_null(),
+                "internalCertificateSpec must not accept secretName",
+            );
+        }
     }
 
     #[mz_ore::test]

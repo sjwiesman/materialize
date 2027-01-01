@@ -86,6 +86,12 @@ pub struct ProcessOrchestratorConfig {
     pub tcp_proxy: Option<ProcessOrchestratorTcpProxyConfig>,
     /// A scratch directory that orchestrated processes can use for ephemeral storage.
     pub scratch_directory: PathBuf,
+    /// The program that runs the images of users. It gets the service's name, the image and the
+    /// image's arguments, and the image's environment variables. It must stop the image when it is
+    /// itself killed.
+    ///
+    /// An image is otherwise a program on this machine, so without this no user's image can run.
+    pub container_runner: Option<PathBuf>,
 }
 
 /// Configures the TCP proxy for a [`ProcessOrchestrator`].
@@ -124,6 +130,7 @@ pub struct ProcessOrchestrator {
     tcp_proxy: Option<ProcessOrchestratorTcpProxyConfig>,
     scratch_directory: PathBuf,
     launch_spec: LaunchSpec,
+    container_runner: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +206,7 @@ impl ProcessOrchestrator {
             propagate_crashes,
             tcp_proxy,
             scratch_directory,
+            container_runner,
         }: ProcessOrchestratorConfig,
     ) -> Result<ProcessOrchestrator, anyhow::Error> {
         let metadata_dir = env::temp_dir().join(format!("environmentd-{environment_id}"));
@@ -234,6 +242,7 @@ impl ProcessOrchestrator {
             tcp_proxy,
             scratch_directory,
             launch_spec,
+            container_runner,
         })
     }
 }
@@ -252,6 +261,7 @@ impl Orchestrator for ProcessOrchestrator {
                 tcp_proxy: self.tcp_proxy.clone(),
                 scratch_directory: self.scratch_directory.clone(),
                 launch_spec: self.launch_spec,
+                container_runner: self.container_runner.clone(),
             });
 
             let services = Arc::new(Mutex::new(BTreeMap::new()));
@@ -262,7 +272,7 @@ impl Orchestrator for ProcessOrchestrator {
                 config: Arc::clone(&config),
                 services: Arc::clone(&services),
                 service_event_tx,
-                system: System::new(),
+                system: System::new().expect("sysinfo supports Linux and macOS"),
                 command_rx,
             }
             .spawn();
@@ -291,6 +301,7 @@ struct NamespacedProcessOrchestratorConfig {
     tcp_proxy: Option<ProcessOrchestratorTcpProxyConfig>,
     scratch_directory: PathBuf,
     launch_spec: LaunchSpec,
+    container_runner: Option<PathBuf>,
 }
 
 impl NamespacedProcessOrchestratorConfig {
@@ -325,11 +336,18 @@ impl NamespacedProcessOrchestrator {
 
 #[async_trait]
 impl NamespacedOrchestrator for NamespacedProcessOrchestrator {
+    fn supports_untrusted(&self) -> bool {
+        self.config.container_runner.is_some()
+    }
+
     fn ensure_service(
         &self,
         id: &str,
         config: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error> {
+        if config.untrusted && !self.supports_untrusted() {
+            bail!("no container runner is configured");
+        }
         let service = ProcessService {
             run_dir: self.config.service_run_dir(id),
             scale: config.scale,
@@ -347,6 +365,8 @@ impl NamespacedOrchestrator for NamespacedProcessOrchestrator {
             scale: config.scale,
             labels: config.labels,
             disk,
+            env: config.env,
+            untrusted: config.untrusted,
         };
 
         self.send_command(WorkerCommand::EnsureService {
@@ -473,6 +493,10 @@ struct EnsureServiceConfig {
     pub labels: BTreeMap<String, String>,
     /// Whether scratch disk space should be allocated for the service.
     pub disk: bool,
+    /// Environment variables for each process of the service.
+    pub env: BTreeMap<String, String>,
+    /// Whether the image comes from a user.
+    pub untrusted: bool,
 }
 
 /// A task executing blocking work for a [`NamespacedProcessOrchestrator`] in the background.
@@ -588,12 +612,14 @@ impl OrchestratorWorker {
         EnsureServiceConfig {
             image,
             args,
-            ports: ports_in,
+            ports: mut ports_in,
             memory_limit,
             cpu_limit,
             scale,
             labels,
             disk,
+            env,
+            untrusted,
         }: EnsureServiceConfig,
     ) -> Result<(), anyhow::Error> {
         let full_id = self.config.full_id(&id);
@@ -623,6 +649,13 @@ impl OrchestratorWorker {
             Some(_) => self.drop_service(&id).await?,
             None => (),
         }
+
+        // A user's image listens where it wants to, so its ports are for the runner to publish.
+        let published = if untrusted {
+            std::mem::take(&mut ports_in)
+        } else {
+            vec![]
+        };
 
         // Create sockets for all processes in the service.
         let mut peer_addrs = Vec::new();
@@ -683,7 +716,20 @@ impl OrchestratorWorker {
                     listen_addrs,
                     peer_addrs: &peer_addrs,
                 });
-                args.push(format!("--process={i}"));
+                let mut image = image.clone();
+                if untrusted {
+                    let runner = self.config.container_runner.as_ref();
+                    let runner = runner.expect("checked by `ensure_service`");
+                    let mut runner_args = vec![];
+                    for port in &published {
+                        runner_args.push(format!("--publish={}", port.port_hint));
+                    }
+                    runner_args.extend([full_id.clone(), image]);
+                    args.splice(0..0, runner_args);
+                    image = runner.display().to_string();
+                } else {
+                    args.push(format!("--process={i}"));
+                }
                 if disk {
                     if let Some(scratch) = &scratch_dir {
                         args.push(format!("--scratch-directory={}", scratch.display()));
@@ -701,8 +747,10 @@ impl OrchestratorWorker {
                         id: id.to_string(),
                         run_dir: run_dir.clone(),
                         i,
-                        image: image.clone(),
+                        image,
                         args,
+                        env: env.clone(),
+                        untrusted,
                         command_wrapper,
                         ports,
                         memory_limit,
@@ -752,7 +800,7 @@ impl OrchestratorWorker {
             while let Some(entry) = entries.next_entry().await? {
                 let path = entry.path();
                 if path.extension() == Some(OsStr::new("pid")) {
-                    let mut system = System::new();
+                    let mut system = System::new().expect("sysinfo supports Linux and macOS");
                     let Some(process) = find_process_from_pid_file(&mut system, &path).await else {
                         // Dropping the supervisor may already have killed a
                         // supervised process. An orphan that cannot be found
@@ -822,6 +870,8 @@ impl OrchestratorWorker {
             i,
             image,
             args,
+            env,
+            untrusted,
             command_wrapper,
             ports,
             memory_limit,
@@ -830,7 +880,9 @@ impl OrchestratorWorker {
         }: ServiceProcessConfig,
     ) -> impl Future<Output = ()> + use<> {
         let suppress_output = self.config.suppress_output;
-        let propagate_crashes = self.config.propagate_crashes;
+        let propagate_crashes = self.config.propagate_crashes && !untrusted;
+        // The runner stops the image when it is asked to stop.
+        let send_sigterm = untrusted || !command_wrapper.is_empty();
         let image = self.config.image_dir.join(image);
         let pid_file = run_dir.join(format!("{i}.pid"));
         let full_id = self.config.full_id(&id);
@@ -876,6 +928,7 @@ impl OrchestratorWorker {
                     memory_limit.as_ref(),
                     cpu_limit.as_ref(),
                 );
+                cmd.envs(&env);
                 info!(
                     "launching {full_id}-{i} via {} {}...",
                     cmd.as_std().get_program().to_string_lossy(),
@@ -888,9 +941,7 @@ impl OrchestratorWorker {
                     cmd.stdout(Stdio::null());
                     cmd.stderr(Stdio::null());
                 }
-                match spawn_process(&state_updater, cmd, &pid_file, !command_wrapper.is_empty())
-                    .await
-                {
+                match spawn_process(&state_updater, cmd, &pid_file, send_sigterm).await {
                     Ok(status) => {
                         assert!(
                             !(propagate_crashes && did_process_crash(status)),
@@ -965,6 +1016,8 @@ struct ServiceProcessConfig {
     i: usize,
     image: String,
     args: Vec<String>,
+    env: BTreeMap<String, String>,
+    untrusted: bool,
     command_wrapper: Vec<String>,
     ports: Vec<ServiceProcessPort>,
     memory_limit: Option<MemoryLimit>,
@@ -985,7 +1038,7 @@ async fn supervise_existing_process(state_updater: &ProcessStateUpdater, pid_fil
         state_updater.namespace, state_updater.id, state_updater.i
     );
 
-    let mut system = System::new();
+    let mut system = System::new().expect("sysinfo supports Linux and macOS");
     let Some(process) = find_process_from_pid_file(&mut system, pid_file).await else {
         return;
     };
@@ -1007,7 +1060,7 @@ async fn supervise_existing_process(state_updater: &ProcessStateUpdater, pid_fil
 
     // Periodically check if the process has terminated. Verify start_time
     // on each iteration to detect PID reuse.
-    let mut system = System::new();
+    let mut system = System::new().expect("sysinfo supports Linux and macOS");
     loop {
         let refreshed = system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
@@ -1097,7 +1150,7 @@ fn did_process_crash(status: ExitStatus) -> bool {
 }
 
 async fn write_pid_file(pid_file: &Path, pid: Pid) -> Result<(), anyhow::Error> {
-    let mut system = System::new();
+    let mut system = System::new().expect("sysinfo supports Linux and macOS");
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,

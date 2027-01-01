@@ -9,7 +9,7 @@
 
 import { VStack } from "@chakra-ui/react";
 import React from "react";
-import { Navigate, Route, useParams } from "react-router-dom";
+import { Navigate, Route, useLocation, useParams } from "react-router-dom";
 
 import { useUiPreview } from "~/hooks/useUiPreview";
 import {
@@ -25,6 +25,11 @@ import { ClusterDetailBreadcrumbs } from "./ClusterDetailBreadcrumbs";
 import ClusterOverview from "./ClusterOverview";
 import { CLUSTER_OBJECT_TYPES } from "./ClusterPage/clusterObjectTypes";
 import ClusterPage, { ClusterPageHeader } from "./ClusterPage/ClusterPage";
+import {
+  FRESHNESS_TAB_PATH,
+  HYDRATION_TAB_PATH,
+  WORKERS_TAB_PATH,
+} from "./ClusterPage/tabLinks";
 import ClusterReplicas from "./ClusterReplicas";
 import IndexList from "./IndexList";
 import MaterializedViewsList from "./MaterializedViewsList";
@@ -41,7 +46,13 @@ const ClassicObjectsRedirect = () => {
   const isKnownType = CLUSTER_OBJECT_TYPES.some(
     ({ path }) => path === objectType,
   );
-  return <Navigate to={isKnownType ? `../${objectType}` : ".."} replace />;
+  // Carries the query string over, the object lists keep their filters in it.
+  const { search } = useLocation();
+  return isKnownType ? (
+    <Navigate to={{ pathname: `../${objectType}`, search }} replace />
+  ) : (
+    <Navigate to=".." replace />
+  );
 };
 
 const CLASSIC_TABS: Tab[] = [
@@ -71,6 +82,10 @@ const ClassicClusterDetailPage = () => {
       <Route path="sinks" element={<Sinks key={clusterName} />} />
       <Route path="objects" element={<ClassicObjectsRedirect />} />
       <Route path="objects/:objectType" element={<ClassicObjectsRedirect />} />
+      {/* The redesigned Workers, Hydration and Freshness tabs have no classic counterpart. */}
+      <Route path={WORKERS_TAB_PATH} element={<Navigate to=".." replace />} />
+      <Route path={HYDRATION_TAB_PATH} element={<Navigate to=".." replace />} />
+      <Route path={FRESHNESS_TAB_PATH} element={<Navigate to=".." replace />} />
     </SentryRoutes>
   );
 };
@@ -82,13 +97,14 @@ const ClusterDetailPage = () => {
     { title: "Clusters", href: "../.." },
     { title: clusterName ?? "", href: ".." },
   ];
-  // Both pages share the header, so the preview pill in the breadcrumbs stays
-  // mounted, and keeps keyboard focus, when it switches between them.
   return (
     <>
       <PageHeader variant="compact" boxProps={{ mb: 0 }} sticky>
         <VStack spacing={0} alignItems="flex-start" width="100%">
-          <ClusterDetailBreadcrumbs crumbs={breadcrumbs} />
+          <ClusterDetailBreadcrumbs
+            crumbs={breadcrumbs}
+            showActions={!isEnabled}
+          />
           {isEnabled ? (
             <ClusterPageHeader />
           ) : (

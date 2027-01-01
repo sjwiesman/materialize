@@ -566,11 +566,11 @@ CREATE MATERIALIZED VIEW v IN CLUSTER bar AS SELECT 1
 CreateMaterializedView(CreateMaterializedViewStatement { if_exists: Error, name: UnresolvedItemName([Ident("v")]), columns: [], replacement_for: None, in_cluster: Some(Unresolved(Ident("bar"))), in_cluster_replica: None, query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Value(Number("1")), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None, with_options: [] })
 
 parse-statement
-CREATE MATERIALIZED VIEW v IN CLUSTER [1] AS SELECT 1
+CREATE MATERIALIZED VIEW v IN CLUSTER [u1] AS SELECT 1
 ----
-CREATE MATERIALIZED VIEW v IN CLUSTER [1] AS SELECT 1
+CREATE MATERIALIZED VIEW v IN CLUSTER [u1] AS SELECT 1
 =>
-CreateMaterializedView(CreateMaterializedViewStatement { if_exists: Error, name: UnresolvedItemName([Ident("v")]), columns: [], replacement_for: None, in_cluster: Some(Resolved("1")), in_cluster_replica: None, query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Value(Number("1")), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None, with_options: [] })
+CreateMaterializedView(CreateMaterializedViewStatement { if_exists: Error, name: UnresolvedItemName([Ident("v")]), columns: [], replacement_for: None, in_cluster: Some(Resolved("u1")), in_cluster_replica: None, query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Value(Number("1")), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None, with_options: [] })
 
 parse-statement
 CREATE MATERIALIZED VIEW v (n) WITH (PARTITION BY (n)) AS SELECT 1
@@ -609,11 +609,11 @@ CREATE REPLACEMENT MATERIALIZED VIEW v FOR [u1 AS a.b.c] AS SELECT * FROM t
 CreateMaterializedView(CreateMaterializedViewStatement { if_exists: Error, name: UnresolvedItemName([Ident("v")]), columns: [], replacement_for: Some(Id("u1", UnresolvedItemName([Ident("a"), Ident("b"), Ident("c")]), None)), in_cluster: None, in_cluster_replica: None, query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Wildcard], from: [TableWithJoins { relation: Table { name: Name(UnresolvedItemName([Ident("t")])), alias: None }, joins: [] }], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None, with_options: [] })
 
 parse-statement
-CREATE OR REPLACE MATERIALIZED VIEW v IN CLUSTER [1] WITH (REFRESH EVERY '1 day' ALIGNED TO '2023-12-11 11:00', ASSERT NOT NULL x, REFRESH AT mz_now(), REFRESH ON COMMIT, REFRESH = AT CREATION) AS SELECT * FROM t;
+CREATE OR REPLACE MATERIALIZED VIEW v IN CLUSTER [u1] WITH (REFRESH EVERY '1 day' ALIGNED TO '2023-12-11 11:00', ASSERT NOT NULL x, REFRESH AT mz_now(), REFRESH ON COMMIT, REFRESH = AT CREATION) AS SELECT * FROM t;
 ----
-CREATE OR REPLACE MATERIALIZED VIEW v IN CLUSTER [1] WITH (REFRESH = EVERY '1 day' ALIGNED TO '2023-12-11 11:00', ASSERT NOT NULL = x, REFRESH = AT mz_now(), REFRESH = ON COMMIT, REFRESH = AT CREATION) AS SELECT * FROM t
+CREATE OR REPLACE MATERIALIZED VIEW v IN CLUSTER [u1] WITH (REFRESH = EVERY '1 day' ALIGNED TO '2023-12-11 11:00', ASSERT NOT NULL = x, REFRESH = AT mz_now(), REFRESH = ON COMMIT, REFRESH = AT CREATION) AS SELECT * FROM t
 =>
-CreateMaterializedView(CreateMaterializedViewStatement { if_exists: Replace, name: UnresolvedItemName([Ident("v")]), columns: [], replacement_for: None, in_cluster: Some(Resolved("1")), in_cluster_replica: None, query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Wildcard], from: [TableWithJoins { relation: Table { name: Name(UnresolvedItemName([Ident("t")])), alias: None }, joins: [] }], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None, with_options: [MaterializedViewOption { name: Refresh, value: Some(Refresh(Every(RefreshEveryOptionValue { interval: IntervalValue { value: "1 day", precision_high: Year, precision_low: Second, fsec_max_precision: None }, aligned_to: Some(Value(String("2023-12-11 11:00"))) }))) }, MaterializedViewOption { name: AssertNotNull, value: Some(UnresolvedItemName(UnresolvedItemName([Ident("x")]))) }, MaterializedViewOption { name: Refresh, value: Some(Refresh(At(RefreshAtOptionValue { time: Function(Function { name: Name(UnresolvedItemName([Ident("mz_now")])), args: Args { args: [], order_by: [] }, filter: None, over: None, distinct: false }) }))) }, MaterializedViewOption { name: Refresh, value: Some(Refresh(OnCommit)) }, MaterializedViewOption { name: Refresh, value: Some(Refresh(AtCreation)) }] })
+CreateMaterializedView(CreateMaterializedViewStatement { if_exists: Replace, name: UnresolvedItemName([Ident("v")]), columns: [], replacement_for: None, in_cluster: Some(Resolved("u1")), in_cluster_replica: None, query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Wildcard], from: [TableWithJoins { relation: Table { name: Name(UnresolvedItemName([Ident("t")])), alias: None }, joins: [] }], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None, with_options: [MaterializedViewOption { name: Refresh, value: Some(Refresh(Every(RefreshEveryOptionValue { interval: IntervalValue { value: "1 day", precision_high: Year, precision_low: Second, fsec_max_precision: None }, aligned_to: Some(Value(String("2023-12-11 11:00"))) }))) }, MaterializedViewOption { name: AssertNotNull, value: Some(UnresolvedItemName(UnresolvedItemName([Ident("x")]))) }, MaterializedViewOption { name: Refresh, value: Some(Refresh(At(RefreshAtOptionValue { time: Function(Function { name: Name(UnresolvedItemName([Ident("mz_now")])), args: Args { args: [], order_by: [] }, filter: None, over: None, distinct: false }) }))) }, MaterializedViewOption { name: Refresh, value: Some(Refresh(OnCommit)) }, MaterializedViewOption { name: Refresh, value: Some(Refresh(AtCreation)) }] })
 
 parse-statement roundtrip
 CREATE OR REPLACE MATERIALIZED VIEW v WITH (ASSERT NOT NULL a, ASSERT NOT NULL = b, RETAIN HISTORY = FOR '1s') AS SELECT 1
@@ -1188,6 +1188,27 @@ CREATE SINK bar FROM foo INTO ICEBERG CATALOG CONNECTION s3tables (NAMESPACE = '
 CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("foo")])), connection: Iceberg { catalog_connection: Name(UnresolvedItemName([Ident("s3tables")])), aws_connection: Some(Name(UnresolvedItemName([Ident("aws_conn")]))), key: None, options: [IcebergSinkConfigOption { name: Namespace, value: Some(Value(String("testnamespace"))) }, IcebergSinkConfigOption { name: Table, value: Some(Value(String("daily_sales"))) }] }, format: None, envelope: None, mode: Some(Append), with_options: [] })
 
 parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (SCHEMA = 'analytics', TABLE = 'daily_sales') KEY (a) NOT ENFORCED;
+----
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (SCHEMA = 'analytics', TABLE = 'daily_sales') KEY (a) NOT ENFORCED
+=>
+CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("foo")])), connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), key: Some(SinkKey { key_columns: [Ident("a")], not_enforced: true }), options: [PostgresSinkConfigOption { name: Schema, value: Some(Value(String("analytics"))) }, PostgresSinkConfigOption { name: Table, value: Some(Value(String("daily_sales"))) }] }, format: None, envelope: None, mode: None, with_options: [] })
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales');
+----
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (TABLE = 'daily_sales')
+=>
+CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("bar")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("foo")])), connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), key: None, options: [PostgresSinkConfigOption { name: Table, value: Some(Value(String("daily_sales"))) }] }, format: None, envelope: None, mode: None, with_options: [] })
+
+parse-statement
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (BLAH = 'boo!');
+----
+error: Expected one of SCHEMA or TABLE, found identifier "blah"
+CREATE SINK bar FROM foo INTO POSTGRES CONNECTION pg (BLAH = 'boo!');
+                                                      ^
+
+parse-statement
 CREATE METRIC SINK m IN CLUSTER c FROM v
 ----
 CREATE METRIC SINK m IN CLUSTER c FROM v
@@ -1265,11 +1286,11 @@ CREATE INDEX foo IN CLUSTER bar ON myschema.bar (a, b)
 CreateIndex(CreateIndexStatement { name: Some(Ident("foo")), in_cluster: Some(Unresolved(Ident("bar"))), on_name: Name(UnresolvedItemName([Ident("myschema"), Ident("bar")])), key_parts: Some([Identifier([Ident("a")]), Identifier([Ident("b")])]), with_options: [], if_not_exists: false })
 
 parse-statement
-CREATE INDEX foo IN CLUSTER [1] ON myschema.bar (a, b)
+CREATE INDEX foo IN CLUSTER [u1] ON myschema.bar (a, b)
 ----
-CREATE INDEX foo IN CLUSTER [1] ON myschema.bar (a, b)
+CREATE INDEX foo IN CLUSTER [u1] ON myschema.bar (a, b)
 =>
-CreateIndex(CreateIndexStatement { name: Some(Ident("foo")), in_cluster: Some(Resolved("1")), on_name: Name(UnresolvedItemName([Ident("myschema"), Ident("bar")])), key_parts: Some([Identifier([Ident("a")]), Identifier([Ident("b")])]), with_options: [], if_not_exists: false })
+CreateIndex(CreateIndexStatement { name: Some(Ident("foo")), in_cluster: Some(Resolved("u1")), on_name: Name(UnresolvedItemName([Ident("myschema"), Ident("bar")])), key_parts: Some([Identifier([Ident("a")]), Identifier([Ident("b")])]), with_options: [], if_not_exists: false })
 
 parse-statement
 CREATE DEFAULT INDEX ON tab
@@ -2097,14 +2118,14 @@ CreateCluster(CreateClusterStatement { name: Ident("cluster"), options: [Cluster
 parse-statement
 CREATE CLUSTER cluster WITH REPLICAS ()
 ----
-error: Expected one of AUTO or AVAILABILITY or DISK or EXPERIMENTAL or INTROSPECTION or MANAGED or REPLICAS or REPLICATION or SIZE or SCHEDULE or WORKLOAD, found WITH
+error: Expected one of AUTO or AVAILABILITY or DISK or EXPERIMENTAL or INTROSPECTION or MANAGED or REPLICAS or REPLICATION or SIZE or SCHEDULE or WORKLOAD or QUERY, found WITH
 CREATE CLUSTER cluster WITH REPLICAS ()
                        ^
 
 parse-statement
 CREATE CLUSTER cluster REPLICAS (), BADOPT
 ----
-error: Expected one of AUTO or AVAILABILITY or DISK or EXPERIMENTAL or INTROSPECTION or MANAGED or REPLICAS or REPLICATION or SIZE or SCHEDULE or WORKLOAD, found identifier "badopt"
+error: Expected one of AUTO or AVAILABILITY or DISK or EXPERIMENTAL or INTROSPECTION or MANAGED or REPLICAS or REPLICATION or SIZE or SCHEDULE or WORKLOAD or QUERY, found identifier "badopt"
 CREATE CLUSTER cluster REPLICAS (), BADOPT
                                     ^
 
@@ -3330,6 +3351,27 @@ CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION = 'mz_source') 
 CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("mz_source")]), in_cluster: None, col_names: [], connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), options: [PgConfigOption { name: Publication, value: Some(Value(String("mz_source"))) }] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: Some(All), progress_subsource: None })
 
 parse-statement
+CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_source', FAILOVER = true);
+----
+CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION = 'mz_source', FAILOVER = true)
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("mz_source")]), in_cluster: None, col_names: [], connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), options: [PgConfigOption { name: Publication, value: Some(Value(String("mz_source"))) }, PgConfigOption { name: Failover, value: Some(Value(Boolean(true))) }] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_source', FAILOVER false);
+----
+CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION = 'mz_source', FAILOVER = false)
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("mz_source")]), in_cluster: None, col_names: [], connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), options: [PgConfigOption { name: Publication, value: Some(Value(String("mz_source"))) }, PgConfigOption { name: Failover, value: Some(Value(Boolean(false))) }] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
+CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_source', FAILOVER);
+----
+CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION = 'mz_source', FAILOVER)
+=>
+CreateSource(CreateSourceStatement { name: UnresolvedItemName([Ident("mz_source")]), in_cluster: None, col_names: [], connection: Postgres { connection: Name(UnresolvedItemName([Ident("pg")])), options: [PgConfigOption { name: Publication, value: Some(Value(String("mz_source"))) }, PgConfigOption { name: Failover, value: None }] }, include_metadata: [], format: None, envelope: None, if_not_exists: false, key_constraint: None, with_options: [], external_references: None, progress_subsource: None })
+
+parse-statement
 CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_source');
 ----
 CREATE SOURCE mz_source FROM POSTGRES CONNECTION pg (PUBLICATION = 'mz_source')
@@ -3945,3 +3987,101 @@ CREATE SINK foo FROM bar INTO KAFKA CONNECTION baz (TOPIC CONFIG = "map")
 CREATE SINK foo FROM bar INTO KAFKA CONNECTION baz (TOPIC CONFIG = map)
 =>
 CreateSink(CreateSinkStatement { name: Some(UnresolvedItemName([Ident("foo")])), in_cluster: None, if_not_exists: false, from: Name(UnresolvedItemName([Ident("bar")])), connection: Kafka { connection: Name(UnresolvedItemName([Ident("baz")])), options: [KafkaSinkConfigOption { name: TopicConfig, value: Some(UnresolvedItemName(UnresolvedItemName([Ident("map")]))) }], key: None, headers: None }, format: None, envelope: None, mode: None, with_options: [] })
+
+parse-statement
+CREATE CONTAINER app (SIZE '1') IMAGE 'registry/app@sha256:12' USING DDIR RUNTIME public.claims
+----
+CREATE CONTAINER app (SIZE = '1') IMAGE 'registry/app@sha256:12' USING DDIR RUNTIME public.claims
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: false, options: [ContainerOption { name: Size, value: Some(Value(String("1"))) }], image: "registry/app@sha256:12", runtime: Some(Name(UnresolvedItemName([Ident("public"), Ident("claims")]))), ports: [] })
+
+parse-statement
+CREATE CONTAINER IF NOT EXISTS app (SIZE = '1') IMAGE 'it''s'
+----
+CREATE CONTAINER IF NOT EXISTS app (SIZE = '1') IMAGE 'it''s'
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: true, options: [ContainerOption { name: Size, value: Some(Value(String("1"))) }], image: "it's", runtime: None, ports: [] })
+
+parse-statement
+CREATE CONTAINER app IMAGE 'app' USING DDIR RUNTIME claims PORTS (80, 8888)
+----
+CREATE CONTAINER app IMAGE 'app' USING DDIR RUNTIME claims PORTS (80, 8888)
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: false, options: [], image: "app", runtime: Some(Name(UnresolvedItemName([Ident("claims")]))), ports: [80, 8888] })
+
+parse-statement
+CREATE CONTAINER app IMAGE 'app' PORTS ()
+----
+error: Expected literal unsigned integer, found right parenthesis
+CREATE CONTAINER app IMAGE 'app' PORTS ()
+                                        ^
+
+parse-statement
+CREATE CONTAINER app IMAGE 'app'
+----
+CREATE CONTAINER app IMAGE 'app'
+=>
+CreateContainer(CreateContainerStatement { name: UnresolvedItemName([Ident("app")]), if_not_exists: false, options: [], image: "app", runtime: None, ports: [] })
+
+parse-statement
+CREATE CONTAINER app (SIZE '1')
+----
+error: Expected IMAGE, found EOF
+CREATE CONTAINER app (SIZE '1')
+                               ^
+
+parse-statement
+DROP CONTAINER app
+----
+DROP CONTAINER app
+=>
+DropObjects(DropObjectsStatement { object_type: Container, if_exists: false, names: [Item(UnresolvedItemName([Ident("app")]))], cascade: false })
+
+parse-statement
+COMMENT ON CONTAINER app IS 'x'
+----
+error: Expected one of TABLE or VIEW or COLUMN or MATERIALIZED or SOURCE or SINK or INDEX or FUNCTION or CONNECTION or TYPE or SECRET or ROLE or DATABASE or SCHEMA or CLUSTER or NETWORK or QUERY, found CONTAINER
+COMMENT ON CONTAINER app IS 'x'
+           ^
+
+parse-statement
+CREATE DDIR RUNTIME claims (SIZE '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT DATABASE claims_out
+----
+CREATE DDIR RUNTIME claims (SIZE = '1') INPUTS (limits FROM public.limits_mv, other FROM t) OUTPUT DATABASE claims_out
+=>
+CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: false, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [DdirRuntimeInput { label: Ident("limits"), from: Name(UnresolvedItemName([Ident("public"), Ident("limits_mv")])) }, DdirRuntimeInput { label: Ident("other"), from: Name(UnresolvedItemName([Ident("t")])) }], output_database: UnresolvedDatabaseName(Ident("claims_out")) })
+
+parse-statement
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT DATABASE claims_out
+----
+CREATE DDIR RUNTIME IF NOT EXISTS claims (SIZE = '1') OUTPUT DATABASE claims_out
+=>
+CreateDdirRuntime(CreateDdirRuntimeStatement { name: UnresolvedItemName([Ident("claims")]), if_not_exists: true, options: [DdirRuntimeOption { name: Size, value: Some(Value(String("1"))) }], inputs: [], output_database: UnresolvedDatabaseName(Ident("claims_out")) })
+
+parse-statement
+CREATE DDIR RUNTIME claims OUTPUT DATABASE claims_out
+----
+error: Expected left parenthesis, found OUTPUT
+CREATE DDIR RUNTIME claims OUTPUT DATABASE claims_out
+                           ^
+
+parse-statement
+CREATE TABLE s.decisions (account text NOT NULL, id int8) FROM DDIR RUNTIME claims (OUTPUT decisions)
+----
+CREATE TABLE s.decisions (account text NOT NULL, id int8) FROM DDIR RUNTIME claims (OUTPUT decisions)
+=>
+CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement { name: UnresolvedItemName([Ident("s"), Ident("decisions")]), columns: [ColumnDef { name: Ident("account"), data_type: Other { name: Name(UnresolvedItemName([Ident("text")])), typ_mod: [] }, collation: None, options: [ColumnOptionDef { name: None, option: NotNull }] }, ColumnDef { name: Ident("id"), data_type: Other { name: Name(UnresolvedItemName([Ident("int8")])), typ_mod: [] }, collation: None, options: [] }], runtime: Name(UnresolvedItemName([Ident("claims")])), collection: Output(Ident("decisions")) })
+
+parse-statement
+CREATE TABLE s.claims_log (input text NOT NULL) FROM DDIR RUNTIME claims (LOG)
+----
+CREATE TABLE s.claims_log (input text NOT NULL) FROM DDIR RUNTIME claims (LOG)
+=>
+CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement { name: UnresolvedItemName([Ident("s"), Ident("claims_log")]), columns: [ColumnDef { name: Ident("input"), data_type: Other { name: Name(UnresolvedItemName([Ident("text")])), typ_mod: [] }, collation: None, options: [ColumnOptionDef { name: None, option: NotNull }] }], runtime: Name(UnresolvedItemName([Ident("claims")])), collection: Log })
+
+parse-statement
+DROP DDIR RUNTIME claims CASCADE
+----
+DROP DDIR RUNTIME claims CASCADE
+=>
+DropObjects(DropObjectsStatement { object_type: DdirRuntime, if_exists: false, names: [Item(UnresolvedItemName([Ident("claims")]))], cascade: true })

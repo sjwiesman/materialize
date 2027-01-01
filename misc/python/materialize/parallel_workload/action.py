@@ -121,7 +121,7 @@ if TYPE_CHECKING:
 
 
 def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int]:
-    thread_name = threading.current_thread().getName()
+    thread_name = threading.current_thread().name
     ws.connect(f"ws://{host}:{port}/api/experimental/sql", origin=thread_name)
     ws.send(
         json.dumps(
@@ -161,15 +161,28 @@ def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int
 
 
 def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
-    """Remove every tracked object living in one of the given schemas.
+    """Untrack everything a CASCADE drop of the given schemas removed.
 
-    Called after a CASCADE drop of a schema or database. Source executor
-    connections are closed. Cross-schema dependents are cascade-dropped
-    server-side but not pruned here, they later surface as "does not exist",
-    which is why the CASCADE actions only run in DDL complexity."""
+    That is every object living in one of them, plus the views and sinks in
+    other schemas that (transitively) read from one. Source executor
+    connections are closed."""
     with exe.db.lock:
+        dropped: set[DBObject] = {
+            obj for obj in exe.db.db_objects() if obj.schema in schemas
+        }
+        # Views read views, so the dependents are a fixpoint. A view left
+        # tracked here stays pickable for the rest of the run, and an action
+        # landing on it every time (CREATE REPLACEMENT for the only eligible
+        # materialized view) trips the broken-action check in print_stats.
+        while dependents := {
+            v
+            for v in exe.db.views
+            if v not in dropped
+            and (v.base_object in dropped or v.base_object2 in dropped)
+        }:
+            dropped |= dependents
         exe.db.tables[:] = [t for t in exe.db.tables if t.schema not in schemas]
-        exe.db.views[:] = [v for v in exe.db.views if v.schema not in schemas]
+        exe.db.views[:] = [v for v in exe.db.views if v not in dropped]
         # NOTE: Removed in place, like the lists above. DropIndexAction
         # discards from this set holding only the index's own lock, so
         # rebinding the attribute would resurrect an index that was dropped
@@ -213,10 +226,14 @@ def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
             s for s in exe.db.webhook_sources if s.schema not in schemas
         ]
         exe.db.kafka_sinks[:] = [
-            s for s in exe.db.kafka_sinks if s.schema not in schemas
+            s
+            for s in exe.db.kafka_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.iceberg_sinks[:] = [
-            s for s in exe.db.iceberg_sinks if s.schema not in schemas
+            s
+            for s in exe.db.iceberg_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.types[:] = [t for t in exe.db.types if t.schema not in schemas]
 
@@ -332,14 +349,13 @@ class Action:
             "division by zero",
             "out of range",
             "is only defined for finite arguments",
-            "Window function performance issue",  # TODO: Remove when SQL-640 is fixed
+            "Window function performance issue",  # TODO: Remove when SQL-858 is fixed
             "unknown cluster 'dont_exist'",  # Set intentionally to find panics
             # A persistent object (sink, non-temp view) referencing a temporary
             # one is correctly rejected. We still let the workload attempt it,
             # a path that wrongly accepts it instead panics the coordinator on
             # catalog apply, which surfaces as an unexpected failure.
             "non-temporary items cannot depend on temporary item",
-            "is not of expected type SqlColumnType",  # TODO: Remove when SQL-566 is fixed
             # generate_select_query occasionally emits a WITH MUTUALLY
             # RECURSIVE body with ERROR AT RECURSION LIMIT, which errors on
             # purpose when the iteration outruns the limit. Only our generated
@@ -370,7 +386,6 @@ class Action:
                     "was removed",  # dependency was removed, started with moving optimization off main thread, see database-issues#7285
                     "real-time source dropped before ingesting the upstream system's visible frontier",  # Expected, see https://buildkite.com/materialize/nightly/builds/9399#0191be17-1f4c-4321-9b51-edc4b08b71c5
                     "object state changed while transaction was in progress",  # Old error msg, can remove this ignore later
-                    "another session modified the catalog while this DDL transaction was open",
                     "was dropped while executing a statement",
                     "' was dropped",  # ConcurrentDependencyDrop (collection, schema, etc.)
                     "was concurrently modified",  # ConcurrentDependencyMutation (SQL-272)
@@ -675,12 +690,13 @@ class Action:
 
         distinct_on_expr = None
         group_by = bool(exprs) and self.rng.random() < 0.2
+        select_types: list[type | None]
         if group_by:
             num_group = self.rng.randint(1, len(exprs))
             select_list = [expr for _, expr in exprs[:num_group]]
             # Only the group keys come from exprs. The aggregates that follow
             # get None, their result type is not exprs[i]'s.
-            select_types: list[type | None] = [dt for dt, _ in exprs[:num_group]]
+            select_types = [dt for dt, _ in exprs[:num_group]]
             for i in range(self.rng.randint(1, 3)):
                 agg_column = self.rng.choice(all_columns)
                 fn = self.rng.choice(self.aggregate_fns(agg_column))
@@ -915,7 +931,7 @@ class SelectAction(Action):
 
 
 class SQLsmithAction(Action):
-    composition: Composition
+    composition: Composition  # ty: ignore[incompatible-mutable-override]
     queries: list[str]
 
     def __init__(self, rng: random.Random, composition: Composition | None):
@@ -1058,20 +1074,12 @@ class CopyFromS3Action(Action):
                 # CSV cannot distinguish NULL from the empty string, so the
                 # roundtrip can produce NULLs for NOT NULL columns.
                 "violates not-null constraint",
+                "failed to decode Row from a record batch",
                 "timeout: error trying to connect",
                 # COPY TO CSV writes a large-year date that COPY FROM CSV then
                 # fails to parse back.
                 # See https://linear.app/materializeinc/issue/SS-345
                 "expected_dur_like_tokens can only be called with",
-                # TODO: Reenable when SS-361 is fixed. A COPY FROM without a
-                # column list plans every target column as its DEFAULT, and
-                # that projection only acts as identity by accident. Expression
-                # memoization collapses two identical default literals, so any
-                # table with two same-type nullable columns (their defaults are
-                # identical typed nulls) decodes a shifted row. Shifts that are
-                # type-incompatible fail here, type-compatible ones are
-                # inserted silently.
-                "failed to decode Row from a record batch",
             ]
         )
         if exe.db.complexity == Complexity.DDL:
@@ -1098,10 +1106,7 @@ class CopyFromS3Action(Action):
                 return False
             s3_obj = self.rng.choice(candidates)
         table = s3_obj.table
-        # TODO: Reenable the implicit column list when SS-361 is fixed:
-        # https://linear.app/materializeinc/issue/SS-361
-        columns = ", ".join(column.name(True) for column in s3_obj.columns)
-        from_query = f"COPY INTO {table} ({columns}) FROM 's3://{s3_obj.bucket}/{s3_obj.key}' (FORMAT {s3_obj.format.upper()}, AWS CONNECTION = aws_conn)"
+        from_query = f"COPY INTO {table} FROM 's3://{s3_obj.bucket}/{s3_obj.key}' (FORMAT {s3_obj.format.upper()}, AWS CONNECTION = aws_conn)"
         exe.execute(from_query, explainable=False, http=Http.NO, fetch=False)
         # We don't know how many rows the file contained, resync the estimate
         # from the table itself.
@@ -1744,6 +1749,12 @@ class CreateIndexAction(Action):
 
 
 class DropIndexAction(Action):
+    def errors_to_ignore(self, exe: Executor) -> list[str]:
+        return [
+            # A materialized view or a newer index may read from it.
+            "still depended upon by",
+        ] + super().errors_to_ignore(exe)
+
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
             if not exe.db.indexes:
@@ -2044,9 +2055,7 @@ class CreateReplacementMaterializedViewAction(Action):
         # to be fully qualified. The replacement goes into the same schema as
         # the view it replaces.
         self.stmt_id += 1
-        tmp_name = (
-            f"{view.name()}_{threading.current_thread().getName()}_{self.stmt_id}"
-        )
+        tmp_name = f"{view.name()}_{threading.current_thread().name}_{self.stmt_id}"
         tmp_mv = f"{view.schema}.{identifier(tmp_name)}"
         exe.execute(
             f"CREATE REPLACEMENT MATERIALIZED VIEW {tmp_mv} FOR {view} AS {view.get_select()}",
@@ -2062,7 +2071,9 @@ class ResolveReplacementMaterializedViewAction(Action):
     kills, and 0dt deploys are found too.
     """
 
-    def pick_replacement(self, exe: Executor) -> tuple[str, str] | None:
+    def pick_replacement(self, exe: Executor) -> tuple[str, str, str] | None:
+        """A random live replacement as (qualified replacement, qualified
+        target, bare replacement item name)."""
         exe.execute(
             "SELECT rd.name, rs.name, r_mv.name, td.name, ts.name, t_mv.name"
             " FROM mz_internal.mz_replacements r"
@@ -2080,7 +2091,7 @@ class ResolveReplacementMaterializedViewAction(Action):
         r_db, r_schema, r_name, t_db, t_schema, t_name = self.rng.choice(rows)
         replacement = f"{identifier(r_db)}.{identifier(r_schema)}.{identifier(r_name)}"
         target = f"{identifier(t_db)}.{identifier(t_schema)}.{identifier(t_name)}"
-        return replacement, target
+        return replacement, target, r_name
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
@@ -2095,6 +2106,9 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         errors = [
             # A concurrent apply or drop won the race for this replacement
             "replacement materialized view does not exist",
+            # A concurrent CreateOrReplaceReplacementMaterializedViewAction
+            # turned the replacement into a plain materialized view
+            "cannot replace materialized view",
             # The target's shard sealed, which is legitimate for targets
             # whose query constant-folded to a plan without live inputs.
             # SealedCollectionCheckAction arbitrates whether a sealed shard
@@ -2110,7 +2124,7 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         picked = self.pick_replacement(exe)
         if picked is None:
             return False
-        replacement, target = picked
+        replacement, target, _ = picked
         # APPLY REPLACEMENT waits for the target's write frontier to catch up
         # to the replacement's. The wait never finishes if the target is
         # concurrently cascade-dropped (database-issues#9820), so bound it
@@ -2149,8 +2163,38 @@ class DropReplacementMaterializedViewAction(ResolveReplacementMaterializedViewAc
         picked = self.pick_replacement(exe)
         if picked is None:
             return False
-        replacement, _ = picked
+        replacement, _, _ = picked
         # IF EXISTS, a concurrent apply or drop may have resolved it already.
+        exe.execute(f"DROP MATERIALIZED VIEW IF EXISTS {replacement}")
+        return True
+
+
+class CreateOrReplaceReplacementMaterializedViewAction(
+    ResolveReplacementMaterializedViewAction
+):
+    def errors_to_ignore(self, exe: Executor) -> list[str]:
+        errors = super().errors_to_ignore(exe)
+        if exe.db.scenario == Scenario.Rename:
+            # The view's rendered SELECT embeds qualified names captured at
+            # creation time, renames invalidate them
+            errors += ["does not exist"]
+        return errors
+
+    def run(self, exe: Executor) -> bool:
+        picked = self.pick_replacement(exe)
+        if picked is None:
+            return False
+        replacement, target, replacement_name = picked
+        with exe.db.lock:
+            views = [v for v in exe.db.views if str(v) == target]
+        if not views:
+            # The target was renamed or is no longer tracked
+            return False
+        exe.execute(
+            f"CREATE OR REPLACE MATERIALIZED VIEW {replacement} AS {views[0].get_select()}"
+        )
+        # The replaced item is a plain materialized view that nothing tracks.
+        # IF EXISTS, a concurrent CASCADE drop may have removed it already.
         exe.execute(f"DROP MATERIALIZED VIEW IF EXISTS {replacement}")
         return True
 
@@ -2834,18 +2878,13 @@ class ReadOnlyTransactionAction(Action):
 
 
 class DDLTransactionAction(Action):
-    """A DDL statement inside an explicit `BEGIN`/`COMMIT`. Materialize allows
-    only a single statement in a DDL transaction, so the value over autocommit
-    DDL is the open commit window: racing concurrent DDL against it exercises
-    the "another session modified the catalog while this DDL transaction was
-    open" serialization path."""
+    """Race concurrent catalog changes against CREATE TABLE deferred until COMMIT."""
 
     def applicable(self, exe: Executor) -> bool:
         return exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly)
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
-            "another session modified the catalog",
             "unknown schema",
         ] + super().errors_to_ignore(exe)
 
@@ -2932,6 +2971,9 @@ class FlipFlagsAction(Action):
         ]
         self.flags_with_values["persist_blob_hedged_get_enabled"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["persist_blob_http_pool"] = ["off", "gcs", "on"]
+        self.flags_with_values["persist_gcs_multipart_upload_enabled"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         self.flags_with_values["persist_blob_http_pool_max_in_flight_per_client"] = [
             "1",
             "100",
@@ -3004,6 +3046,9 @@ class FlipFlagsAction(Action):
             "'.*'",
         ]
         self.flags_with_values["persist_shard_info_metric"] = BOOLEAN_FLAG_VALUES
+        self.flags_with_values["persist_gc_remove_finalized_rollups"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         self.flags_with_values["persist_part_decode_batch_rows"] = [
             "''",
             "7",
@@ -3161,10 +3206,6 @@ class FlipFlagsAction(Action):
             BOOLEAN_FLAG_VALUES
         )
         self.flags_with_values["cluster"] = ["quickstart", "dont_exist"]
-        self.flags_with_values["enable_frontend_subscribes"] = [
-            "true",
-            "false",
-        ]
         self.flags_with_values["enable_case_literal_transform"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_union_cancellation_after_relation_cse"] = (
             BOOLEAN_FLAG_VALUES
@@ -3185,6 +3226,11 @@ class FlipFlagsAction(Action):
         self.flags_with_values["enable_column_paged_batcher_spill"] = (
             BOOLEAN_FLAG_VALUES
         )
+        # Read once per process, see `apply_pool_config`, so the processes of
+        # one replica can differ.
+        self.flags_with_values["enable_column_paged_batcher_file_extents"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         # Fractions of the *cgroup* memory limit, which under mzcompose's
         # process orchestrator is the whole container budget shared by
         # environmentd and every replica, not one replica's allowance. A
@@ -3197,10 +3243,6 @@ class FlipFlagsAction(Action):
             "0.01",
             "0.02",
         ]
-        self.flags_with_values["column_paged_batcher_lz4"] = BOOLEAN_FLAG_VALUES
-        self.flags_with_values["column_paged_batcher_swap_pageout"] = (
-            BOOLEAN_FLAG_VALUES
-        )
         self.flags_with_values["column_paged_batcher_spill_worker_fraction"] = [
             "0.0",
             "0.125",
@@ -3218,15 +3260,36 @@ class FlipFlagsAction(Action):
             "0.01",
             "0.02",
         ]
+        self.flags_with_values["column_paged_batcher_adaptive_budget"] = (
+            BOOLEAN_FLAG_VALUES
+        )
+        # A target below the heap pins the floors, a ceiling below the floor
+        # keeps it, and the defaults let the pool grow.
+        self.flags_with_values["column_paged_batcher_adaptive_target_fraction"] = [
+            "0.0",
+            "0.95",
+        ]
+        self.flags_with_values["column_paged_batcher_adaptive_ceiling_fraction"] = [
+            "0.0",
+            "0.9",
+        ]
+        self.flags_with_values["column_paged_batcher_adaptive_shed_window"] = [
+            "'0s'",
+            "'120s'",
+        ]
         self.flags_with_values["enable_upsert_paged_spill"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_compute_correction_v2_spill"] = (
             BOOLEAN_FLAG_VALUES
         )
-        self.flags_with_values["enable_upsert_chunked_stash"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["column_chunk_compress_min_depth"] = [
             "0",  # compress every spilled body
             "1",  # the default: fresh chunks store uncompressed
             "4",  # exempt several young generations
+        ]
+        self.flags_with_values["compute_correction_v2_compress_min_depth"] = [
+            "0",  # compress every spilled body
+            "1",  # the default: fresh chunks store uncompressed
+            "255",  # never compress
         ]
         # 0 forces the estimated-size path for every table, the default forces
         # the exact COUNT(*) path for workload-sized tables.
@@ -3280,7 +3343,6 @@ class FlipFlagsAction(Action):
             "persist_blob_hedged_get_budget_ratio",
             "persist_blob_hedged_get_max_concurrent",
             "persist_blob_hedged_get_warm_interval",
-            "enable_compute_half_join2",
             "enable_mz_join_core",
             "enable_compute_correction_v2",
             "linear_join_yielding",
@@ -3288,6 +3350,8 @@ class FlipFlagsAction(Action):
             "enable_lgalloc_eager_reclamation",
             "enable_s3_tables_region_check",
             "lgalloc_background_interval",
+            "column_paged_batcher_file_release_interval",
+            "column_paged_batcher_file_release_bytes",
             "lgalloc_file_growth_dampener",
             "lgalloc_local_buffer_bytes",
             "lgalloc_slow_clear_bytes",
@@ -3472,7 +3536,7 @@ class FlipFlagsAction(Action):
             "enable_mcp_agent_read_data_product_tool",
             "enable_mcp_developer",
             "enable_mcp_developer_query_tool",
-            "enable_mcp_protocol_2026_07_28",
+            "enable_mcp_unified",
             "mcp_max_response_size",
             "mcp_request_timeout",
             "mz_metrics_lgalloc_map_refresh_interval",
@@ -3492,6 +3556,8 @@ class FlipFlagsAction(Action):
             "kafka_sink_message_max_bytes",
             "kafka_sink_batch_size",
             "kafka_sink_batch_num_messages",
+            "kafka_source_fetch_message_max_bytes",
+            "kafka_source_receive_message_max_bytes",
             "pg_source_validate_timeline",
             "sql_server_source_validate_restore_history",
             "oidc_issuer",
@@ -3765,7 +3831,10 @@ class CreateOrReplaceViewAction(Action):
 
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
-            views = [view for view in exe.db.views if not view.temp]
+            # TODO: Reenable materialized views when SQL-521 is fixed
+            views = [
+                view for view in exe.db.views if not view.temp and not view.materialized
+            ]
             if not views:
                 return False
             view = self.rng.choice(views)
@@ -5015,7 +5084,7 @@ class CancelAction(Action):
                 worker.exe.pg_pid
                 for worker in self.workers
                 if worker.exe and worker.exe.pg_pid != -1
-            ]  # type: ignore
+            ]
         )
         worker = None
         for i in range(len(self.workers)):
@@ -5107,6 +5176,7 @@ class ZeroDowntimeDeployAction(Action):
                 ports=ports,
                 sanity_restart=self.sanity_restart,
                 deploy_generation=self.deploy_generation,
+                force_catalog_migration=True,
                 system_parameter_defaults=get_default_system_parameters(),
                 restart="on-failure",
                 healthcheck=LEADER_STATUS_HEALTHCHECK,
@@ -5132,7 +5202,7 @@ class ZeroDowntimeDeployAction(Action):
 
 # TODO: Don't restore immediately, keep copy of Database objects
 class BackupRestoreAction(Action):
-    composition: Composition
+    composition: Composition  # ty: ignore[incompatible-mutable-override]
     db: Database
     num: int
 
@@ -6016,9 +6086,9 @@ class AlterClusterSetAction(Action):
 class DropSchemaCascadeAction(Action):
     """DROP SCHEMA .. CASCADE, an atomic multi-object catalog mutation.
 
-    Only enabled in DDL complexity: cross-schema dependents are cascade-dropped
-    server-side but stay tracked until they surface as "does not exist", which
-    DDL complexity ignores."""
+    Only enabled in DDL complexity: actions that picked an object before the
+    drop fail with "unknown catalog item" or "unknown schema", which only DDL
+    complexity ignores."""
 
     def applicable(self, exe: Executor) -> bool:
         return exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly)
@@ -6420,12 +6490,9 @@ class SourceReadHoldSweepAction(Action):
 
     PREPARED BUT DISABLED (commented out of read_action_list). Intended for the
     kill scenario, where racing envd/clusterd restarts stresses read-hold
-    reinstatement: the SS-346 class (a dependent's read hold on a source's remap
-    shard not upheld across a restart, so its since advances past the
-    dependent's upper) and PER-49 (a compute import as_of behind the compacted
-    since after ALTER TABLE ADD COLUMN + kill). Enabling it now just re-triggers
-    those known coordinator/compute panics.
-    TODO: enable in read_action_list once SS-346 and PER-49 are fixed."""
+    reinstatement. Enabling it now just re-triggers PER-49 (a compute import
+    as_of behind the compacted since after ALTER TABLE ADD COLUMN + kill).
+    TODO: enable in read_action_list once PER-49 is fixed."""
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
@@ -6485,7 +6552,7 @@ read_action_list = ActionList(
         # PREPARED BUT DISABLED (see class docstrings): enabling these now just
         # re-detects known-unfixed coordinator bugs rather than finding new ones.
         # (DependencyConsistencyAction, 5),  # TODO: enable once SQL-521 fixed
-        # (SourceReadHoldSweepAction, 5),  # TODO: enable once SS-346 & PER-49 fixed
+        # (SourceReadHoldSweepAction, 5),  # TODO: enable once PER-49 fixed
         (SetClusterAction, 1),
         (CommitRollbackAction, 30),
         (ReconnectAction, 1),
@@ -6538,7 +6605,7 @@ dml_nontrans_action_list = ActionList(
         (FlipFlagsAction, 2),
         (SetSessionVariableAction, 2),
         (DiscardAction, 2),
-        # TODO: Reenable when SS-193 and SS-325 are fixed
+        # TODO: Reenable when SS-325 is fixed
         # (SourceSinkStallCheckAction, 4),
         # (TransactionIsolationAction, 1),
     ],
@@ -6623,6 +6690,8 @@ ddl_action_list = ActionList(
         (CreateReplacementMaterializedViewAction, 10),
         (ApplyReplacementMaterializedViewAction, 5),
         (DropReplacementMaterializedViewAction, 5),
+        # TODO: Reenable when SQL-952 is fixed
+        # (CreateOrReplaceReplacementMaterializedViewAction, 5),
         (SealedCollectionCheckAction, 2),
         (TransactionIsolationAction, 1),
         (BoundedStalenessReadAction, 2),

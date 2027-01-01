@@ -76,6 +76,8 @@ disruptions = [
 
 def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     """Test that the system is able to make progress in the face of PubSub disruptions."""
+    # Kafka reports running only after the million-key upsert source rehydrates.
+    c.sanity_restart_max_retries = 300
     parser.add_argument("disruptions", nargs="*", default=[d.name for d in disruptions])
 
     args = parser.parse_args()
@@ -154,7 +156,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         disruption.fixage(c)
 
         c.testdrive(input=SCHEMA + dedent("""
-                $ set-sql-timeout duration=120s
+                $ set-sql-timeout duration=5m
                 > UPDATE t1 SET f2 = 4;
                 $ kafka-ingest format=avro key-format=avro topic=pubsub-disruption schema=${schema} key-schema=${keyschema} start-iteration=1 repeat=1000000
                 {"f1": ${kafka-ingest.iteration}} {"f2": 4}

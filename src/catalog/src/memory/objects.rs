@@ -29,6 +29,7 @@ use mz_ore::collections::CollectionExt;
 use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem, PrivilegeMap};
 use mz_repr::network_policy_id::NetworkPolicyId;
 use mz_repr::optimize::OptimizerFeatureOverrides;
+use mz_repr::query_policy_id::QueryPolicyId;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::role_id::RoleId;
 use mz_repr::{
@@ -53,8 +54,9 @@ use mz_sql::names::{
 use mz_sql::plan::{
     AutoScalingStrategy, ClusterSchedule, ComputeReplicaConfig, ComputeReplicaIntrospectionConfig,
     ConnectionDetails, CreateClusterManagedPlan, CreateClusterPlan, CreateClusterVariant,
-    CreateSourcePlan, HirRelationExpr, NetworkPolicyRule, OnTimeoutAction, PlanError,
-    WebhookBodyFormat, WebhookHeaders, WebhookValidation,
+    CreateSourcePlan, DdirRuntimeCollection, HirRelationExpr, NetworkPolicyRule, OnTimeoutAction,
+    PlanError, QueryPolicyMode, QueryPolicyRule, WebhookBodyFormat, WebhookHeaders,
+    WebhookValidation,
 };
 use mz_sql::rbac;
 use mz_sql::session::vars::OwnedVarInput;
@@ -467,6 +469,7 @@ impl Cluster {
             name,
             variant,
             workload_class,
+            query_policy: self.config.query_policy,
             // Nothing about `IF NOT EXISTS` is stored. It only ever affected how
             // the original statement handled a name collision, so the rebuilt
             // statement never shows it.
@@ -824,6 +827,10 @@ impl mz_sql::catalog::CatalogItem for CatalogCollectionEntry {
         self.entry.progress_id()
     }
 
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        self.entry.ddir_runtime_id()
+    }
+
     fn owner_id(&self) -> RoleId {
         *self.entry.owner_id()
     }
@@ -865,6 +872,8 @@ pub enum CatalogItem {
     Secret(Secret),
     Connection(Connection),
     MetricSink(MetricSink),
+    DdirRuntime(DdirRuntime),
+    Container(Container),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -893,6 +902,82 @@ pub struct Table {
 }
 
 impl Table {
+    /// Constructs a user table from its planned definition.
+    ///
+    /// # Panics
+    /// Panics for unsupported table data sources or webhook plans without a cluster.
+    pub fn from_plan(
+        plan: mz_sql::plan::Table,
+        global_id: GlobalId,
+        connection_id: ConnectionId,
+        resolved_ids: ResolvedIds,
+    ) -> Self {
+        let conn_id = plan.temporary.then_some(connection_id);
+        let collections = [(RelationVersion::root(), global_id)].into_iter().collect();
+        let data_source = match plan.data_source {
+            mz_sql::plan::TableDataSource::TableWrites { defaults } => {
+                TableDataSource::TableWrites { defaults }
+            }
+            mz_sql::plan::TableDataSource::DataSource {
+                desc: data_source_plan,
+                timeline,
+            } => match data_source_plan {
+                mz_sql::plan::DataSourceDesc::IngestionExport {
+                    ingestion_id,
+                    external_reference,
+                    details,
+                    data_config,
+                } => TableDataSource::DataSource {
+                    desc: DataSourceDesc::IngestionExport {
+                        ingestion_id,
+                        external_reference,
+                        details,
+                        data_config,
+                    },
+                    timeline,
+                },
+                mz_sql::plan::DataSourceDesc::Webhook {
+                    validate_using,
+                    body_format,
+                    headers,
+                    cluster_id,
+                } => TableDataSource::DataSource {
+                    desc: DataSourceDesc::Webhook {
+                        validate_using,
+                        body_format,
+                        headers,
+                        cluster_id: cluster_id.expect("Webhook Tables must have cluster_id set"),
+                    },
+                    timeline,
+                },
+                mz_sql::plan::DataSourceDesc::DdirRuntime {
+                    runtime_id,
+                    collection,
+                } => TableDataSource::DataSource {
+                    desc: DataSourceDesc::DdirRuntime {
+                        runtime_id,
+                        collection,
+                    },
+                    timeline,
+                },
+                o => {
+                    unreachable!("CREATE TABLE data source got {:?}", o)
+                }
+            },
+        };
+
+        Self {
+            create_sql: Some(plan.create_sql),
+            desc: plan.desc,
+            collections,
+            conn_id,
+            resolved_ids,
+            custom_logical_compaction_window: plan.compaction_window,
+            is_retained_metrics_object: false,
+            data_source,
+        }
+    }
+
     pub fn timeline(&self) -> Timeline {
         match &self.data_source {
             // The Coordinator controls insertions for writable tables
@@ -1003,6 +1088,11 @@ pub enum DataSourceDesc {
     },
     /// Exposes the contents of the catalog shard.
     Catalog,
+    /// The host of a DDIR runtime writes directly to the persist shard.
+    DdirRuntime {
+        runtime_id: CatalogItemId,
+        collection: DdirRuntimeCollection,
+    },
 }
 
 impl From<IntrospectionType> for DataSourceDesc {
@@ -1035,7 +1125,8 @@ impl DataSourceDesc {
             DataSourceDesc::Introspection(_)
             | DataSourceDesc::Webhook { .. }
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => (None, None),
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => (None, None),
         }
     }
 
@@ -1083,7 +1174,8 @@ impl DataSourceDesc {
             DataSourceDesc::Introspection(_)
             | DataSourceDesc::Webhook { .. }
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => None,
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => None,
         }
     }
 }
@@ -1156,6 +1248,9 @@ impl Source {
                     );
                     DataSourceDesc::Progress
                 }
+                mz_sql::plan::DataSourceDesc::DdirRuntime { .. } => {
+                    unreachable!("DDIR runtimes write to tables")
+                }
                 mz_sql::plan::DataSourceDesc::IngestionExport {
                     ingestion_id,
                     external_reference,
@@ -1214,6 +1309,7 @@ impl Source {
             DataSourceDesc::IngestionExport { .. } => "subsource",
             DataSourceDesc::Introspection(_) | DataSourceDesc::Catalog => "source",
             DataSourceDesc::Webhook { .. } => "webhook",
+            DataSourceDesc::DdirRuntime { .. } => "ddir-runtime",
         }
     }
 
@@ -1226,7 +1322,8 @@ impl Source {
             | DataSourceDesc::Introspection(_)
             | DataSourceDesc::Webhook { .. }
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => None,
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => None,
         }
     }
 
@@ -1269,7 +1366,7 @@ impl Source {
             //  DataSourceDesc::IngestionExport represents a subsource, which
             //  use a data shard.
             DataSourceDesc::IngestionExport { .. } => 1,
-            DataSourceDesc::Webhook { .. } => 1,
+            DataSourceDesc::Webhook { .. } | DataSourceDesc::DdirRuntime { .. } => 1,
             // Introspection, catalog, and progress subsources are not under the user's control, so
             // shouldn't count toward their quota.
             DataSourceDesc::Introspection(_)
@@ -1348,7 +1445,9 @@ impl Sink {
     pub fn combined_format(&self) -> Option<Cow<'_, str>> {
         match &self.connection {
             StorageSinkConnection::Kafka(connection) => Some(connection.format.get_format_name()),
-            StorageSinkConnection::Iceberg(_) => None,
+            // Neither writes an encoded payload: Iceberg writes Parquet and
+            // Postgres writes SQL, so there is no format to report.
+            StorageSinkConnection::Iceberg(_) | StorageSinkConnection::Postgres(_) => None,
         }
     }
 
@@ -1368,7 +1467,7 @@ impl Sink {
                 let value_format = connection.format.value_format.get_format_name();
                 Some((key_format, value_format))
             }
-            StorageSinkConnection::Iceberg(_) => None,
+            StorageSinkConnection::Iceberg(_) | StorageSinkConnection::Postgres(_) => None,
         }
     }
 
@@ -1398,6 +1497,11 @@ pub struct View {
     pub conn_id: Option<ConnectionId>,
     /// Other catalog objects that are referenced by this view, determined at name resolution.
     pub resolved_ids: ResolvedIds,
+    /// Catalog objects resolved inside the bodies of the SQL-defined functions
+    /// and casts this item calls, transitively. Set when the catalog parses
+    /// `create_sql`, which is how every stored item enters it. See
+    /// [`CatalogItem::function_body_references`].
+    pub function_body_ids: ResolvedIds,
     /// All of the catalog objects that are referenced by this view.
     pub dependencies: DependencyIds,
 }
@@ -1424,6 +1528,11 @@ pub struct MaterializedView {
     pub desc: VersionedRelationDesc,
     /// Other catalog items that this materialized view references, determined at name resolution.
     pub resolved_ids: ResolvedIds,
+    /// Catalog objects resolved inside the bodies of the SQL-defined functions
+    /// and casts this item calls, transitively. Set when the catalog parses
+    /// `create_sql`, which is how every stored item enters it. See
+    /// [`CatalogItem::function_body_references`].
+    pub function_body_ids: ResolvedIds,
     /// All of the catalog objects that are referenced by this view.
     pub dependencies: DependencyIds,
     /// ID of the materialized view this materialized view is intended to replace.
@@ -1551,6 +1660,7 @@ impl MaterializedView {
             locally_optimized_expr: replacement.locally_optimized_expr,
             desc: replacement.desc,
             resolved_ids,
+            function_body_ids: replacement.function_body_ids,
             dependencies,
             replacement_target: None,
             cluster_id: replacement.cluster_id,
@@ -1580,6 +1690,11 @@ pub struct Index {
     pub conn_id: Option<ConnectionId>,
     /// Other catalog objects referenced by this index, e.g. the object we're indexing.
     pub resolved_ids: ResolvedIds,
+    /// Catalog objects resolved inside the bodies of the SQL-defined functions
+    /// and casts this item calls, transitively. Set when the catalog parses
+    /// `create_sql`, which is how every stored item enters it. See
+    /// [`CatalogItem::function_body_references`].
+    pub function_body_ids: ResolvedIds,
     /// Cluster this index is installed on.
     pub cluster_id: ClusterId,
     /// Custom compaction window, e.g. set via `ALTER RETAIN HISTORY`.
@@ -1645,6 +1760,41 @@ impl MetricSink {
     }
 }
 
+/// A process that runs an image of the user's.
+#[derive(Debug, Clone, Serialize)]
+pub struct Container {
+    /// Parse-able SQL that defines this container.
+    pub create_sql: String,
+    /// [`GlobalId`] used to reference this container from outside the catalog.
+    pub global_id: GlobalId,
+    pub image: String,
+    /// The replica size whose resources the container gets.
+    pub size: String,
+    /// The DDIR runtime that takes its program from the container.
+    pub runtime: Option<CatalogItemId>,
+    /// Where the container accepts connections.
+    pub ports: Vec<u16>,
+    /// Other catalog objects referenced by this container.
+    pub resolved_ids: ResolvedIds,
+}
+
+/// A process that runs a DDIR program and writes its outputs directly to persist.
+#[derive(Debug, Clone, Serialize)]
+pub struct DdirRuntime {
+    /// Parse-able SQL that defines this runtime.
+    pub create_sql: String,
+    /// [`GlobalId`] used to reference this runtime from outside the catalog.
+    pub global_id: GlobalId,
+    /// The collections that the program may read, by the names it knows them under.
+    pub inputs: BTreeMap<String, GlobalId>,
+    /// The replica size whose resources the host gets.
+    pub size: String,
+    /// Where the program's schemas are. The log and state are next to the runtime.
+    pub output_database: DatabaseId,
+    /// Other catalog objects referenced by this runtime.
+    pub resolved_ids: ResolvedIds,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Type {
     /// Parse-able SQL that defines this type.
@@ -1690,6 +1840,51 @@ impl Connection {
     /// The single [`GlobalId`] used to reference this connection.
     pub fn global_id(&self) -> GlobalId {
         self.global_id
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct QueryPolicy {
+    pub name: String,
+    pub id: QueryPolicyId,
+    pub oid: u32,
+    pub mode: QueryPolicyMode,
+    pub rules: Vec<QueryPolicyRule>,
+    pub owner_id: RoleId,
+    pub privileges: PrivilegeMap,
+}
+
+impl From<QueryPolicy> for durable::QueryPolicy {
+    fn from(policy: QueryPolicy) -> Self {
+        Self {
+            name: policy.name,
+            id: policy.id,
+            oid: policy.oid,
+            mode: policy.mode,
+            rules: policy.rules,
+            owner_id: policy.owner_id,
+            privileges: policy.privileges.into_all_values().collect(),
+        }
+    }
+}
+
+impl From<durable::QueryPolicy> for QueryPolicy {
+    fn from(policy: durable::QueryPolicy) -> Self {
+        Self {
+            name: policy.name,
+            id: policy.id,
+            oid: policy.oid,
+            mode: policy.mode,
+            rules: policy.rules,
+            owner_id: policy.owner_id,
+            privileges: PrivilegeMap::from_mz_acl_items(policy.privileges),
+        }
+    }
+}
+
+impl UpdateFrom<durable::QueryPolicy> for QueryPolicy {
+    fn update_from(&mut self, policy: durable::QueryPolicy) {
+        *self = policy.into();
     }
 }
 
@@ -1775,6 +1970,8 @@ impl CatalogItem {
             CatalogItem::Secret(_) => CatalogItemType::Secret,
             CatalogItem::Connection(_) => CatalogItemType::Connection,
             CatalogItem::MetricSink(_) => CatalogItemType::MetricSink,
+            CatalogItem::DdirRuntime(_) => CatalogItemType::DdirRuntime,
+            CatalogItem::Container(_) => CatalogItemType::Container,
         }
     }
 
@@ -1794,6 +1991,8 @@ impl CatalogItem {
             CatalogItem::Secret(secret) => secret.global_id,
             CatalogItem::Connection(conn) => conn.global_id,
             CatalogItem::MetricSink(metric_sink) => metric_sink.global_id,
+            CatalogItem::DdirRuntime(ddir_runtime) => ddir_runtime.global_id,
+            CatalogItem::Container(container) => container.global_id,
             CatalogItem::Table(table) => {
                 return itertools::Either::Left(table.collections.values().copied());
             }
@@ -1817,6 +2016,8 @@ impl CatalogItem {
             CatalogItem::Secret(secret) => secret.global_id,
             CatalogItem::Connection(conn) => conn.global_id,
             CatalogItem::MetricSink(metric_sink) => metric_sink.global_id,
+            CatalogItem::DdirRuntime(ddir_runtime) => ddir_runtime.global_id,
+            CatalogItem::Container(container) => container.global_id,
             CatalogItem::Table(table) => table.global_id_writes(),
         }
     }
@@ -1906,7 +2107,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => false,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => false,
         }
     }
 
@@ -1933,7 +2136,9 @@ impl CatalogItem {
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
             | CatalogItem::Type(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         }
     }
 
@@ -1963,7 +2168,8 @@ impl CatalogItem {
                 | DataSourceDesc::Introspection(_)
                 | DataSourceDesc::Webhook { .. }
                 | DataSourceDesc::Progress
-                | DataSourceDesc::Catalog => Ok(None),
+                | DataSourceDesc::Catalog
+                | DataSourceDesc::DdirRuntime { .. } => Ok(None),
             },
             _ => Err(SqlCatalogError::UnexpectedType {
                 name: entry.name().item.to_string(),
@@ -2001,6 +2207,35 @@ impl CatalogItem {
             CatalogItem::Secret(_) => &*EMPTY,
             CatalogItem::Connection(connection) => &connection.resolved_ids,
             CatalogItem::MetricSink(metric_sink) => &metric_sink.resolved_ids,
+            CatalogItem::DdirRuntime(ddir_runtime) => &ddir_runtime.resolved_ids,
+            CatalogItem::Container(container) => &container.resolved_ids,
+        }
+    }
+
+    /// Collects the identifiers of the objects resolved inside the bodies of the
+    /// SQL-defined functions and casts this item calls, transitively.
+    ///
+    /// [`CatalogItem::uses`] includes the relations these bodies read, but
+    /// leaves out the functions and types they name, including unstable ones,
+    /// which callers do not depend on in any user-visible way. Pinning reads
+    /// them, because planning inlines those bodies.
+    pub fn function_body_references(&self) -> &ResolvedIds {
+        static EMPTY: LazyLock<ResolvedIds> = LazyLock::new(ResolvedIds::empty);
+        match self {
+            CatalogItem::Index(idx) => &idx.function_body_ids,
+            CatalogItem::View(view) => &view.function_body_ids,
+            CatalogItem::MaterializedView(mview) => &mview.function_body_ids,
+            CatalogItem::Func(_)
+            | CatalogItem::Sink(_)
+            | CatalogItem::Source(_)
+            | CatalogItem::Log(_)
+            | CatalogItem::Table(_)
+            | CatalogItem::Type(_)
+            | CatalogItem::Secret(_)
+            | CatalogItem::Connection(_)
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => &*EMPTY,
         }
     }
 
@@ -2028,6 +2263,8 @@ impl CatalogItem {
             CatalogItem::Secret(_) => {}
             CatalogItem::Connection(_) => {}
             CatalogItem::MetricSink(_) => {}
+            CatalogItem::DdirRuntime(_) => {}
+            CatalogItem::Container(_) => {}
         }
         uses
     }
@@ -2055,7 +2292,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => BTreeSet::new(),
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => BTreeSet::new(),
         }
     }
 
@@ -2074,7 +2313,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         }
     }
 
@@ -2093,7 +2334,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => (),
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => (),
         }
     }
 
@@ -2118,7 +2361,9 @@ impl CatalogItem {
             | CatalogItem::Type(_)
             | CatalogItem::Func(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => {
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => {
                 unreachable!("only views, indexes, and tables can be temporary")
             }
         }
@@ -2205,28 +2450,49 @@ impl CatalogItem {
                 i.create_sql = do_rewrite(i.create_sql)?;
                 Ok(CatalogItem::MetricSink(i))
             }
+            CatalogItem::DdirRuntime(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::DdirRuntime(i))
+            }
+            CatalogItem::Container(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::Container(i))
+            }
         }
     }
 
-    /// Returns a clone of `self` with all instances of `from` renamed to `to`
-    /// (with the option of including the item's own name) or errors if request
-    /// is ambiguous.
+    /// Renames this item without changing references in its definition.
+    pub fn rename(&self, to_item_name: String) -> CatalogItem {
+        self.rewrite_for_rename(|stmt| {
+            mz_sql::ast::transform::create_stmt_rename(stmt, to_item_name);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|err| match err {})
+    }
+
+    /// Rewrites references to `from` or errors if those references are ambiguous.
     pub fn rename_item_refs(
         &self,
         from: FullItemName,
         to_item_name: String,
-        rename_self: bool,
     ) -> Result<CatalogItem, String> {
-        let do_rewrite = |create_sql: String| -> Result<String, String> {
+        self.rewrite_for_rename(|stmt| {
+            mz_sql::ast::transform::create_stmt_rename_refs(stmt, from, to_item_name)
+        })
+    }
+
+    fn rewrite_for_rename<E>(
+        &self,
+        rewrite: impl FnOnce(&mut Statement<Raw>) -> Result<(), E>,
+    ) -> Result<CatalogItem, E> {
+        let do_rewrite = |create_sql: String| -> Result<String, E> {
             let mut create_stmt = mz_sql::parse::parse(&create_sql)
                 .expect("invalid create sql persisted to catalog")
                 .into_element()
                 .ast;
-            if rename_self {
-                mz_sql::ast::transform::create_stmt_rename(&mut create_stmt, to_item_name.clone());
-            }
-            // Determination of what constitutes an ambiguous request is done here.
-            mz_sql::ast::transform::create_stmt_rename_refs(&mut create_stmt, from, to_item_name)?;
+            rewrite(&mut create_stmt)?;
             Ok(create_stmt.to_ast_string_stable())
         };
 
@@ -2279,6 +2545,16 @@ impl CatalogItem {
                 let mut i = i.clone();
                 i.create_sql = do_rewrite(i.create_sql)?;
                 Ok(CatalogItem::MetricSink(i))
+            }
+            CatalogItem::DdirRuntime(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::DdirRuntime(i))
+            }
+            CatalogItem::Container(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql)?;
+                Ok(CatalogItem::Container(i))
             }
         }
     }
@@ -2346,6 +2622,16 @@ impl CatalogItem {
                 let mut i = i.clone();
                 i.create_sql = do_rewrite(i.create_sql);
                 CatalogItem::MetricSink(i)
+            }
+            CatalogItem::DdirRuntime(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql);
+                CatalogItem::DdirRuntime(i)
+            }
+            CatalogItem::Container(i) => {
+                let mut i = i.clone();
+                i.create_sql = do_rewrite(i.create_sql);
+                CatalogItem::Container(i)
             }
         }
     }
@@ -2525,7 +2811,9 @@ impl CatalogItem {
             | CatalogItem::Index(Index { create_sql, .. })
             | CatalogItem::Secret(Secret { create_sql, .. })
             | CatalogItem::Connection(Connection { create_sql, .. })
-            | CatalogItem::MetricSink(MetricSink { create_sql, .. }) => Some(create_sql),
+            | CatalogItem::MetricSink(MetricSink { create_sql, .. })
+            | CatalogItem::DdirRuntime(DdirRuntime { create_sql, .. })
+            | CatalogItem::Container(Container { create_sql, .. }) => Some(create_sql),
             CatalogItem::Func(_) | CatalogItem::Log(_) => None,
         };
         let Some(create_sql) = create_sql else {
@@ -2553,6 +2841,8 @@ impl CatalogItem {
             CatalogItem::Index(index) => Some(index.cluster_id),
             CatalogItem::MetricSink(metric_sink) => Some(metric_sink.cluster_id),
             CatalogItem::Table(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_)
             | CatalogItem::Source(_)
             | CatalogItem::Log(_)
             | CatalogItem::View(_)
@@ -2585,6 +2875,8 @@ impl CatalogItem {
                 DataSourceDesc::Ingestion { .. } | DataSourceDesc::OldSyntaxIngestion { .. }
             ),
             CatalogItem::Table(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_)
             | CatalogItem::Log(_)
             | CatalogItem::View(_)
             | CatalogItem::Type(_)
@@ -2609,10 +2901,13 @@ impl CatalogItem {
                 DataSourceDesc::Webhook { cluster_id, .. } => Some(*cluster_id),
                 DataSourceDesc::Introspection(_)
                 | DataSourceDesc::Progress
-                | DataSourceDesc::Catalog => None,
+                | DataSourceDesc::Catalog
+                | DataSourceDesc::DdirRuntime { .. } => None,
             },
             CatalogItem::Sink(sink) => Some(sink.cluster_id),
             CatalogItem::Table(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_)
             | CatalogItem::Log(_)
             | CatalogItem::View(_)
             | CatalogItem::Type(_)
@@ -2637,7 +2932,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
         }
     }
 
@@ -2659,7 +2956,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => return None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => return None,
         };
         Some(cw)
     }
@@ -2684,7 +2983,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => return None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => return None,
         };
         Some(custom_logical_compaction_window.unwrap_or(CompactionWindow::Default))
     }
@@ -2705,7 +3006,9 @@ impl CatalogItem {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => false,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => false,
         }
     }
 
@@ -2763,6 +3066,8 @@ impl CatalogItem {
             ),
             CatalogItem::Func(_) => unreachable!("cannot serialize functions yet"),
             CatalogItem::MetricSink(ms) => (ms.create_sql.clone(), ms.global_id, BTreeMap::new()),
+            CatalogItem::DdirRuntime(ms) => (ms.create_sql.clone(), ms.global_id, BTreeMap::new()),
+            CatalogItem::Container(ms) => (ms.create_sql.clone(), ms.global_id, BTreeMap::new()),
         }
     }
 
@@ -2809,6 +3114,8 @@ impl CatalogItem {
             }
             CatalogItem::Func(_) => unreachable!("cannot serialize functions yet"),
             CatalogItem::MetricSink(ms) => (ms.create_sql, ms.global_id, BTreeMap::new()),
+            CatalogItem::DdirRuntime(ms) => (ms.create_sql, ms.global_id, BTreeMap::new()),
+            CatalogItem::Container(ms) => (ms.create_sql, ms.global_id, BTreeMap::new()),
         }
     }
 
@@ -2828,6 +3135,8 @@ impl CatalogItem {
             CatalogItem::Secret(secret) => return Some(secret.global_id),
             CatalogItem::Connection(conn) => return Some(conn.global_id),
             CatalogItem::MetricSink(metric_sink) => return Some(metric_sink.global_id),
+            CatalogItem::DdirRuntime(ddir_runtime) => return Some(ddir_runtime.global_id),
+            CatalogItem::Container(container) => return Some(container.global_id),
         };
         match version {
             RelationVersionSelector::Latest => collections.values().last().copied(),
@@ -3021,7 +3330,8 @@ impl CatalogEntry {
                 | DataSourceDesc::Introspection(_)
                 | DataSourceDesc::Progress
                 | DataSourceDesc::Webhook { .. }
-                | DataSourceDesc::Catalog => None,
+                | DataSourceDesc::Catalog
+                | DataSourceDesc::DdirRuntime { .. } => None,
             },
             CatalogItem::Table(_)
             | CatalogItem::Log(_)
@@ -3033,7 +3343,24 @@ impl CatalogEntry {
             | CatalogItem::Func(_)
             | CatalogItem::Secret(_)
             | CatalogItem::Connection(_)
-            | CatalogItem::MetricSink(_) => None,
+            | CatalogItem::MetricSink(_)
+            | CatalogItem::DdirRuntime(_)
+            | CatalogItem::Container(_) => None,
+        }
+    }
+
+    /// The DDIR runtime that writes this entry.
+    pub fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        match self.item() {
+            CatalogItem::Table(Table {
+                data_source:
+                    TableDataSource::DataSource {
+                        desc: DataSourceDesc::DdirRuntime { runtime_id, .. },
+                        ..
+                    },
+                ..
+            }) => Some(*runtime_id),
+            _ => None,
         }
     }
 
@@ -3168,6 +3495,8 @@ impl CatalogEntry {
             Type => CommentObjectId::Type(self.id),
             Secret => CommentObjectId::Secret(self.id),
             MetricSink => CommentObjectId::MetricSink(self.id),
+            DdirRuntime => CommentObjectId::DdirRuntime(self.id),
+            Container => CommentObjectId::Container(self.id),
         }
     }
 }
@@ -3447,6 +3776,8 @@ impl DefaultPrivileges {
 pub struct ClusterConfig {
     pub variant: ClusterVariant,
     pub workload_class: Option<String>,
+    #[serde(default)]
+    pub query_policy: Option<QueryPolicyId>,
 }
 
 impl ClusterConfig {
@@ -3463,6 +3794,7 @@ impl From<ClusterConfig> for durable::ClusterConfig {
         Self {
             variant: config.variant.into(),
             workload_class: config.workload_class,
+            query_policy: config.query_policy,
         }
     }
 }
@@ -3472,6 +3804,7 @@ impl From<durable::ClusterConfig> for ClusterConfig {
         Self {
             variant: config.variant.into(),
             workload_class: config.workload_class,
+            query_policy: config.query_policy,
         }
     }
 }
@@ -4027,6 +4360,27 @@ impl mz_sql::catalog::CatalogNetworkPolicy for NetworkPolicy {
     }
 }
 
+impl mz_sql::catalog::CatalogQueryPolicy for QueryPolicy {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn id(&self) -> QueryPolicyId {
+        self.id
+    }
+    fn owner_id(&self) -> RoleId {
+        self.owner_id
+    }
+    fn privileges(&self) -> &PrivilegeMap {
+        &self.privileges
+    }
+    fn mode(&self) -> QueryPolicyMode {
+        self.mode
+    }
+    fn rules(&self) -> &[QueryPolicyRule] {
+        &self.rules
+    }
+}
+
 impl mz_sql::catalog::CatalogCluster<'_> for Cluster {
     fn name(&self) -> &str {
         &self.name
@@ -4177,6 +4531,8 @@ impl mz_sql::catalog::CatalogItem for CatalogEntry {
             CatalogItem::Secret(Secret { create_sql, .. }) => create_sql,
             CatalogItem::Connection(Connection { create_sql, .. }) => create_sql,
             CatalogItem::MetricSink(MetricSink { create_sql, .. }) => create_sql,
+            CatalogItem::DdirRuntime(DdirRuntime { create_sql, .. }) => create_sql,
+            CatalogItem::Container(Container { create_sql, .. }) => create_sql,
             CatalogItem::Func(_) => "<builtin>",
             CatalogItem::Log(_) => "<builtin>",
         }
@@ -4263,6 +4619,10 @@ impl mz_sql::catalog::CatalogItem for CatalogEntry {
         self.progress_id()
     }
 
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId> {
+        self.ddir_runtime_id()
+    }
+
     fn owner_id(&self) -> RoleId {
         self.owner_id
     }
@@ -4313,6 +4673,8 @@ pub enum StateUpdateKind {
     Cluster(durable::objects::Cluster),
     ClusterSystemConfiguration(durable::objects::ClusterSystemConfiguration),
     NetworkPolicy(durable::objects::NetworkPolicy),
+    ClusterReplicaSize(durable::objects::ClusterReplicaSize),
+    QueryPolicy(durable::objects::QueryPolicy),
     IntrospectionSourceIndex(durable::objects::IntrospectionSourceIndex),
     ClusterReplica(durable::objects::ClusterReplica),
     ReplicaSystemConfiguration(durable::objects::ReplicaSystemConfiguration),

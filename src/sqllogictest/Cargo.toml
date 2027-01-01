@@ -15,7 +15,6 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dec.workspace = true
-fallible-iterator.workspace = true
 futures.workspace = true
 hex.workspace = true
 itertools.workspace = true
@@ -60,6 +59,11 @@ tokio-stream = { workspace = true, features = ["net"] }
 tower-http.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+
+[dev-dependencies]
+mz-compute-types = { path = "../compute-types" }
+mz-environmentd = { path = "../environmentd", default-features = false, features = ["test"] }
+postgres.workspace = true
 
 [features]
 default = []

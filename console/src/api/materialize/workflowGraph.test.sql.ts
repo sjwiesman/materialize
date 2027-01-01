@@ -8,17 +8,22 @@
 // by the Apache License, Version 2.0.
 
 import { queryBuilder } from "~/api/materialize/db";
+import { getIdByName } from "~/test/sql/getIdByName";
 import {
   executeSqlHttp,
+  explainOnCatalogServer,
   getMaterializeClient,
 } from "~/test/sql/materializeSqlClient";
 import { testdrive } from "~/test/sql/mzcompose";
 import { waitFor } from "~/test/sql/waitFor";
 
-import { buildWorkflowGraphQuery } from "./workflowGraph";
+import { buildWorkflowGraphQuery, WorkflowGraphEdge } from "./workflowGraph";
+import { buildWorkflowGraphEdgesQuery } from "./workflowGraphEdges";
+import { buildWorkflowGraphNodesQuery } from "./workflowGraphNodes";
+import { traverseWorkflowGraph } from "./workflowGraphTraversal";
 
 describe("createPostgresSourceStatement", () => {
-  it("returns an array of graph edges", async () => {
+  beforeAll(async () => {
     await testdrive(
       `
         $ postgres-execute connection=postgres://postgres:postgres@postgres
@@ -61,7 +66,9 @@ describe("createPostgresSourceStatement", () => {
           ENVELOPE DEBEZIUM
       `,
     );
+  });
 
+  it("returns an array of graph edges", async () => {
     const client = await getMaterializeClient();
     const {
       rows: [source],
@@ -97,5 +104,74 @@ describe("createPostgresSourceStatement", () => {
         { parentId: matView.id, childId: sink.id },
       ]);
     });
+  });
+
+  it("walks the same graph in the browser as the SQL query", async () => {
+    const edgesQuery = buildWorkflowGraphEdgesQuery().compile(queryBuilder);
+    const sortEdges = (edges: WorkflowGraphEdge[]) =>
+      [...edges].sort(
+        (a, b) =>
+          (a.parentId ?? "").localeCompare(b.parentId ?? "") ||
+          (a.childId ?? "").localeCompare(b.childId ?? ""),
+      );
+    for (const name of ["pg_source", "t", "t_mv", "t_ind", "t_sink"]) {
+      const objectId = await getIdByName({
+        name,
+        schemaName: "public",
+        databaseName: "materialize",
+      });
+      const graphQuery = buildWorkflowGraphQuery({ objectId }).compile(
+        queryBuilder,
+      );
+      await waitFor(async () => {
+        const [edges, graph] = await Promise.all([
+          executeSqlHttp(edgesQuery),
+          executeSqlHttp(graphQuery),
+        ]);
+        expect(sortEdges(traverseWorkflowGraph(edges.rows, objectId))).toEqual(
+          sortEdges(graph.rows),
+        );
+      });
+    }
+  });
+
+  it("returns a node for each of 400 ids that names an object", async () => {
+    const ids = await Promise.all(
+      ["t", "t_mv", "t_ind", "t_sink"].map((name) =>
+        getIdByName({
+          name,
+          schemaName: "public",
+          databaseName: "materialize",
+        }),
+      ),
+    );
+    const query = buildWorkflowGraphNodesQuery({
+      objectIds: [
+        ...ids,
+        // Repeated and unknown ids add no rows.
+        ids[0],
+        ...Array.from({ length: 400 }, (_, i) => `u${1_000_000 + i}`),
+      ],
+    }).compile();
+
+    await waitFor(async () => {
+      const { rows } = await executeSqlHttp(query);
+      expect(rows.map(({ name, type }) => [name, type]).sort()).toEqual([
+        ["t", "table"],
+        ["t_ind", "index"],
+        ["t_mv", "materialized-view"],
+        ["t_sink", "sink"],
+      ]);
+    });
+  });
+
+  it("reads node creation times by key for 400 ids", async () => {
+    const query = buildWorkflowGraphNodesQuery({
+      objectIds: Array.from({ length: 400 }, (_, i) => `u${i + 1}`),
+    }).compile();
+
+    expect(await explainOnCatalogServer(query)).toContain(
+      "mz_internal.mz_object_lifetimes_ind (differential join)",
+    );
   });
 });

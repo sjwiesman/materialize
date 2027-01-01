@@ -1,0 +1,188 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# What SQL knows about DDIR runtimes. These runtimes never get a program, so they have no outputs.
+
+mode cockroach
+
+reset-server
+
+statement ok
+CREATE DATABASE claims_out
+
+statement ok
+CREATE SCHEMA home
+
+statement ok
+CREATE TABLE limits (account text NOT NULL, amount bigint NOT NULL, at timestamp)
+
+statement ok
+CREATE MATERIALIZED VIEW limits_mv AS SELECT account, amount FROM limits
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_ddir_runtime = false
+----
+COMPLETE 0
+
+statement error CREATE DDIR RUNTIME is not available
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') OUTPUT DATABASE claims_out
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_ddir_runtime = true
+----
+COMPLETE 0
+
+statement error unknown database 'nowhere'
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') OUTPUT DATABASE nowhere
+
+statement error unknown cluster replica size
+CREATE DDIR RUNTIME home.claims (SIZE 'huge') OUTPUT DATABASE claims_out
+
+statement ok
+CREATE VIEW limits_view AS SELECT account FROM limits
+
+statement error DDIR runtimes cannot read .*limits_view because it is a view
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_view) OUTPUT DATABASE claims_out
+
+statement ok
+DROP VIEW limits_view
+
+statement ok
+CREATE SOURCE counter FROM LOAD GENERATOR COUNTER
+
+statement error DDIR runtimes cannot read .*counter because it is a source
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') INPUTS (counter FROM counter) OUTPUT DATABASE claims_out
+
+statement ok
+DROP SOURCE counter
+
+# Tables work like materialized views. The program says what it takes of the columns, whatever their types.
+
+statement ok
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits) OUTPUT DATABASE claims_out
+
+statement error cannot drop table "limits": still depended upon by
+DROP TABLE limits
+
+statement ok
+DROP DDIR RUNTIME home.claims
+
+statement error input "a" specified more than once
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') INPUTS (a FROM limits_mv, a FROM limits_mv) OUTPUT DATABASE claims_out
+
+statement ok
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_mv) OUTPUT DATABASE claims_out
+
+statement error DDIR runtime "materialize.home.claims" already exists
+CREATE DDIR RUNTIME home.claims (SIZE 'scale=1,workers=1') OUTPUT DATABASE claims_out
+
+statement ok
+CREATE DDIR RUNTIME IF NOT EXISTS home.claims (SIZE 'scale=1,workers=1') OUTPUT DATABASE claims_out
+
+query TTTT
+SHOW COLUMNS FROM home.claims_log
+----
+input  false  text  (empty)
+key  false  bytea  (empty)
+val  false  bytea  (empty)
+
+# Only the host writes the runtime's tables, and only Materialize creates them.
+
+statement error cannot insert into non-writeable table
+INSERT INTO home.claims_log VALUES ('', '', '')
+
+statement error only issued by Materialize
+CREATE TABLE mine (a text) FROM DDIR RUNTIME home.claims (OUTPUT a)
+
+statement error cannot drop materialized view "limits_mv": still depended upon by
+DROP MATERIALIZED VIEW limits_mv
+
+# The runtime and its tables only go together.
+
+statement error still depended upon by DDIR runtime "home.claims"
+DROP TABLE home.claims_log
+
+statement error cannot be dropped without CASCADE while it contains objects
+DROP SCHEMA home
+
+# A runtime follows the names of the things that it refers to.
+
+statement ok
+ALTER SCHEMA home RENAME TO renamed
+
+statement ok
+ALTER MATERIALIZED VIEW limits_mv RENAME TO limits_view
+
+query T
+SELECT regexp_replace(create_sql, '\[[us]\d+ AS', '[id AS', 'g') FROM mz_tables WHERE name = 'claims_log'
+----
+CREATE TABLE "materialize"."renamed"."claims_log" ("input" [id AS "pg_catalog"."text"] NOT NULL, "key" [id AS "pg_catalog"."bytea"] NOT NULL, "val" [id AS "pg_catalog"."bytea"] NOT NULL) FROM DDIR RUNTIME [id AS "materialize"."renamed"."claims"] (LOG)
+
+statement ok
+CREATE VIEW log_inputs AS SELECT input FROM renamed.claims_log
+
+statement error still depended upon by view "log_inputs"
+DROP DDIR RUNTIME renamed.claims
+
+statement ok
+DROP VIEW log_inputs
+
+statement ok
+DROP DDIR RUNTIME renamed.claims
+
+query T
+SELECT name FROM mz_tables WHERE name LIKE 'claims%'
+----
+
+query TT
+SELECT event_type, details->>'item' FROM mz_audit_events WHERE object_type = 'ddir-runtime' ORDER BY id
+----
+create  claims
+drop  claims
+create  claims
+drop  claims
+
+# Dropping a table with everything that depends on it includes the runtime.
+
+statement ok
+CREATE DDIR RUNTIME renamed.claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_view) OUTPUT DATABASE claims_out
+
+statement ok
+DROP TABLE renamed.claims_state CASCADE
+
+query T
+SELECT name FROM mz_tables WHERE name LIKE 'claims%'
+----
+
+statement ok
+CREATE DDIR RUNTIME renamed.claims (SIZE 'scale=1,workers=1') INPUTS (limits FROM limits_view) OUTPUT DATABASE claims_out
+
+statement ok
+DROP SCHEMA renamed CASCADE
+
+# A database has the runtimes that write to it, even before they have any tables there.
+
+statement ok
+CREATE DDIR RUNTIME elsewhere (SIZE 'scale=1,workers=1') OUTPUT DATABASE claims_out
+
+statement ok
+DROP SCHEMA claims_out.public
+
+statement error cannot drop database "claims_out": still depended upon by DDIR runtime "elsewhere"
+DROP DATABASE claims_out RESTRICT
+
+statement ok
+DROP DATABASE claims_out CASCADE
+
+query T
+SELECT name FROM mz_tables WHERE name LIKE 'elsewhere%'
+----
+
+statement ok
+DROP MATERIALIZED VIEW limits_view

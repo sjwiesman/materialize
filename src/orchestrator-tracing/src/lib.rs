@@ -39,6 +39,7 @@ use mz_ore::tracing::{
 use mz_tracing::CloneableEnvFilter;
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::resource::Resource;
+#[allow(deprecated)]
 use sentry_tracing::EventFilter;
 
 /// Command line arguments for application tracing.
@@ -341,6 +342,7 @@ impl TracingCliArgs {
 /// The Sentry layer otherwise attaches recent info events as breadcrumbs to unrelated errors.
 pub const NO_SENTRY_TARGET: &str = "mz_no_sentry";
 
+#[allow(deprecated)]
 pub fn mz_sentry_event_filter(meta: &tracing::Metadata<'_>) -> EventFilter {
     // special cases
     if meta.target() == "librdkafka" || meta.target() == NO_SENTRY_TARGET {
@@ -409,11 +411,19 @@ impl NamespacedOrchestrator for NamespacedTracingOrchestrator {
         self.inner.fetch_service_metrics(id).await
     }
 
+    fn supports_untrusted(&self) -> bool {
+        self.inner.supports_untrusted()
+    }
+
     fn ensure_service(
         &self,
         id: &str,
         mut service_config: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error> {
+        if service_config.untrusted {
+            // The arguments have credentials for the telemetry backends.
+            return self.inner.ensure_service(id, service_config);
+        }
         let tracing_args = self.tracing_args.clone();
         let log_prefix_arg = format!("{}-{}", self.namespace, id);
         let args_fn = move |assigned: ServiceAssignments| {
@@ -456,9 +466,8 @@ impl NamespacedOrchestrator for NamespacedTracingOrchestrator {
                     args.push(format!(
                         "--opentelemetry-header={}={}",
                         kv.key,
-                        kv.value
-                            .to_str()
-                            .expect("opentelemetry-header had non-ascii value"),
+                        std::str::from_utf8(kv.value.as_bytes())
+                            .expect("header value was parsed from a CLI string"),
                     ));
                 }
                 args.push(format!(

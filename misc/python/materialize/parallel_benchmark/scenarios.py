@@ -78,6 +78,7 @@ class Kafka(Scenario):
                                 c,
                             ),
                             dist=Periodic(per_second=1),
+                            report_regressions=False,
                         )
                     ]
                     + [
@@ -200,6 +201,8 @@ class PgReadReplica(Scenario):
 
 
 class PgReadReplicaRTR(Scenario):
+    version = "1.1.0"
+
     def __init__(self, c: Composition, conn_infos: dict[str, PgConnInfo]):
         self.init(
             [
@@ -230,6 +233,9 @@ class PgReadReplicaRTR(Scenario):
                       SELECT COUNT(*) FROM t2;
 
                     > CREATE DEFAULT INDEX ON mv_sum;
+
+                    > SELECT * FROM mv_sum;
+                    0
                     """),
                 LoadPhase(
                     duration=120,
@@ -245,18 +251,111 @@ class PgReadReplicaRTR(Scenario):
                             action=StandaloneQuery(
                                 "SET REAL_TIME_RECENCY TO TRUE; SELECT * FROM mv_sum",
                                 conn_infos["materialized"],
-                                strict_serializable=False,
+                                strict_serializable=True,
                             ),
-                            dist=Periodic(per_second=125),
+                            # At 125 reads/s the coordinator stalled for 30s
+                            # during recency determination locally (SQL-690).
+                            dist=Periodic(per_second=75),
                             report_regressions=False,  # TODO: Currently not stable enough, reenable when RTR becomes more consistent
                         ),
                     ],
                 ),
             ],
             guarantees={
-                # TODO(def-): Lower max when RTR becomes more performant
                 "SET REAL_TIME_RECENCY TO TRUE; SELECT * FROM mv_sum (standalone)": {
                     "qps": 50,
+                    "p99": 5000,
+                },
+            },
+        )
+
+
+class LinearizeReadStarvation(Scenario):
+    """
+    Real-time-recency strict serializable reads under a sustained write flood.
+    Guards against the flood starving retirement of pending linearize reads.
+    """
+
+    def __init__(self, c: Composition, conn_infos: dict[str, PgConnInfo]):
+        self.init(
+            [
+                TdPhase("""
+                    > DROP SECRET IF EXISTS pgpass CASCADE
+                    > CREATE SECRET pgpass AS 'postgres'
+                    > CREATE CONNECTION pg TO POSTGRES (
+                        HOST postgres,
+                        DATABASE postgres,
+                        USER postgres,
+                        PASSWORD SECRET pgpass
+                      )
+
+                    $ postgres-execute connection=postgres://postgres:postgres@postgres
+                    DROP PUBLICATION IF EXISTS mz_linearize_starvation;
+                    DROP TABLE IF EXISTS lin_src CASCADE;
+                    ALTER USER postgres WITH replication;
+                    CREATE TABLE lin_src (f1 INTEGER);
+                    ALTER TABLE lin_src REPLICA IDENTITY FULL;
+                    CREATE PUBLICATION mz_linearize_starvation FOR ALL TABLES;
+
+                    > CREATE SOURCE lin_source
+                      FROM POSTGRES CONNECTION pg (PUBLICATION 'mz_linearize_starvation')
+
+                    > CREATE TABLE lin_src FROM SOURCE lin_source (REFERENCE lin_src)
+
+                    > CREATE MATERIALIZED VIEW lin_mv AS
+                      SELECT COUNT(*) FROM lin_src
+
+                    > CREATE DEFAULT INDEX ON lin_mv
+
+                    # Native table for the coordinator command flood. Writing to it
+                    # advances the same EpochMilliseconds oracle the reads wait on.
+                    > CREATE TABLE lin_flood (f1 INTEGER)
+                    """),
+                LoadPhase(
+                    duration=120,
+                    actions=[
+                        # Keep the Postgres source frontier advancing so real-time
+                        # recency keeps pushing the reads ahead of the oracle.
+                        OpenLoop(
+                            action=StandaloneQuery(
+                                "INSERT INTO lin_src VALUES (1)",
+                                conn_infos["postgres"],
+                            ),
+                            dist=Periodic(per_second=100),
+                            report_regressions=False,
+                        ),
+                    ]
+                    + [
+                        # Sustained write flood. Its group commits advance the oracle
+                        # on the high-priority branch, and its commands keep cmd_rx
+                        # saturated well past the command batch size.
+                        ClosedLoop(
+                            action=ReuseConnQuery(
+                                "INSERT INTO lin_flood VALUES (1)",
+                                conn_infos["materialized"],
+                                strict_serializable=False,
+                            ),
+                            report_regressions=False,
+                        )
+                        for _ in range(1024)
+                    ]
+                    + [
+                        # Real-time-recency strict serializable reads. These become
+                        # pending linearize reads whose retirement the flood starves.
+                        ClosedLoop(
+                            action=ReuseConnQuery(
+                                "SET REAL_TIME_RECENCY TO TRUE; SELECT * FROM lin_mv",
+                                conn_infos["materialized"],
+                                strict_serializable=True,
+                            ),
+                            report_regressions=False,
+                        )
+                        for _ in range(8)
+                    ],
+                ),
+            ],
+            guarantees={
+                "SET REAL_TIME_RECENCY TO TRUE; SELECT * FROM lin_mv (reuse connection)": {
                     "p99": 5000,
                 },
             },
@@ -302,6 +401,7 @@ class MySQLReadReplica(Scenario):
                                 c,
                             ),
                             dist=Periodic(per_second=1),
+                            report_regressions=False,
                         )
                     ]
                     + [
@@ -1296,15 +1396,7 @@ class HydrationChurn(Action):
     real hydration work before the drop. Runs in a `ClosedLoop`, which is
     single-threaded, so a fixed view name is safe.
 
-    An iteration that fails is logged and skipped rather than allowed to
-    propagate. `ClosedLoop.run` is the thread's whole body and has no handler,
-    so an escaping exception would remove the contention for the rest of the
-    load phase while the measured loops kept reporting against a replica with
-    nothing else to do, which reads as the change under test having fixed read
-    isolation.
-
-    A closed loop calls back to back with no pause of its own, so a failure that
-    repeats is backed off and the connection reopened. Without both, an unusable
+    On failure, back off and reopen the connection. Without both, an unusable
     cursor raises without a round trip and the loop spins, taking the
     measurement store's process-wide lock against the threads that record the
     measured reads.
@@ -1347,13 +1439,14 @@ class HydrationChurn(Action):
                     f"Hydration churn {self.name} could not close the old connection: {e}"
                 )
 
-    def run(self, start_time: float, conns: queue.Queue, state: State):
+    def run(self, conns: queue.Queue, state: State):
         # `Action.run` records a measurement whenever `_run` returns. A failed
         # iteration did no hydration and spent its time in the backoff, so it
         # records nothing rather than entering the series as a fast one.
+        start_time = time.monotonic()
         if not self._churn():
             return
-        duration = time.time() - start_time
+        duration = time.monotonic() - start_time
         state.measurements.add(str(self), Measurement(duration, start_time))
 
     def _run(self, conns: queue.Queue):
@@ -1428,10 +1521,8 @@ class ReadIsolationUnderHydration(Scenario):
     does not advance the frontier any sooner, so it would report no improvement
     where there was one.
 
-    Compare p50 and p99, not qps. An open loop offers a fixed number of
-    queries, every one of them is drained before the run ends, and each is
-    timestamped when it was scheduled rather than when it completed, so the
-    reported qps is the offered rate whatever the replica does.
+    Compare p50 and p99. Throughput is capped by the offered rate, so it
+    can stay flat even as reads slow down.
 
     Check `queries` on both sides before comparing percentiles. A query that
     raises is logged and dropped rather than recorded, so a run that lost

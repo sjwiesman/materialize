@@ -39,7 +39,6 @@ from dbt.adapters.materialize.exceptions import (
     IndexConfigError,
     PartitionByConfigError,
     RefreshIntervalConfigError,
-    RefreshIntervalConfigNotDictError,
 )
 from dbt.adapters.materialize.relation import MaterializeRelation
 from dbt.adapters.postgres.column import PostgresColumn
@@ -91,8 +90,6 @@ class MaterializeRefreshIntervalConfig(dbtClassMixin):
             return cls.from_dict(raw_refresh_interval)
         except ValidationError as exc:
             raise RefreshIntervalConfigError(exc)
-        except TypeError:
-            raise RefreshIntervalConfigNotDictError(raw_refresh_interval)
 
 
 @dataclass
@@ -137,6 +134,11 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
     @classmethod
     def is_cancelable(cls) -> bool:
         return True
+
+    @classmethod
+    def quote(cls, identifier: str) -> str:
+        # Workaround for dbt-adapters < 1.24.6, which doesn't double embedded quotes.
+        return '"{}"'.format(str(identifier).replace('"', '""'))
 
     def _link_cached_relations(self, manifest):
         # NOTE(benesch): this *should* reimplement the parent class's method
@@ -224,15 +226,13 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
         for v in raw_columns.values():
             if v.get("constraints"):
                 col_name = cls.quote(v["name"]) if v.get("quote") else v["name"]
-                rendered_column_constraint = [col_name]
-                for con in v.get("constraints", None):
+                for con in v["constraints"]:
                     constraint = cls._parse_column_constraint(con)
                     c = cls.process_parsed_constraint(
                         constraint, cls.render_column_constraint
                     )
-                    if c is not None:
-                        rendered_column_constraint.insert(0, c)
-                rendered_column_constraints.append(" ".join(rendered_column_constraint))
+                    if c:
+                        rendered_column_constraints.append(f"{c} {col_name}")
 
         return rendered_column_constraints
 
@@ -252,7 +252,9 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
                 text=True,
             )
             return result.stdout.strip()
-        except subprocess.CalledProcessError:
+        # Without git on PATH this raises FileNotFoundError. `deploy_promote`
+        # calls this after its swap commits, so raising would stop it halfway.
+        except (subprocess.CalledProcessError, OSError):
             return None
 
     def get_column_schema_from_query(self, sql: str) -> List[PostgresColumn]:
@@ -321,9 +323,8 @@ class MaterializeAdapter(PostgresAdapter, SQLAdapter):
 
         return columns
 
-    # SQLSTATE raised by Materialize when a DDL transaction is aborted because
-    # another session modified the catalog concurrently. See
-    # `AdapterError::DDLTransactionRace` in `src/adapter/src/error.rs`.
+    # Serialization failures include DDL commits that would change an outcome
+    # already reported to the client (AdapterError::DDLTransactionOutcomeChanged).
     _DDL_CONFLICT_SQLSTATE = "40001"
 
     @available

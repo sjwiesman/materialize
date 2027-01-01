@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { HStack, MenuItem } from "@chakra-ui/react";
+import { MenuItem } from "@chakra-ui/react";
 import React from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 
@@ -15,7 +15,6 @@ import { isSystemCluster } from "~/api/materialize";
 import { ClusterWithOwnership } from "~/api/materialize/cluster/clusterList";
 import DeleteObjectMenuItem from "~/components/DeleteObjectMenuItem";
 import OverflowMenu from "~/components/OverflowMenu";
-import { UiPreviewToggle } from "~/components/UiPreviewToggle";
 import { Breadcrumb, PageBreadcrumbs } from "~/layouts/BaseLayout";
 import { ClusterParams } from "~/platform/clusters/ClusterRoutes";
 import { replaceClusterIdAndName } from "~/platform/routeHelpers";
@@ -26,7 +25,11 @@ import AlterClusterMenuItem from "./AlterClusterMenuItem";
 import { useOwners } from "./queries";
 import { useShowSystemObjects } from "./useShowSystemObjects";
 
-export const ClusterDetailBreadcrumbs = (props: { crumbs: Breadcrumb[] }) => {
+export const ClusterDetailBreadcrumbs = (props: {
+  crumbs: Breadcrumb[];
+  /** Off where the page has its own way to alter and drop the cluster. */
+  showActions?: boolean;
+}) => {
   const [showSystemObjects] = useShowSystemObjects();
   const { clusterId, clusterName } = useParams<ClusterParams>();
   const { data: clusters, getClusterById } = useAllClusters();
@@ -68,18 +71,12 @@ export const ClusterDetailBreadcrumbs = (props: { crumbs: Breadcrumb[] }) => {
       crumbs={props.crumbs}
       contextMenuChildren={menu}
       rightSideChildren={
-        <HStack spacing={2}>
-          <UiPreviewToggle
-            previewKey="clusterDetailsRedesign"
-            label="Show the new cluster details page"
-            optOutLabel="Show classic cluster details page"
+        cluster &&
+        props.showActions !== false && (
+          <OverflowMenuContainer
+            cluster={{ ...cluster, isOwner: isOwner(cluster.ownerId) }}
           />
-          {cluster && (
-            <OverflowMenuContainer
-              cluster={{ ...cluster, isOwner: isOwner(cluster.ownerId) }}
-            />
-          )}
-        </HStack>
+        )
       }
     />
   );

@@ -7,8 +7,7 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-# Runs with enable_mcp_protocol_2026_07_28 on. Lines before the JSON body are
-# request headers.
+# Lines before the JSON body are request headers.
 
 # =============================================================================
 # Mcp-Method and Mcp-Name must mirror the body
@@ -42,6 +41,16 @@ Mcp-Name: =?base64?cXVlcnlfc3lzdGVtX2NhdGFsb2c=?=
 200 OK
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"[\n  [\"materialize\"]\n]"}],"isError":false,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
 
+# A failed tool run is a result with isError, carrying the same result fields.
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: query_system_catalog
+{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"CREATE TABLE t (a int)"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":40,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
+
 # Mcp-Name is only required on tools/call.
 mcp-developer
 MCP-Protocol-Version: 2026-07-28
@@ -49,7 +58,25 @@ Mcp-Method: tools/list
 {"jsonrpc":"2.0","id":27,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":27,"result":{"tools":[{"name":"query_system_catalog","title":"Query System Catalog","description":"Query Materialize system catalog tables for troubleshooting and observability. Only mz_*, pg_catalog, and information_schema tables are accessible. Use the mz_internal.mz_ontology_* tables to discover tables, columns, and join paths before writing queries. Response limit: 1.0 MB.","inputSchema":{"type":"object","properties":{"sql_query":{"type":"string","description":"PostgreSQL-compatible SELECT, SHOW, or EXPLAIN query referencing mz_*, pg_catalog, or information_schema tables"}},"required":["sql_query"]},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"query","title":"Query","description":"Execute a read-only SQL query (SELECT, SHOW, or EXPLAIN) against any object the role can access, including system catalog and user objects. Requires a cluster, which is what enables EXPLAIN ANALYZE and queries against indexed user objects. For pure system catalog lookups that do not need a cluster, prefer `query_system_catalog`. Response limit: 1.0 MB.","inputSchema":{"type":"object","properties":{"cluster":{"type":"string","description":"Exact cluster name the query should run on. Required: EXPLAIN ANALYZE and queries against indexed user objects need a specific cluster to execute on."},"cluster_replica":{"type":"string","description":"Optional replica name (e.g. 'r1') to target one replica of the cluster. Required for EXPLAIN ANALYZE on clusters with more than one replica. Find replica names in mz_catalog.mz_cluster_replicas."},"sql_query":{"type":"string","description":"PostgreSQL-compatible SELECT, SHOW, or EXPLAIN statement. Multi-statement queries are rejected."}},"required":["cluster","sql_query"]},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}],"resultType":"complete","ttlMs":60000,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
+{"jsonrpc":"2.0","id":27,"result":{"tools":[{"name":"query_system_catalog","title":"Query System Catalog","description":"Query Materialize system catalog tables for troubleshooting and observability. Only mz_*, pg_catalog, and information_schema tables are accessible. Use the mz_internal.mz_ontology_* tables to discover tables, columns, and join paths before writing queries. Response limit: 1000000 bytes.","inputSchema":{"type":"object","properties":{"sql_query":{"type":"string","description":"PostgreSQL-compatible SELECT, SHOW, or EXPLAIN query referencing mz_*, pg_catalog, or information_schema tables"}},"required":["sql_query"]},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"query","title":"Query","description":"Execute a read-only SQL query (SELECT, SHOW, or EXPLAIN) against any object the role can access, including system catalog and user objects. Requires a cluster, which is what enables EXPLAIN ANALYZE and queries against indexed user objects. For pure system catalog lookups that do not need a cluster, prefer `query_system_catalog`. Response limit: 1000000 bytes.","inputSchema":{"type":"object","properties":{"cluster":{"type":"string","description":"Exact cluster name the query should run on. Required: EXPLAIN ANALYZE and queries against indexed user objects need a specific cluster to execute on."},"cluster_replica":{"type":"string","description":"Optional replica name (e.g. 'r1') to target one replica of the cluster. Required for EXPLAIN ANALYZE on clusters with more than one replica. Find replica names in mz_catalog.mz_cluster_replicas."},"sql_query":{"type":"string","description":"PostgreSQL-compatible SELECT, SHOW, or EXPLAIN statement. Multi-statement queries are rejected."}},"required":["cluster","sql_query"]},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}],"resultType":"complete","ttlMs":60000,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
+
+# Every tool fits in one page and no cursor is ever issued, so any cursor is
+# invalid. A null cursor is the same as none.
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/list
+{"jsonrpc":"2.0","id":41,"method":"tools/list","params":{"cursor":"abc","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":41,"error":{"code":-32602,"message":"Invalid params: invalid cursor","data":{"error_type":"InvalidParams"}}}
+
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/list
+{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{"cursor":null,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":42,"result":{"tools":[{"name":"query_system_catalog","title":"Query System Catalog","description":"Query Materialize system catalog tables for troubleshooting and observability. Only mz_*, pg_catalog, and information_schema tables are accessible. Use the mz_internal.mz_ontology_* tables to discover tables, columns, and join paths before writing queries. Response limit: 1000000 bytes.","inputSchema":{"type":"object","properties":{"sql_query":{"type":"string","description":"PostgreSQL-compatible SELECT, SHOW, or EXPLAIN query referencing mz_*, pg_catalog, or information_schema tables"}},"required":["sql_query"]},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},{"name":"query","title":"Query","description":"Execute a read-only SQL query (SELECT, SHOW, or EXPLAIN) against any object the role can access, including system catalog and user objects. Requires a cluster, which is what enables EXPLAIN ANALYZE and queries against indexed user objects. For pure system catalog lookups that do not need a cluster, prefer `query_system_catalog`. Response limit: 1000000 bytes.","inputSchema":{"type":"object","properties":{"cluster":{"type":"string","description":"Exact cluster name the query should run on. Required: EXPLAIN ANALYZE and queries against indexed user objects need a specific cluster to execute on."},"cluster_replica":{"type":"string","description":"Optional replica name (e.g. 'r1') to target one replica of the cluster. Required for EXPLAIN ANALYZE on clusters with more than one replica. Find replica names in mz_catalog.mz_cluster_replicas."},"sql_query":{"type":"string","description":"PostgreSQL-compatible SELECT, SHOW, or EXPLAIN statement. Multi-statement queries are rejected."}},"required":["cluster","sql_query"]},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}],"resultType":"complete","ttlMs":60000,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
 
 mcp-developer
 MCP-Protocol-Version: 2026-07-28
@@ -115,6 +142,23 @@ MCP-Protocol-Version: 2026-07-28
 ----
 400 Bad Request
 {"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: not a JSON-RPC 2.0 request","data":{"error_type":"InvalidRequest"}}}
+
+# MCP params are always an object.
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: notifications/initialized
+{"jsonrpc":"2.0","method":"notifications/initialized","params":[]}
+----
+400 Bad Request
+{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: params must be an object","data":{"error_type":"InvalidParams"}}}
+
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: notifications/initialized
+{"jsonrpc":"2.0","method":"notifications/initialized","params":null}
+----
+400 Bad Request
+{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: params must be an object","data":{"error_type":"InvalidParams"}}}
 
 # A notification with a matching Mcp-Method is still answered 202.
 mcp-developer
@@ -271,7 +315,7 @@ Mcp-Name: nonexistent_tool
 {"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":16,"error":{"code":-32602,"message":"Invalid params: Failed to deserialize the JSON body into the target type: .: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 212","data":{"error_type":"InvalidParams"}}}
+{"jsonrpc":"2.0","id":16,"error":{"code":-32602,"message":"Invalid params: Failed to deserialize the JSON body into the target type: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 212","data":{"error_type":"InvalidParams"}}}
 
 mcp-developer
 MCP-Protocol-Version: 2026-07-28
@@ -280,7 +324,7 @@ Mcp-Name: query_system_catalog
 {"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":18,"error":{"code":-32602,"message":"Invalid params: Failed to deserialize the JSON body into the target type: .: missing field `sql_query` at line 1 column 216","data":{"error_type":"InvalidParams"}}}
+{"jsonrpc":"2.0","id":18,"error":{"code":-32602,"message":"Invalid params: Failed to deserialize the JSON body into the target type: missing field `sql_query` at line 1 column 216","data":{"error_type":"InvalidParams"}}}
 
 # The header and _meta checks still come first.
 mcp-developer
@@ -328,7 +372,7 @@ Mcp-Method: tools/list
 400 Bad Request
 {"jsonrpc":"2.0","id":35,"error":{"code":-32600,"message":"Invalid request: not a JSON-RPC 2.0 request","data":{"error_type":"InvalidRequest"}}}
 
-# An id that is not a string or a number gets -32600, also when the body does
+# An id that is not a string or an integer gets -32600, also when the body does
 # not parse as a request.
 mcp-developer
 MCP-Protocol-Version: 2026-07-28
@@ -336,7 +380,15 @@ Mcp-Method: tools/list
 {"jsonrpc":"2.0","id":null,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ----
 400 Bad Request
-{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or a number","data":{"error_type":"InvalidRequest"}}}
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or an integer","data":{"error_type":"InvalidRequest"}}}
+
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/list
+{"jsonrpc":"2.0","id":1.5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+----
+400 Bad Request
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or an integer","data":{"error_type":"InvalidRequest"}}}
 
 mcp-developer
 MCP-Protocol-Version: 2026-07-28
@@ -345,7 +397,7 @@ Mcp-Name: nonexistent_tool
 {"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"nonexistent_tool","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ----
 400 Bad Request
-{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or a number","data":{"error_type":"InvalidRequest"}}}
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: id must be a string or an integer","data":{"error_type":"InvalidRequest"}}}
 
 # A notification that cannot be accepted gets a 400, since it has no reply.
 mcp-developer
@@ -353,7 +405,7 @@ MCP-Protocol-Version: 2026-07-28
 {"jsonrpc":"2.0","method":"tools/call","params":{"name":"nonexistent_tool"}}
 ----
 400 Bad Request
-{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: Failed to deserialize the JSON body into the target type: .: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 76","data":{"error_type":"InvalidParams"}}}
+{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: Failed to deserialize the JSON body into the target type: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 76","data":{"error_type":"InvalidParams"}}}
 
 # =============================================================================
 # Earlier revisions are never checked
@@ -374,10 +426,10 @@ MCP-Protocol-Version: 2025-11-25
 {"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"nonexistent_tool"}}
 ----
 422 Unprocessable Entity
-Failed to deserialize the JSON body into the target type: .: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 84
+Failed to deserialize the JSON body into the target type: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 84
 
 mcp-developer
 {"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"nonexistent_tool"}}
 ----
 422 Unprocessable Entity
-Failed to deserialize the JSON body into the target type: .: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 84
+Failed to deserialize the JSON body into the target type: unknown variant `nonexistent_tool`, expected one of `get_data_products`, `get_data_product_details`, `read_data_product`, `query`, `query_system_catalog` at line 1 column 84

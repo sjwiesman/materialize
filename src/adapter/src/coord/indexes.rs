@@ -70,6 +70,8 @@ impl DataflowBuilder<'_> {
                     }
                     CatalogItem::Sink(_)
                     | CatalogItem::MetricSink(_)
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_)
                     | CatalogItem::Index(_)
                     | CatalogItem::Type(_)
                     | CatalogItem::Func(_)

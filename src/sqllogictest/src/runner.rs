@@ -39,7 +39,6 @@ use std::{env, fmt, ops, str, thread};
 use anyhow::{anyhow, bail};
 use bytes::BytesMut;
 use chrono::{DateTime, NaiveDateTime, NaiveTime, Utc};
-use fallible_iterator::FallibleIterator;
 use futures::sink::SinkExt;
 use itertools::Itertools;
 use maplit::btreemap;
@@ -101,6 +100,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
+use tokio_postgres::fallible_iterator::FallibleIterator;
 use tokio_postgres::types::{FromSql, Kind as PgKind, Type as PgType};
 use tokio_postgres::{NoTls, Row, SimpleQueryMessage};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -1103,21 +1103,12 @@ impl<'a> Runner<'a> {
             .batch_execute("GRANT CREATE ON CLUSTER quickstart TO materialize")
             .await?;
 
-        // Some sqllogictests require more than the default amount of tables, so we increase the
-        // limit for all tests.
-        inner
-            .system_client
-            .simple_query("ALTER SYSTEM SET max_tables = 100")
-            .await?;
-
         if inner.enable_table_keys {
             inner
                 .system_client
                 .simple_query("ALTER SYSTEM SET unsafe_enable_table_keys = true")
                 .await?;
         }
-
-        inner.ensure_fixed_features().await?;
 
         inner.client = connect(inner.server_addr, None, None).await.unwrap();
         inner.system_client = connect(inner.internal_server_addr, Some("mz_system"), None)
@@ -1187,6 +1178,7 @@ impl<'a> RunnerInner<'a> {
                     .orchestrator_process_wrapper
                     .as_ref()
                     .map_or(Ok(vec![]), |s| shell_words::split(s))?,
+                container_runner: Some("/usr/bin/true".into()),
                 propagate_crashes: true,
                 tcp_proxy: None,
                 scratch_directory: scratch_dir.path().to_path_buf(),
@@ -1270,6 +1262,7 @@ impl<'a> RunnerInner<'a> {
                         profiling: RouteGroup::Disabled,
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::Normal),
                     },
                 },
@@ -1285,6 +1278,7 @@ impl<'a> RunnerInner<'a> {
                         profiling: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Disabled,
                     },
                 },
@@ -1298,15 +1292,18 @@ impl<'a> RunnerInner<'a> {
         let catalog_config = CatalogConfig {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
+            skip_audit_log_parts: true,
         };
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
         let server_config = mz_environmentd::Config {
             catalog_config,
-            timestamp_oracle_url: Some(timestamp_oracle_url),
+            timestamp_oracle_url: Some(timestamp_oracle_url.clone()),
             controller: ControllerConfig {
                 build_info: &mz_environmentd::BUILD_INFO,
                 orchestrator,
                 clusterd_image: "clusterd".into(),
+                ddir_host_image: Some("ddir-host".into()),
+                timestamp_oracle_url: Some(timestamp_oracle_url.clone()),
                 init_container_image: None,
                 deploy_generation: 0,
                 persist_location: PersistLocation {
@@ -1406,6 +1403,8 @@ impl<'a> RunnerInner<'a> {
             license_key: ValidatedLicenseKey::for_tests(),
             external_login_password_mz_system: None,
             force_builtin_schema_migration: None,
+            pinned_plans_dir: None,
+            force_catalog_migration: false,
         };
         // We need to run the server on its own Tokio runtime, which in turn
         // requires its own thread, so that we can wait for any tasks spawned
@@ -1418,7 +1417,8 @@ impl<'a> RunnerInner<'a> {
         let (password_server_addr_tx, password_server_addr_rx) = oneshot::channel();
         let (internal_http_server_addr_tx, internal_http_server_addr_rx) = oneshot::channel();
         let (shutdown_trigger, shutdown_trigger_rx) = trigger::channel();
-        let server_thread = thread::spawn(|| {
+        let persist_clients = Arc::clone(&server_config.controller.persist_clients);
+        let server_thread = thread::spawn(move || {
             let runtime = match Runtime::new() {
                 Ok(runtime) => runtime,
                 Err(e) => {
@@ -1450,6 +1450,13 @@ impl<'a> RunnerInner<'a> {
                 .send(server.http_listener_handles["internal"].local_addr)
                 .expect("receiver should not drop first");
             runtime.block_on(shutdown_trigger_rx);
+            drop(server);
+            drop(runtime);
+            // Dropping persist's isolated runtime doesn't wait for its threads, which can then
+            // still be opening TLS connections to the metadata store when libc's `exit` runs
+            // AWS-LC's destructors. That currently aborts the process, but might change in the
+            // future, see https://github.com/aws/aws-lc/issues/3818
+            persist_clients.shutdown_isolated_runtime(Duration::from_secs(10));
         });
         let server_addr = server_addr_rx.await??;
         let internal_server_addr = internal_server_addr_rx.await?;
@@ -1461,7 +1468,7 @@ impl<'a> RunnerInner<'a> {
             .unwrap();
         let client = connect(server_addr, None, None).await.unwrap();
 
-        let inner = RunnerInner {
+        Ok(RunnerInner {
             server_addr,
             internal_server_addr,
             password_server_addr,
@@ -1479,28 +1486,7 @@ impl<'a> RunnerInner<'a> {
             enable_table_keys: config.enable_table_keys,
             verbose: config.verbose,
             stdout: config.stdout,
-        };
-        inner.ensure_fixed_features().await?;
-
-        Ok(inner)
-    }
-
-    /// Set features that should be enabled regardless of whether reset-server was
-    /// called. These features may be set conditionally depending on the run configuration.
-    #[allow(clippy::disallowed_methods)]
-    async fn ensure_fixed_features(&self) -> Result<(), anyhow::Error> {
-        // We turn on enable_reduce_mfp_fusion, as we wish
-        // to get as much coverage of these features as we can.
-        // TODO(vmarcos): Remove this code when we retire this feature flag.
-        self.system_client
-            .execute("ALTER SYSTEM SET enable_reduce_mfp_fusion = on", &[])
-            .await?;
-
-        // Dangerous functions are useful for tests so we enable it for all tests.
-        self.system_client
-            .execute("ALTER SYSTEM SET unsafe_enable_unsafe_functions = on", &[])
-            .await?;
-        Ok(())
+        })
     }
 
     /// The connection records run on: the `user` directive's connection when

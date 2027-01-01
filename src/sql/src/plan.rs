@@ -44,6 +44,7 @@ use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem};
 use mz_repr::explain::{ExplainConfig, ExplainFormat};
 use mz_repr::network_policy_id::NetworkPolicyId;
 use mz_repr::optimize::OptimizerFeatureOverrides;
+use mz_repr::query_policy_id::QueryPolicyId;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::role_id::RoleId;
 use mz_repr::{
@@ -81,7 +82,7 @@ use crate::catalog::{
     RoleAttributesRaw,
 };
 use crate::names::{
-    Aug, CommentObjectId, DependencyIds, FullItemName, ObjectId, QualifiedItemName,
+    Aug, CommentObjectId, DatabaseId, DependencyIds, FullItemName, ObjectId, QualifiedItemName,
     ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier, SystemObjectId,
 };
 
@@ -115,13 +116,15 @@ pub use hir::{
 };
 pub use lowering::Config as HirToMirConfig;
 pub use notice::PlanNotice;
-pub use query::{ExprContext, QueryContext, QueryLifetime, scalar_type_from_catalog};
+pub use query::{
+    ExprContext, QueryContext, QueryLifetime, is_supported_collation, scalar_type_from_catalog,
+};
 pub use scope::Scope;
-pub use side_effecting_func::SideEffectingFunc;
+pub use side_effecting_func::{SideEffectingFunc, is_side_effecting_func_name};
 pub use statement::ddl::{
     AlterSourceAddSubsourceOptionExtracted, METRIC_SINK_CURATED_PREFIX_MARKER,
     MySqlConfigOptionExtracted, PgConfigOptionExtracted, PlannedAlterRoleOption,
-    PlannedRoleAttributes, PlannedRoleVariable, SqlServerConfigOptionExtracted,
+    PlannedRoleAttributes, PlannedRoleVariable, SqlServerConfigOptionExtracted, ddir_runtime_table,
     validate_metric_sink_desc, validate_metric_sink_prefix, validate_user_metric_sink_prefix,
 };
 pub use statement::{
@@ -150,8 +153,11 @@ pub enum Plan {
     CreateView(CreateViewPlan),
     CreateMaterializedView(CreateMaterializedViewPlan),
     CreateNetworkPolicy(CreateNetworkPolicyPlan),
+    CreateQueryPolicy(CreateQueryPolicyPlan),
     CreateIndex(CreateIndexPlan),
     CreateMetricSink(CreateMetricSinkPlan),
+    CreateDdirRuntime(CreateDdirRuntimePlan),
+    CreateContainer(CreateContainerPlan),
     CreateType(CreateTypePlan),
     Comment(CommentPlan),
     DiscardTemp,
@@ -200,6 +206,7 @@ pub enum Plan {
     AlterTableAddColumn(AlterTablePlan),
     AlterMaterializedViewApplyReplacement(AlterMaterializedViewApplyReplacementPlan),
     AlterNetworkPolicy(AlterNetworkPolicyPlan),
+    AlterQueryPolicy(AlterQueryPolicyPlan),
     Declare(DeclarePlan),
     Fetch(FetchPlan),
     Close(ClosePlan),
@@ -243,6 +250,7 @@ impl Plan {
             ],
             StatementKind::AlterRole => &[PlanKind::AlterRole],
             StatementKind::AlterNetworkPolicy => &[PlanKind::AlterNetworkPolicy],
+            StatementKind::AlterQueryPolicy => &[PlanKind::AlterQueryPolicy, PlanKind::AlterOwner],
             StatementKind::AlterSecret => &[PlanKind::AlterNoop, PlanKind::AlterSecret],
             StatementKind::AlterSetCluster => &[PlanKind::AlterNoop, PlanKind::AlterSetCluster],
             StatementKind::AlterSink => &[PlanKind::AlterNoop, PlanKind::AlterSink],
@@ -280,18 +288,22 @@ impl Plan {
             StatementKind::CreateDatabase => &[PlanKind::CreateDatabase],
             StatementKind::CreateIndex => &[PlanKind::CreateIndex],
             StatementKind::CreateNetworkPolicy => &[PlanKind::CreateNetworkPolicy],
+            StatementKind::CreateQueryPolicy => &[PlanKind::CreateQueryPolicy],
             StatementKind::CreateMaterializedView => &[PlanKind::CreateMaterializedView],
             StatementKind::CreateRole => &[PlanKind::CreateRole],
             StatementKind::CreateSchema => &[PlanKind::CreateSchema],
             StatementKind::CreateSecret => &[PlanKind::CreateSecret],
             StatementKind::CreateSink => &[PlanKind::CreateSink],
             StatementKind::CreateMetricSink => &[PlanKind::CreateMetricSink],
+            StatementKind::CreateDdirRuntime => &[PlanKind::CreateDdirRuntime],
+            StatementKind::CreateContainer => &[PlanKind::CreateContainer],
             StatementKind::CreateSource | StatementKind::CreateSubsource => {
                 &[PlanKind::CreateSource]
             }
             StatementKind::CreateWebhookSource => &[PlanKind::CreateSource, PlanKind::CreateTable],
             StatementKind::CreateTable => &[PlanKind::CreateTable],
             StatementKind::CreateTableFromSource => &[PlanKind::CreateTable],
+            StatementKind::CreateTableFromDdirRuntime => &[PlanKind::CreateTable],
             StatementKind::CreateType => &[PlanKind::CreateType],
             StatementKind::CreateView => &[PlanKind::CreateView],
             StatementKind::Deallocate => &[PlanKind::Deallocate],
@@ -356,8 +368,11 @@ impl Plan {
             Plan::CreateMaterializedView(_) => "create materialized view",
             Plan::CreateIndex(_) => "create index",
             Plan::CreateMetricSink(_) => "create metric sink",
+            Plan::CreateDdirRuntime(_) => "create DDIR runtime",
+            Plan::CreateContainer(_) => "create container",
             Plan::CreateType(_) => "create type",
             Plan::CreateNetworkPolicy(_) => "create network policy",
+            Plan::CreateQueryPolicy(_) => "create query policy",
             Plan::Comment(_) => "comment",
             Plan::DiscardTemp => "discard temp",
             Plan::DiscardAll => "discard all",
@@ -368,6 +383,8 @@ impl Plan {
                 ObjectType::Source => "drop source",
                 ObjectType::Sink => "drop sink",
                 ObjectType::MetricSink => "drop metric sink",
+                ObjectType::DdirRuntime => "drop DDIR runtime",
+                ObjectType::Container => "drop container",
                 ObjectType::Index => "drop index",
                 ObjectType::Type => "drop type",
                 ObjectType::Role => "drop roles",
@@ -379,6 +396,7 @@ impl Plan {
                 ObjectType::Schema => "drop schema",
                 ObjectType::Func => "drop function",
                 ObjectType::NetworkPolicy => "drop network policy",
+                ObjectType::QueryPolicy => "drop query policy",
             },
             Plan::DropOwned(_) => "drop owned",
             Plan::EmptyQuery => "do nothing",
@@ -409,6 +427,8 @@ impl Plan {
                 ObjectType::Source => "alter source",
                 ObjectType::Sink => "alter sink",
                 ObjectType::MetricSink => "alter metric sink",
+                ObjectType::DdirRuntime => "alter DDIR runtime",
+                ObjectType::Container => "alter container",
                 ObjectType::Index => "alter index",
                 ObjectType::Type => "alter type",
                 ObjectType::Role => "alter role",
@@ -420,6 +440,7 @@ impl Plan {
                 ObjectType::Schema => "alter schema",
                 ObjectType::Func => "alter function",
                 ObjectType::NetworkPolicy => "alter network policy",
+                ObjectType::QueryPolicy => "alter query policy",
             },
             Plan::AlterCluster(_) => "alter cluster",
             Plan::AlterClusterRename(_) => "alter cluster rename",
@@ -438,6 +459,7 @@ impl Plan {
             Plan::AlterSystemResetAll(_) => "alter system",
             Plan::AlterRole(_) => "alter role",
             Plan::AlterNetworkPolicy(_) => "alter network policy",
+            Plan::AlterQueryPolicy(_) => "alter query policy",
             Plan::AlterOwner(plan) => match plan.object_type {
                 ObjectType::Table => "alter table owner",
                 ObjectType::View => "alter view owner",
@@ -445,6 +467,8 @@ impl Plan {
                 ObjectType::Source => "alter source owner",
                 ObjectType::Sink => "alter sink owner",
                 ObjectType::MetricSink => "alter metric sink owner",
+                ObjectType::DdirRuntime => "alter DDIR runtime owner",
+                ObjectType::Container => "alter container owner",
                 ObjectType::Index => "alter index owner",
                 ObjectType::Type => "alter type owner",
                 ObjectType::Role => "alter role owner",
@@ -456,6 +480,7 @@ impl Plan {
                 ObjectType::Schema => "alter schema owner",
                 ObjectType::Func => "alter function owner",
                 ObjectType::NetworkPolicy => "alter network policy owner",
+                ObjectType::QueryPolicy => "alter query policy owner",
             },
             Plan::AlterTableAddColumn(_) => "alter table add column",
             Plan::AlterMaterializedViewApplyReplacement(_) => {
@@ -577,6 +602,7 @@ pub struct CreateClusterPlan {
     pub variant: CreateClusterVariant,
     pub workload_class: Option<String>,
     pub if_not_exists: bool,
+    pub query_policy: Option<QueryPolicyId>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -691,7 +717,7 @@ pub struct OnHydration {
     pub linger_duration: Option<Duration>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CreateSourcePlan {
     pub name: QualifiedItemName,
     pub source: Source,
@@ -801,6 +827,21 @@ pub struct CreateMaterializedViewPlan {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateQueryPolicyPlan {
+    pub name: String,
+    pub mode: QueryPolicyMode,
+    pub rules: Vec<QueryPolicyRule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlterQueryPolicyPlan {
+    pub id: QueryPolicyId,
+    pub name: String,
+    pub mode: QueryPolicyMode,
+    pub rules: Vec<QueryPolicyRule>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateNetworkPolicyPlan {
     pub name: String,
     pub rules: Vec<NetworkPolicyRule>,
@@ -828,6 +869,20 @@ pub struct CreateMetricSinkPlan {
 }
 
 #[derive(Debug)]
+pub struct CreateContainerPlan {
+    pub name: QualifiedItemName,
+    pub container: Container,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug)]
+pub struct CreateDdirRuntimePlan {
+    pub name: QualifiedItemName,
+    pub runtime: DdirRuntime,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug)]
 pub struct CreateTypePlan {
     pub name: QualifiedItemName,
     pub typ: Type,
@@ -835,6 +890,7 @@ pub struct CreateTypePlan {
 
 #[derive(Debug)]
 pub struct DropObjectsPlan {
+    pub cascade: bool,
     /// The IDs of only the objects directly referenced in the `DROP` statement.
     pub referenced_ids: Vec<ObjectId>,
     /// All object IDs to drop. Includes `referenced_ids` and all descendants.
@@ -846,6 +902,7 @@ pub struct DropObjectsPlan {
 
 #[derive(Debug)]
 pub struct DropOwnedPlan {
+    pub cascade: bool,
     /// The role IDs that own the objects.
     pub role_ids: Vec<RoleId>,
     /// All object IDs to drop.
@@ -1621,6 +1678,11 @@ pub enum DataSourceDesc {
         /// Only `Some` when created via `CREATE TABLE ... FROM WEBHOOK`.
         cluster_id: Option<StorageInstanceId>,
     },
+    /// The host of a DDIR runtime writes directly to the persist shard.
+    DdirRuntime {
+        runtime_id: CatalogItemId,
+        collection: DdirRuntimeCollection,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1813,6 +1875,80 @@ impl ConnectionDetails {
     }
 }
 
+/// Query policy behavior when a rule matches an admitted query plan.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Ord,
+    PartialOrd,
+    Hash
+)]
+pub enum QueryPolicyMode {
+    #[default]
+    Warn,
+    Enforce,
+}
+
+impl std::fmt::Display for QueryPolicyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Warn => "warn",
+            Self::Enforce => "enforce",
+        })
+    }
+}
+
+/// The plan features supported by `metric = 'query_plan_includes'`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Ord,
+    PartialOrd,
+    Hash
+)]
+pub enum QueryPlanFeature {
+    TemporaryDataflow,
+    StorageRead,
+}
+
+impl std::fmt::Display for QueryPlanFeature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TemporaryDataflow => "temporary_dataflow",
+            Self::StorageRead => "storage_read",
+        })
+    }
+}
+
+/// A validated query-policy rule. Its action is reject and its metric is
+/// query_plan_includes. Unsupported actions and metrics cannot reach admission.
+#[derive(
+    Debug,
+    Clone,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Ord,
+    PartialOrd,
+    Hash
+)]
+pub struct QueryPolicyRule {
+    pub name: String,
+    pub value: QueryPlanFeature,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub struct NetworkPolicyRule {
     pub name: String,
@@ -1996,6 +2132,42 @@ pub struct Index {
     pub cluster_id: ClusterId,
 }
 
+/// Which of a DDIR runtime's collections a table holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum DdirRuntimeCollection {
+    /// The program's output of this name.
+    Output(String),
+    /// The events that the program received.
+    Log,
+    /// What the runtime needs to restart the program.
+    State,
+}
+
+#[derive(Clone, Debug)]
+pub struct Container {
+    /// Parse-able SQL that defines this container.
+    pub create_sql: String,
+    pub image: String,
+    /// The replica size whose resources the container gets. Only a new container can be without.
+    pub size: Option<String>,
+    /// The DDIR runtime that takes its program from the container.
+    pub runtime: Option<CatalogItemId>,
+    /// Where the container accepts connections.
+    pub ports: Vec<u16>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DdirRuntime {
+    /// Parse-able SQL that defines this runtime.
+    pub create_sql: String,
+    /// The collections that the program may read, by the names it knows them under.
+    pub inputs: BTreeMap<String, GlobalId>,
+    /// The replica size whose resources the host gets.
+    pub size: String,
+    /// Where the program's schemas are. The log and state are next to the runtime.
+    pub output_database: DatabaseId,
+}
+
 #[derive(Clone, Debug)]
 pub struct MetricSink {
     /// Parse-able SQL that defines this metric sink.
@@ -2145,6 +2317,7 @@ pub struct PlanClusterOption {
     /// The autoscaling policy block. `Set(None)` disables autoscaling (an empty
     /// `AUTO SCALING STRATEGY = ()` or `RESET (AUTO SCALING STRATEGY)`).
     pub auto_scaling_strategy: AlterOptionParameter<Option<AutoScalingStrategy>>,
+    pub query_policy: AlterOptionParameter<Option<QueryPolicyId>>,
 }
 
 impl Default for PlanClusterOption {
@@ -2161,6 +2334,7 @@ impl Default for PlanClusterOption {
             schedule: AlterOptionParameter::Unchanged,
             workload_class: AlterOptionParameter::Unchanged,
             auto_scaling_strategy: AlterOptionParameter::Unchanged,
+            query_policy: AlterOptionParameter::Unchanged,
         }
     }
 }

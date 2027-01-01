@@ -176,6 +176,11 @@
       },
       "LagLead": {
         "STRUCT": {
+          "constant_args": {
+            "OPTION": {
+              "TYPENAME": "ConstantLagLeadArgs"
+            }
+          },
           "ignore_nulls": "BOOL",
           "lag_lead": {
             "TYPENAME": "LagLeadType"
@@ -1574,6 +1579,16 @@
       }
     }
   },
+  "BuildDesc": {
+    "STRUCT": {
+      "id": {
+        "TYPENAME": "GlobalId"
+      },
+      "plan": {
+        "TYPENAME": "LirRelationExpr"
+      }
+    }
+  },
   "ByteLengthBytes": "UNITSTRUCT",
   "ByteLengthString": "UNITSTRUCT",
   "CaptureGroupDesc": {
@@ -1826,6 +1841,13 @@
       }
     }
   },
+  "CastRecordToJsonb": {
+    "STRUCT": {
+      "cast_expr": {
+        "TYPENAME": "LirScalarExpr"
+      }
+    }
+  },
   "CastRecordToString": {
     "STRUCT": {
       "ty": {
@@ -2062,6 +2084,17 @@
   },
   "Concat": "UNITSTRUCT",
   "ConcatWs": "UNITSTRUCT",
+  "ConstantLagLeadArgs": {
+    "STRUCT": {
+      "default": {
+        "TYPENAME": "StableRow"
+      },
+      "default_type": {
+        "TYPENAME": "ReprScalarType"
+      },
+      "offset": "I32"
+    }
+  },
   "ConstantRows": {
     "ENUM": {
       "Err": {
@@ -2344,6 +2377,9 @@
       }
     }
   },
+  "GlobalIdKey": {
+    "NEWTYPESTRUCT": "STR"
+  },
   "Greatest": "UNITSTRUCT",
   "Gt": "UNITSTRUCT",
   "Gte": "UNITSTRUCT",
@@ -2377,7 +2413,33 @@
       }
     }
   },
+  "IndexDesc": {
+    "STRUCT": {
+      "key": {
+        "SEQ": {
+          "TYPENAME": "LirScalarExpr"
+        }
+      },
+      "on_id": {
+        "TYPENAME": "GlobalId"
+      }
+    }
+  },
   "Initcap": "UNITSTRUCT",
+  "InlinedBuiltin": {
+    "STRUCT": {
+      "kind": {
+        "TYPENAME": "InlinedBuiltinKind"
+      },
+      "name": "STR",
+      "schema": "STR"
+    }
+  },
+  "InlinedBuiltinKind": {
+    "ENUM": {
+      "Func": "UNIT"
+    }
+  },
   "IsFalse": "UNITSTRUCT",
   "IsLikeMatch": {
     "NEWTYPESTRUCT": {
@@ -3038,6 +3100,7 @@
   "MzTypeName": "UNITSTRUCT",
   "MzValidatePrivileges": "UNITSTRUCT",
   "MzValidateRolePrivilege": "UNITSTRUCT",
+  "MzWebhookUrl": "UNITSTRUCT",
   "NegFloat32": "UNITSTRUCT",
   "NegFloat64": "UNITSTRUCT",
   "NegInt16": "UNITSTRUCT",
@@ -3084,6 +3147,122 @@
   "ParseSourceExportDetails": "UNITSTRUCT",
   "PgColumnSize": "UNITSTRUCT",
   "PgSizePretty": "UNITSTRUCT",
+  "PinnedDataflow": {
+    "STRUCT": {
+      "index_exports": {
+        "MAP": {
+          "KEY": {
+            "TYPENAME": "GlobalIdKey"
+          },
+          "VALUE": {
+            "TYPENAME": "GlobalId"
+          }
+        }
+      },
+      "index_imports": {
+        "MAP": {
+          "KEY": {
+            "TYPENAME": "GlobalIdKey"
+          },
+          "VALUE": {
+            "TYPENAME": "PinnedIndexImport"
+          }
+        }
+      },
+      "inlined_builtins": {
+        "SEQ": {
+          "TYPENAME": "InlinedBuiltin"
+        }
+      },
+      "objects_to_build": {
+        "SEQ": {
+          "TYPENAME": "BuildDesc"
+        }
+      },
+      "sink_exports": {
+        "MAP": {
+          "KEY": {
+            "TYPENAME": "GlobalIdKey"
+          },
+          "VALUE": {
+            "TYPENAME": "PinnedSink"
+          }
+        }
+      },
+      "source_imports": {
+        "MAP": {
+          "KEY": {
+            "TYPENAME": "GlobalIdKey"
+          },
+          "VALUE": {
+            "TYPENAME": "PinnedSourceImport"
+          }
+        }
+      }
+    }
+  },
+  "PinnedIndexImport": {
+    "STRUCT": {
+      "desc": {
+        "TYPENAME": "IndexDesc"
+      },
+      "monotonic": "BOOL",
+      "typ": {
+        "TYPENAME": "ReprRelationType"
+      },
+      "with_snapshot": "BOOL"
+    }
+  },
+  "PinnedSink": {
+    "STRUCT": {
+      "from": {
+        "TYPENAME": "GlobalId"
+      },
+      "from_arrangement": {
+        "OPTION": {
+          "TUPLE": [
+            {
+              "SEQ": {
+                "TYPENAME": "LirScalarExpr"
+              }
+            },
+            {
+              "TYPENAME": "MfpPlan"
+            }
+          ]
+        }
+      },
+      "kind": {
+        "TYPENAME": "PinnedSinkKind"
+      }
+    }
+  },
+  "PinnedSinkKind": {
+    "ENUM": {
+      "MaterializedView": {
+        "STRUCT": {
+          "typ": {
+            "TYPENAME": "SqlRelationType"
+          }
+        }
+      },
+      "MetricSink": "UNIT"
+    }
+  },
+  "PinnedSourceImport": {
+    "STRUCT": {
+      "monotonic": "BOOL",
+      "operators": {
+        "OPTION": {
+          "TYPENAME": "MfpPlan"
+        }
+      },
+      "typ": {
+        "TYPENAME": "SqlRelationType"
+      },
+      "with_snapshot": "BOOL"
+    }
+  },
   "Position": "UNITSTRUCT",
   "Power": "UNITSTRUCT",
   "PowerNumeric": "UNITSTRUCT",
@@ -3195,6 +3374,20 @@
       "nullable": "BOOL",
       "scalar_type": {
         "TYPENAME": "ReprScalarType"
+      }
+    }
+  },
+  "ReprRelationType": {
+    "STRUCT": {
+      "column_types": {
+        "SEQ": {
+          "TYPENAME": "ReprColumnType"
+        }
+      },
+      "keys": {
+        "SEQ": {
+          "SEQ": "U64"
+        }
       }
     }
   },
@@ -4357,6 +4550,11 @@
           "TYPENAME": "CastRecord1ToRecord2"
         }
       },
+      "CastRecordToJsonb": {
+        "NEWTYPE": {
+          "TYPENAME": "CastRecordToJsonb"
+        }
+      },
       "CastRecordToString": {
         "NEWTYPE": {
           "TYPENAME": "CastRecordToString"
@@ -5514,6 +5712,11 @@
       "MapBuild": {
         "NEWTYPE": {
           "TYPENAME": "MapBuild"
+        }
+      },
+      "MzWebhookUrl": {
+        "NEWTYPE": {
+          "TYPENAME": "MzWebhookUrl"
         }
       },
       "Or": {

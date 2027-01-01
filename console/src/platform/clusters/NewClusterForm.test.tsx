@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import React from "react";
 import { Route, Routes } from "react-router-dom";
@@ -35,6 +35,11 @@ const ClusterFormRoutes = ({ children }: { children: React.ReactNode }) => {
     </Routes>
   );
 };
+
+// The modal moves focus to itself shortly after it opens, which drops any
+// keystrokes typed before then.
+const waitForModalFocus = () =>
+  waitFor(() => expect(screen.getByRole("dialog")).toHaveFocus());
 
 describe("NewClusterForm", () => {
   beforeEach(() => {
@@ -93,6 +98,7 @@ describe("NewClusterForm", () => {
     );
 
     const clusterNameInput = await screen.findByLabelText("Name");
+    await waitForModalFocus();
     await user.type(clusterNameInput, "test_cluster");
 
     const clusterSizeInput = await screen.findByLabelText("Size");
@@ -100,7 +106,7 @@ describe("NewClusterForm", () => {
 
     await user.click(screen.getByText("3xsmall"));
 
-    await user.click(screen.getByText("Create cluster"));
+    await user.click(screen.getByRole("button", { name: /Create cluster/ }));
 
     expect(await screen.findByText("Cluster Details")).toBeVisible();
   });
@@ -161,7 +167,9 @@ describe("NewClusterForm", () => {
       },
     );
 
-    await user.click(await screen.findByText("Create cluster"));
+    await user.click(
+      await screen.findByRole("button", { name: /Create cluster/ }),
+    );
 
     expect(await screen.findByText("Cluster name is required.")).toBeVisible();
   });
@@ -192,8 +200,9 @@ describe("NewClusterForm", () => {
     );
 
     const clusterNameInput = await screen.findByText("Name");
+    await waitForModalFocus();
     await user.type(clusterNameInput, "default");
-    await user.click(screen.getByText("Create cluster"));
+    await user.click(screen.getByRole("button", { name: /Create cluster/ }));
 
     expect(
       await screen.findByText("some unexpected database error"),

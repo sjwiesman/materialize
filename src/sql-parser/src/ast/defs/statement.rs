@@ -54,10 +54,13 @@ pub enum Statement<T: AstInfo> {
     CreateSubsource(CreateSubsourceStatement<T>),
     CreateSink(CreateSinkStatement<T>),
     CreateMetricSink(CreateMetricSinkStatement<T>),
+    CreateDdirRuntime(CreateDdirRuntimeStatement<T>),
+    CreateContainer(CreateContainerStatement<T>),
     CreateView(CreateViewStatement<T>),
     CreateMaterializedView(CreateMaterializedViewStatement<T>),
     CreateTable(CreateTableStatement<T>),
     CreateTableFromSource(CreateTableFromSourceStatement<T>),
+    CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement<T>),
     CreateIndex(CreateIndexStatement<T>),
     CreateType(CreateTypeStatement<T>),
     CreateRole(CreateRoleStatement),
@@ -65,6 +68,7 @@ pub enum Statement<T: AstInfo> {
     CreateClusterReplica(CreateClusterReplicaStatement<T>),
     CreateSecret(CreateSecretStatement<T>),
     CreateNetworkPolicy(CreateNetworkPolicyStatement<T>),
+    CreateQueryPolicy(CreateQueryPolicyStatement<T>),
     AlterCluster(AlterClusterStatement<T>),
     AlterOwner(AlterOwnerStatement<T>),
     AlterObjectRename(AlterObjectRenameStatement),
@@ -80,6 +84,7 @@ pub enum Statement<T: AstInfo> {
     AlterSystemResetAll(AlterSystemResetAllStatement),
     AlterConnection(AlterConnectionStatement<T>),
     AlterNetworkPolicy(AlterNetworkPolicyStatement<T>),
+    AlterQueryPolicy(AlterQueryPolicyStatement<T>),
     AlterRole(AlterRoleStatement<T>),
     AlterTableAddColumn(AlterTableAddColumnStatement<T>),
     AlterMaterializedViewApplyReplacement(AlterMaterializedViewApplyReplacementStatement),
@@ -134,10 +139,13 @@ impl<T: AstInfo> AstDisplay for Statement<T> {
             Statement::CreateSubsource(stmt) => f.write_node(stmt),
             Statement::CreateSink(stmt) => f.write_node(stmt),
             Statement::CreateMetricSink(stmt) => f.write_node(stmt),
+            Statement::CreateDdirRuntime(stmt) => f.write_node(stmt),
+            Statement::CreateContainer(stmt) => f.write_node(stmt),
             Statement::CreateView(stmt) => f.write_node(stmt),
             Statement::CreateMaterializedView(stmt) => f.write_node(stmt),
             Statement::CreateTable(stmt) => f.write_node(stmt),
             Statement::CreateTableFromSource(stmt) => f.write_node(stmt),
+            Statement::CreateTableFromDdirRuntime(stmt) => f.write_node(stmt),
             Statement::CreateIndex(stmt) => f.write_node(stmt),
             Statement::CreateRole(stmt) => f.write_node(stmt),
             Statement::CreateSecret(stmt) => f.write_node(stmt),
@@ -145,8 +153,10 @@ impl<T: AstInfo> AstDisplay for Statement<T> {
             Statement::CreateCluster(stmt) => f.write_node(stmt),
             Statement::CreateClusterReplica(stmt) => f.write_node(stmt),
             Statement::CreateNetworkPolicy(stmt) => f.write_node(stmt),
+            Statement::CreateQueryPolicy(stmt) => f.write_node(stmt),
             Statement::AlterCluster(stmt) => f.write_node(stmt),
             Statement::AlterNetworkPolicy(stmt) => f.write_node(stmt),
+            Statement::AlterQueryPolicy(stmt) => f.write_node(stmt),
             Statement::AlterOwner(stmt) => f.write_node(stmt),
             Statement::AlterObjectRename(stmt) => f.write_node(stmt),
             Statement::AlterRetainHistory(stmt) => f.write_node(stmt),
@@ -202,6 +212,92 @@ impl<T: AstInfo> AstDisplay for Statement<T> {
 impl_display_t!(Statement);
 
 impl StatementKind {
+    /// Whether this statement explains a query or catalog object.
+    pub fn is_explain(&self) -> bool {
+        match self {
+            Self::ExplainPlan
+            | Self::ExplainPushdown
+            | Self::ExplainTimestamp
+            | Self::ExplainSinkSchema
+            | Self::ExplainAnalyzeObject
+            | Self::ExplainAnalyzeCluster => true,
+            Self::Select
+            | Self::Insert
+            | Self::Copy
+            | Self::Update
+            | Self::Delete
+            | Self::CreateConnection
+            | Self::CreateDatabase
+            | Self::CreateSchema
+            | Self::CreateWebhookSource
+            | Self::CreateSource
+            | Self::CreateSubsource
+            | Self::CreateSink
+            | Self::CreateMetricSink
+            | Self::CreateDdirRuntime
+            | Self::CreateContainer
+            | Self::CreateView
+            | Self::CreateMaterializedView
+            | Self::CreateTable
+            | Self::CreateTableFromSource
+            | Self::CreateTableFromDdirRuntime
+            | Self::CreateIndex
+            | Self::CreateType
+            | Self::CreateRole
+            | Self::CreateCluster
+            | Self::CreateClusterReplica
+            | Self::CreateSecret
+            | Self::CreateNetworkPolicy
+            | Self::CreateQueryPolicy
+            | Self::AlterCluster
+            | Self::AlterOwner
+            | Self::AlterObjectRename
+            | Self::AlterObjectSwap
+            | Self::AlterRetainHistory
+            | Self::AlterIndex
+            | Self::AlterSecret
+            | Self::AlterSetCluster
+            | Self::AlterSink
+            | Self::AlterSource
+            | Self::AlterSystemSet
+            | Self::AlterSystemReset
+            | Self::AlterSystemResetAll
+            | Self::AlterConnection
+            | Self::AlterNetworkPolicy
+            | Self::AlterQueryPolicy
+            | Self::AlterRole
+            | Self::AlterTableAddColumn
+            | Self::AlterMaterializedViewApplyReplacement
+            | Self::Discard
+            | Self::DropObjects
+            | Self::DropOwned
+            | Self::SetVariable
+            | Self::ResetVariable
+            | Self::Show
+            | Self::StartTransaction
+            | Self::SetTransaction
+            | Self::Commit
+            | Self::Rollback
+            | Self::Subscribe
+            | Self::Declare
+            | Self::Fetch
+            | Self::Close
+            | Self::Prepare
+            | Self::Execute
+            | Self::ExecuteUnitTest
+            | Self::Deallocate
+            | Self::Raise
+            | Self::GrantRole
+            | Self::RevokeRole
+            | Self::GrantPrivileges
+            | Self::RevokePrivileges
+            | Self::AlterDefaultPrivileges
+            | Self::ReassignOwned
+            | Self::ValidateConnection
+            | Self::Comment => false,
+        }
+    }
+
     /// Whether this kind of statement can carry secret values, i.e. `CREATE
     /// SECRET` or `ALTER SECRET`. Such secret material must never be persisted
     /// verbatim (e.g. in `mz_statement_execution_history`), not even in error
@@ -214,14 +310,18 @@ impl StatementKind {
     }
 
     /// Whether this kind of statement can carry sensitive material that we
-    /// redact from logged SQL text (and error messages): secret values, or
-    /// bulk/PII user data in `INSERT`/`UPDATE`/`EXECUTE`. A superset of
-    /// [`Self::is_secret`].
+    /// redact from logged SQL text (and error messages): secret values, role
+    /// passwords in `CREATE`/`ALTER ROLE`, or bulk/PII user data in
+    /// `INSERT`/`UPDATE`/`EXECUTE`. A superset of [`Self::is_secret`].
     pub fn is_sensitive(&self) -> bool {
         self.is_secret()
             || matches!(
                 self,
-                StatementKind::Insert | StatementKind::Update | StatementKind::Execute
+                StatementKind::CreateRole
+                    | StatementKind::AlterRole
+                    | StatementKind::Insert
+                    | StatementKind::Update
+                    | StatementKind::Execute
             )
     }
 }
@@ -242,10 +342,13 @@ pub fn statement_kind_label_value(kind: StatementKind) -> &'static str {
         StatementKind::CreateSubsource => "create_subsource",
         StatementKind::CreateSink => "create_sink",
         StatementKind::CreateMetricSink => "create_metric_sink",
+        StatementKind::CreateDdirRuntime => "create_ddir_runtime",
+        StatementKind::CreateContainer => "create_container",
         StatementKind::CreateView => "create_view",
         StatementKind::CreateMaterializedView => "create_materialized_view",
         StatementKind::CreateTable => "create_table",
         StatementKind::CreateTableFromSource => "create_table_from_source",
+        StatementKind::CreateTableFromDdirRuntime => "create_table_from_ddir_runtime",
         StatementKind::CreateIndex => "create_index",
         StatementKind::CreateType => "create_type",
         StatementKind::CreateRole => "create_role",
@@ -253,12 +356,14 @@ pub fn statement_kind_label_value(kind: StatementKind) -> &'static str {
         StatementKind::CreateClusterReplica => "create_cluster_replica",
         StatementKind::CreateSecret => "create_secret",
         StatementKind::CreateNetworkPolicy => "create_network_policy",
+        StatementKind::CreateQueryPolicy => "create_query_policy",
         StatementKind::AlterCluster => "alter_cluster",
         StatementKind::AlterObjectRename => "alter_object_rename",
         StatementKind::AlterRetainHistory => "alter_retain_history",
         StatementKind::AlterObjectSwap => "alter_object_swap",
         StatementKind::AlterIndex => "alter_index",
         StatementKind::AlterNetworkPolicy => "alter_network_policy",
+        StatementKind::AlterQueryPolicy => "alter_query_policy",
         StatementKind::AlterRole => "alter_role",
         StatementKind::AlterSecret => "alter_secret",
         StatementKind::AlterSetCluster => "alter_set_cluster",
@@ -1508,6 +1613,216 @@ impl<T: AstInfo> AstDisplay for CreateMetricSinkStatement<T> {
 }
 impl_display_t!(CreateMetricSinkStatement);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DdirRuntimeOptionName {
+    /// The `SIZE` option
+    Size,
+}
+
+impl AstDisplay for DdirRuntimeOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            DdirRuntimeOptionName::Size => f.write_str("SIZE"),
+        }
+    }
+}
+
+impl WithOptionName for DdirRuntimeOptionName {
+    /// # WARNING
+    ///
+    /// Whenever implementing this trait consider very carefully whether or not
+    /// this value could contain sensitive user data. If you're uncertain, err
+    /// on the conservative side and return `true`.
+    fn redact_value(&self) -> bool {
+        match self {
+            DdirRuntimeOptionName::Size => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DdirRuntimeOption<T: AstInfo> {
+    pub name: DdirRuntimeOptionName,
+    pub value: Option<WithOptionValue<T>>,
+}
+impl_display_for_with_option!(DdirRuntimeOption);
+
+/// Lets a DDIR program read `from` under the name `label`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DdirRuntimeInput<T: AstInfo> {
+    pub label: Ident,
+    pub from: T::ItemName,
+}
+
+impl<T: AstInfo> AstDisplay for DdirRuntimeInput<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_node(&self.label);
+        f.write_str(" FROM ");
+        f.write_node(&self.from);
+    }
+}
+impl_display_t!(DdirRuntimeInput);
+
+/// `CREATE DDIR RUNTIME`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateDdirRuntimeStatement<T: AstInfo> {
+    pub name: UnresolvedItemName,
+    pub if_not_exists: bool,
+    pub options: Vec<DdirRuntimeOption<T>>,
+    pub inputs: Vec<DdirRuntimeInput<T>>,
+    pub output_database: UnresolvedDatabaseName,
+}
+
+impl<T: AstInfo> AstDisplay for CreateDdirRuntimeStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE DDIR RUNTIME ");
+        if self.if_not_exists {
+            f.write_str("IF NOT EXISTS ");
+        }
+        f.write_node(&self.name);
+        f.write_str(" (");
+        f.write_node(&display::comma_separated(&self.options));
+        f.write_str(")");
+        if !self.inputs.is_empty() {
+            f.write_str(" INPUTS (");
+            f.write_node(&display::comma_separated(&self.inputs));
+            f.write_str(")");
+        }
+        f.write_str(" OUTPUT DATABASE ");
+        f.write_node(&self.output_database);
+    }
+}
+impl_display_t!(CreateDdirRuntimeStatement);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContainerOptionName {
+    /// The `SIZE` option
+    Size,
+}
+
+impl AstDisplay for ContainerOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            ContainerOptionName::Size => f.write_str("SIZE"),
+        }
+    }
+}
+
+impl WithOptionName for ContainerOptionName {
+    /// # WARNING
+    ///
+    /// Whenever implementing this trait consider very carefully whether or not
+    /// this value could contain sensitive user data. If you're uncertain, err
+    /// on the conservative side and return `true`.
+    fn redact_value(&self) -> bool {
+        match self {
+            ContainerOptionName::Size => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContainerOption<T: AstInfo> {
+    pub name: ContainerOptionName,
+    pub value: Option<WithOptionValue<T>>,
+}
+impl_display_for_with_option!(ContainerOption);
+
+/// `CREATE CONTAINER`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateContainerStatement<T: AstInfo> {
+    pub name: UnresolvedItemName,
+    pub if_not_exists: bool,
+    pub options: Vec<ContainerOption<T>>,
+    pub image: String,
+    pub runtime: Option<T::ItemName>,
+    pub ports: Vec<u64>,
+}
+
+impl<T: AstInfo> AstDisplay for CreateContainerStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE CONTAINER ");
+        if self.if_not_exists {
+            f.write_str("IF NOT EXISTS ");
+        }
+        f.write_node(&self.name);
+        if !self.options.is_empty() {
+            f.write_str(" (");
+            f.write_node(&display::comma_separated(&self.options));
+            f.write_str(")");
+        }
+        f.write_str(" IMAGE '");
+        f.write_node(&display::escape_single_quote_string(&self.image));
+        f.write_str("'");
+        if let Some(runtime) = &self.runtime {
+            f.write_str(" USING DDIR RUNTIME ");
+            f.write_node(runtime);
+        }
+        if !self.ports.is_empty() {
+            f.write_str(" PORTS (");
+            f.write_str(
+                self.ports
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            f.write_str(")");
+        }
+    }
+}
+impl_display_t!(CreateContainerStatement);
+
+/// Which of a DDIR runtime's collections a table holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DdirRuntimeCollection {
+    /// The program's output of this name.
+    Output(Ident),
+    /// The events that the program received.
+    Log,
+    /// What the runtime needs to restart the program.
+    State,
+}
+
+impl AstDisplay for DdirRuntimeCollection {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            DdirRuntimeCollection::Output(name) => {
+                f.write_str("OUTPUT ");
+                f.write_node(name);
+            }
+            DdirRuntimeCollection::Log => f.write_str("LOG"),
+            DdirRuntimeCollection::State => f.write_str("STATE"),
+        }
+    }
+}
+impl_display!(DdirRuntimeCollection);
+
+/// `CREATE TABLE .. FROM DDIR RUNTIME`. Materialize generates these for a runtime. Users cannot
+/// issue them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateTableFromDdirRuntimeStatement<T: AstInfo> {
+    pub name: UnresolvedItemName,
+    pub columns: Vec<ColumnDef<T>>,
+    pub runtime: T::ItemName,
+    pub collection: DdirRuntimeCollection,
+}
+
+impl<T: AstInfo> AstDisplay for CreateTableFromDdirRuntimeStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE TABLE ");
+        f.write_node(&self.name);
+        f.write_str(" (");
+        f.write_node(&display::comma_separated(&self.columns));
+        f.write_str(") FROM DDIR RUNTIME ");
+        f.write_node(&self.runtime);
+        f.write_str(" (");
+        f.write_node(&self.collection);
+        f.write_str(")");
+    }
+}
+impl_display_t!(CreateTableFromDdirRuntimeStatement);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ViewDefinition<T: AstInfo> {
     /// View name
@@ -2269,6 +2584,109 @@ impl AstDisplay for NetworkPolicyRuleOptionName {
 
 impl_display_for_with_option!(NetworkPolicyRuleOption);
 
+/// A `CREATE QUERY POLICY` statement. Query policies have a flat namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CreateQueryPolicyStatement<T: AstInfo> {
+    pub name: Ident,
+    pub options: Vec<QueryPolicyOption<T>>,
+}
+
+impl<T: AstInfo> AstDisplay for CreateQueryPolicyStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("CREATE QUERY POLICY ");
+        f.write_node(&self.name);
+        f.write_str(" (");
+        f.write_node(&display::comma_separated(&self.options));
+        f.write_str(")");
+    }
+}
+impl_display_t!(CreateQueryPolicyStatement);
+
+/// An `ALTER QUERY POLICY ... SET` statement.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AlterQueryPolicyStatement<T: AstInfo> {
+    pub name: Ident,
+    pub options: Vec<QueryPolicyOption<T>>,
+}
+
+impl<T: AstInfo> AstDisplay for AlterQueryPolicyStatement<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str("ALTER QUERY POLICY ");
+        f.write_node(&self.name);
+        f.write_str(" SET (");
+        f.write_node(&display::comma_separated(&self.options));
+        f.write_str(")");
+    }
+}
+impl_display_t!(AlterQueryPolicyStatement);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QueryPolicyOption<T: AstInfo> {
+    Mode(Value),
+    Rules(Vec<QueryPolicyRuleDefinition<T>>),
+}
+
+impl<T: AstInfo> AstDisplay for QueryPolicyOption<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        match self {
+            Self::Mode(value) => {
+                f.write_str("MODE = ");
+                f.write_node(value);
+            }
+            Self::Rules(rules) => {
+                f.write_str("RULES (");
+                f.write_node(&display::comma_separated(rules));
+                f.write_str(")");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueryPolicyRuleDefinition<T: AstInfo> {
+    pub name: Ident,
+    pub options: Vec<QueryPolicyRuleOption<T>>,
+}
+
+impl<T: AstInfo> AstDisplay for QueryPolicyRuleDefinition<T> {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_node(&self.name);
+        f.write_str(" (");
+        f.write_node(&display::comma_separated(&self.options));
+        f.write_str(")");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueryPolicyRuleOption<T: AstInfo> {
+    pub name: QueryPolicyRuleOptionName,
+    pub value: Option<WithOptionValue<T>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QueryPolicyRuleOptionName {
+    Action,
+    Metric,
+    Value,
+}
+
+impl AstDisplay for QueryPolicyRuleOptionName {
+    fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
+        f.write_str(match self {
+            Self::Action => "ACTION",
+            Self::Metric => "METRIC",
+            Self::Value => "VALUE",
+        });
+    }
+}
+
+impl WithOptionName for QueryPolicyRuleOptionName {
+    fn redact_value(&self) -> bool {
+        false
+    }
+}
+impl_display_for_with_option!(QueryPolicyRuleOption);
+
 /// A `CREATE SECRET` statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CreateSecretStatement<T: AstInfo> {
@@ -2364,6 +2782,8 @@ pub enum ClusterOptionName {
     Schedule,
     /// The `WORKLOAD CLASS` option.
     WorkloadClass,
+    /// The durable query-policy attachment.
+    QueryPolicy,
 }
 
 impl AstDisplay for ClusterOptionName {
@@ -2383,6 +2803,7 @@ impl AstDisplay for ClusterOptionName {
             ClusterOptionName::Size => f.write_str("SIZE"),
             ClusterOptionName::Schedule => f.write_str("SCHEDULE"),
             ClusterOptionName::WorkloadClass => f.write_str("WORKLOAD CLASS"),
+            ClusterOptionName::QueryPolicy => f.write_str("QUERY POLICY"),
         }
     }
 }
@@ -2406,7 +2827,8 @@ impl WithOptionName for ClusterOptionName {
             | ClusterOptionName::ReplicationFactor
             | ClusterOptionName::Size
             | ClusterOptionName::Schedule
-            | ClusterOptionName::WorkloadClass => false,
+            | ClusterOptionName::WorkloadClass
+            | ClusterOptionName::QueryPolicy => false,
         }
     }
 }
@@ -3637,6 +4059,7 @@ pub enum ShowObjectType<T: AstInfo> {
         role: Option<T::RoleName>,
     },
     NetworkPolicy,
+    QueryPolicy,
 }
 /// `SHOW <object>S`
 ///
@@ -3680,6 +4103,7 @@ impl<T: AstInfo> AstDisplay for ShowObjectsStatement<T> {
             ShowObjectType::DefaultPrivileges { .. } => "DEFAULT PRIVILEGES",
             ShowObjectType::RoleMembership { .. } => "ROLE MEMBERSHIP",
             ShowObjectType::NetworkPolicy => "NETWORK POLICIES",
+            ShowObjectType::QueryPolicy => "QUERY POLICIES",
         });
 
         if let ShowObjectType::Index { on_object, .. } = &self.object_type {
@@ -3731,9 +4155,11 @@ impl<T: AstInfo> AstDisplay for ShowObjectsStatement<T> {
         if let ShowObjectType::Privileges { object_type, role } = &self.object_type {
             if let Some(object_type) = object_type {
                 f.write_str(" ON ");
-                f.write_node(object_type);
-                if let SystemObjectType::Object(_) = object_type {
-                    f.write_str("S");
+                match object_type {
+                    SystemObjectType::System => f.write_str("SYSTEM"),
+                    SystemObjectType::Object(object_type) => {
+                        write_grant_object_type_plural(f, object_type);
+                    }
                 }
             }
             if let Some(role) = role {
@@ -3745,8 +4171,7 @@ impl<T: AstInfo> AstDisplay for ShowObjectsStatement<T> {
         if let ShowObjectType::DefaultPrivileges { object_type, role } = &self.object_type {
             if let Some(object_type) = object_type {
                 f.write_str(" ON ");
-                f.write_node(object_type);
-                f.write_str("S");
+                write_grant_object_type_plural(f, object_type);
             }
             if let Some(role) = role {
                 f.write_str(" FOR ");
@@ -4471,6 +4896,8 @@ pub enum ObjectType {
     Source,
     Sink,
     MetricSink,
+    DdirRuntime,
+    Container,
     Index,
     Type,
     Role,
@@ -4483,6 +4910,7 @@ pub enum ObjectType {
     Func,
     Subsource,
     NetworkPolicy,
+    QueryPolicy,
 }
 
 impl ObjectType {
@@ -4494,6 +4922,8 @@ impl ObjectType {
             | ObjectType::Source
             | ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Secret
@@ -4505,7 +4935,8 @@ impl ObjectType {
             | ObjectType::Cluster
             | ObjectType::ClusterReplica
             | ObjectType::Role
-            | ObjectType::NetworkPolicy => false,
+            | ObjectType::NetworkPolicy
+            | ObjectType::QueryPolicy => false,
         }
     }
 }
@@ -4519,6 +4950,8 @@ impl AstDisplay for ObjectType {
             ObjectType::Source => "SOURCE",
             ObjectType::Sink => "SINK",
             ObjectType::MetricSink => "METRIC SINK",
+            ObjectType::DdirRuntime => "DDIR RUNTIME",
+            ObjectType::Container => "CONTAINER",
             ObjectType::Index => "INDEX",
             ObjectType::Type => "TYPE",
             ObjectType::Role => "ROLE",
@@ -4531,6 +4964,7 @@ impl AstDisplay for ObjectType {
             ObjectType::Func => "FUNCTION",
             ObjectType::Subsource => "SUBSOURCE",
             ObjectType::NetworkPolicy => "NETWORK POLICY",
+            ObjectType::QueryPolicy => "QUERY POLICY",
         })
     }
 }
@@ -5643,6 +6077,7 @@ pub enum Privilege {
     CREATEDB,
     CREATECLUSTER,
     CREATENETWORKPOLICY,
+    CREATEQUERYPOLICY,
 }
 
 impl AstDisplay for Privilege {
@@ -5658,6 +6093,7 @@ impl AstDisplay for Privilege {
             Privilege::CREATEDB => "CREATEDB",
             Privilege::CREATECLUSTER => "CREATECLUSTER",
             Privilege::CREATENETWORKPOLICY => "CREATENETWORKPOLICY",
+            Privilege::CREATEQUERYPOLICY => "CREATEQUERYPOLICY",
         });
     }
 }
@@ -5728,6 +6164,7 @@ fn write_grant_object_type_plural<W: fmt::Write>(
 ) {
     match object_type {
         ObjectType::NetworkPolicy => f.write_str("POLICIES"),
+        ObjectType::QueryPolicy => f.write_str("QUERY POLICIES"),
         other => {
             f.write_node(other);
             f.write_str("S");
@@ -6048,6 +6485,7 @@ pub enum CommentObjectType<T: AstInfo> {
     Cluster { name: T::ClusterName },
     ClusterReplica { name: QualifiedReplica },
     NetworkPolicy { name: T::NetworkPolicyName },
+    QueryPolicy { name: Ident },
 }
 
 impl<T: AstInfo> AstDisplay for CommentObjectType<T> {
@@ -6121,6 +6559,10 @@ impl<T: AstInfo> AstDisplay for CommentObjectType<T> {
             }
             NetworkPolicy { name } => {
                 f.write_str("NETWORK POLICY ");
+                f.write_node(name);
+            }
+            QueryPolicy { name } => {
+                f.write_str("QUERY POLICY ");
                 f.write_node(name);
             }
         }

@@ -56,7 +56,7 @@ pub struct ComputeInstanceSnapshot {
     instance_id: ComputeInstanceId,
     /// The collections that exist on this compute instance. If it's None, then any collection that
     /// a caller asks us about is considered to exist.
-    /// TODO(peek-seq): Remove this completely once all callers are able to handle suddenly missing
+    /// TODO: Remove this completely once all callers are able to handle suddenly missing
     /// collections, in which case we won't need a `ComputeInstanceSnapshot` at all.
     collections: Option<BTreeSet<GlobalId>>,
 }
@@ -369,6 +369,8 @@ impl<'a> DataflowBuilder<'a> {
                     }
                     CatalogItem::Sink(_)
                     | CatalogItem::MetricSink(_)
+                    | CatalogItem::DdirRuntime(_)
+                    | CatalogItem::Container(_)
                     | CatalogItem::Index(_)
                     | CatalogItem::Type(_)
                     | CatalogItem::Func(_)
@@ -465,7 +467,8 @@ impl<'a> DataflowBuilder<'a> {
             }
             DataSourceDesc::Introspection(_)
             | DataSourceDesc::Progress
-            | DataSourceDesc::Catalog => false,
+            | DataSourceDesc::Catalog
+            | DataSourceDesc::DdirRuntime { .. } => false,
         }
     }
 
@@ -554,6 +557,8 @@ impl<'a> DataflowBuilder<'a> {
                 | CatalogItem::MaterializedView(_)
                 | CatalogItem::Sink(_)
                 | CatalogItem::MetricSink(_)
+                | CatalogItem::DdirRuntime(_)
+                | CatalogItem::Container(_)
                 | CatalogItem::Func(_) => Ok(false),
             }
         })?;

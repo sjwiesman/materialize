@@ -27,6 +27,7 @@ use mz_dyncfg::{Config, ConfigDefault, ConfigSet, ConfigUpdates, ParameterScope}
 use mz_ore::instrument;
 use mz_ore::now::NowFn;
 use mz_persist::cfg::BlobKnobs;
+use mz_persist::gcs::GCS_MULTIPART_UPLOAD_ENABLED;
 use mz_persist::retry::Retry;
 use mz_persist::s3::{BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT, BlobHttpPool};
 use mz_postgres_client::PostgresClientKnobs;
@@ -340,6 +341,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COMPACTION_HEURISTIC_MIN_UPDATES)
         .add(&COMPACTION_MEMORY_BOUND_BYTES)
         .add(&GC_BLOB_DELETE_CONCURRENCY_LIMIT)
+        .add(&GC_REMOVE_FINALIZED_ROLLUPS)
         .add(&STATE_VERSIONS_RECENT_LIVE_DIFFS_LIMIT)
         .add(&USAGE_STATE_FETCH_CONCURRENCY_LIMIT)
         .add(&crate::cache::STATE_UPDATE_LEASE_TIMEOUT)
@@ -603,7 +605,7 @@ pub const COMPACTION_HEURISTIC_MIN_UPDATES: Config<usize> = Config::new(
 /// consolidation of updates, at the cost of greater memory usage.
 pub const COMPACTION_MEMORY_BOUND_BYTES: Config<usize> = Config::new(
     "persist_compaction_memory_bound_bytes",
-    1024 * MiB,
+    512 * MiB,
     "Attempt to limit compaction to this amount of memory.",
     ParameterScope::Environment,
 );
@@ -613,6 +615,18 @@ pub const GC_BLOB_DELETE_CONCURRENCY_LIMIT: Config<usize> = Config::new(
     "persist_gc_blob_delete_concurrency_limit",
     32,
     "Limit the number of concurrent deletes GC can perform to this threshold.",
+    ParameterScope::Environment,
+);
+
+/// Kill switch for GC removing a finalized shard's old rollups. When off, they
+/// stay in state and in blob, and new rollups don't record `finalized`.
+///
+/// NOTE: Off by default until no binary that predates `HollowRollup::finalized`
+/// can read state written with it set. See the note atop `state.proto`.
+pub const GC_REMOVE_FINALIZED_ROLLUPS: Config<bool> = Config::new(
+    "persist_gc_remove_finalized_rollups",
+    false,
+    "Whether GC removes a finalized shard's old rollups from state and blob.",
     ParameterScope::Environment,
 );
 
@@ -872,6 +886,10 @@ impl BlobKnobs for PersistConfig {
 
     fn http_pool_max_in_flight_per_client(&self) -> usize {
         BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT.get(self)
+    }
+
+    fn gcs_multipart_upload_enabled(&self) -> bool {
+        GCS_MULTIPART_UPLOAD_ENABLED.get(self)
     }
 }
 

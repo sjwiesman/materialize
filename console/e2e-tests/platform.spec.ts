@@ -19,9 +19,17 @@ import CacheableLookup from "cacheable-lookup";
 import retry from "p-retry";
 import { Client } from "pg";
 
-import { Region } from "~/api/cloudGlobalApi";
+import { AvailableRegion } from "~/api/cloudGlobalApi";
 
-import { CONSOLE_ADDR, EMAIL, REGIONS, STATE_NAME, TestContext } from "./util";
+import {
+  CONSOLE_ADDR,
+  EMAIL,
+  FRONTEGG_LOADING_TIMEOUT,
+  REGIONS,
+  regionUrl,
+  STATE_NAME,
+  TestContext,
+} from "./util";
 
 const test = base.extend<{
   testContext: TestContext;
@@ -92,11 +100,26 @@ for (const region of REGIONS) {
     // Create api key
     await context.goto(`${CONSOLE_ADDR}/access`);
     console.log("Creating app password", apiKeyName);
-    await page.getByRole("button", { name: "Create New App Password" }).click();
-    await page.getByRole("dialog", { name: "New app password" }).waitFor();
+    // NOTE: The MFA banner can move the button between mouse-down and mouse-up.
+    const newPasswordDialog = page.getByRole("dialog", {
+      name: "New app password",
+    });
+    await retry(
+      async () => {
+        if (!(await newPasswordDialog.isVisible())) {
+          await page
+            .getByRole("button", { name: "Create New App Password" })
+            .click();
+        }
+        await newPasswordDialog.waitFor();
+      },
+      { retries: 3 },
+    );
     await page.getByRole("textbox", { name: "Name" }).fill(apiKeyName);
     await page.getByRole("button", { name: "Create password" }).click();
-    await page.getByText(`New password "${apiKeyName}"`).waitFor();
+    await page.getByText(`New password "${apiKeyName}"`).waitFor({
+      timeout: FRONTEGG_LOADING_TIMEOUT,
+    });
     await page.getByRole("button", { name: "visibility" }).first().click();
     const passwordField = page.getByLabel("clientId");
     const password = await passwordField.evaluate((e) => e.textContent);
@@ -238,10 +261,22 @@ for (const region of REGIONS) {
 
     //// Delete api key
     await context.goto(`${CONSOLE_ADDR}/access`);
-    await page.click(
-      `[aria-label='${apiKeyName}'] [aria-label='Delete app password']`,
+    // The click on the delete button can be swallowed. Under WebKit in CI the
+    // button took focus but the confirmation modal never opened, so verify the
+    // modal opened and retry the click when it didn't.
+    const deleteConfirmationInput = page.locator("[aria-modal] input");
+    await retry(
+      async () => {
+        if (!(await deleteConfirmationInput.isVisible())) {
+          await page.click(
+            `[aria-label='${apiKeyName}'] [aria-label='Delete app password']`,
+          );
+        }
+        await deleteConfirmationInput.waitFor({ timeout: 5_000 });
+      },
+      { retries: 3 },
     );
-    await page.fill("[aria-modal] input", apiKeyName);
+    await deleteConfirmationInput.fill(apiKeyName);
     // Deleting an app password round-trips to Frontegg before the modal closes,
     // which can take longer than the default 5s timeout (observed under WebKit
     // in CI), so give the network call room to complete.
@@ -263,7 +298,7 @@ for (const region of REGIONS) {
 async function testAccountBlocking(
   page: Page,
   context: TestContext,
-  region: Region,
+  region: AvailableRegion,
 ) {
   try {
     // Set the blocked state
@@ -277,7 +312,7 @@ async function testAccountBlocking(
     try {
       // Attempt to create an environment...
       console.info("Attempting to create an environment");
-      await context.apiRequest(`${region.url}/api/region`, {
+      await context.apiRequest(regionUrl(region), {
         method: "PATCH",
         data: {},
       });

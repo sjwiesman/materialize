@@ -11,11 +11,11 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 bytesize.workspace = true
 chrono.workspace = true
 derivative.workspace = true
 differential-dataflow.workspace = true
+fail.workspace = true
 mz-build-info = { path = "../build-info" }
 mz-cluster-client = { path = "../cluster-client" }
 mz-compute-types = { path = "../compute-types" }
@@ -41,6 +41,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 bincode.workspace = true
 futures.workspace = true
 

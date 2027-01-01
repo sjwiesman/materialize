@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
-use async_trait::async_trait;
 use bytesize::ByteSize;
 use differential_dataflow::lattice::Lattice;
 use mz_expr::row::RowCollection;
@@ -20,7 +19,7 @@ use mz_ore::cast::CastInto;
 use mz_ore::soft_panic_or_log;
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_repr::{GlobalId, Timestamp, UpdateCollection};
-use mz_service::client::{GenericClient, Partitionable, PartitionedState};
+use mz_service::client::{Partitionable, PartitionedState};
 use timely::PartialOrder;
 use timely::progress::frontier::{Antichain, MutableAntichain};
 use uuid::Uuid;
@@ -30,28 +29,6 @@ use crate::protocol::response::{
     ComputeResponse, CopyToResponse, FrontiersResponse, PeekError, PeekResponse,
     StashedPeekResponse, SubscribeBatch, SubscribeResponse,
 };
-
-/// A client to a compute server.
-pub trait ComputeClient: GenericClient<ComputeCommand, ComputeResponse> {}
-
-impl<C> ComputeClient for C where C: GenericClient<ComputeCommand, ComputeResponse> {}
-
-#[async_trait]
-impl GenericClient<ComputeCommand, ComputeResponse> for Box<dyn ComputeClient> {
-    async fn send(&mut self, cmd: ComputeCommand) -> Result<(), anyhow::Error> {
-        (**self).send(cmd).await
-    }
-
-    /// # Cancel safety
-    ///
-    /// This method is cancel safe. If `recv` is used as the event in a [`tokio::select!`]
-    /// statement and some other branch completes first, it is guaranteed that no messages were
-    /// received by this client.
-    async fn recv(&mut self) -> Result<Option<ComputeResponse>, anyhow::Error> {
-        // `GenericClient::recv` is required to be cancel safe.
-        (**self).recv().await
-    }
-}
 
 /// Maintained state for partitioned compute clients.
 ///
@@ -293,7 +270,7 @@ impl PartitionedComputeState {
                 // If the frontier has advanced, it is time to announce subscribe progress. Unless
                 // we have already announced that the subscribe has been dropped, in which case we
                 // must keep quiet.
-                if old_frontier != new_frontier && !tracked.dropped {
+                if old_frontier != new_frontier && tracked.dropped_at.is_none() {
                     let updates = match &mut tracked.stashed_updates {
                         Ok(stashed_updates) => {
                             // Split each collection along the frontier, passing the prefix along.
@@ -330,26 +307,36 @@ impl PartitionedComputeState {
                 }
             }
             SubscribeResponse::DroppedAt(frontier) => {
+                if tracked.dropped_at.is_none() {
+                    // Until now every advance of the merged frontier was emitted, so it is the
+                    // upper of the last emitted batch.
+                    tracked.dropped_at = Some(tracked.frontiers.frontier().to_owned());
+                }
                 tracked
                     .frontiers
                     .update_iter(frontier.iter().map(|t| (t.clone(), -1)));
-
-                if tracked.dropped {
-                    None
-                } else {
-                    tracked.dropped = true;
-                    Some(ComputeResponse::SubscribeResponse(
-                        subscribe_id,
-                        SubscribeResponse::DroppedAt(frontier),
-                    ))
-                }
+                None
             }
         };
 
         if tracked.frontiers.frontier().is_empty() {
             // All shards have reported advancement to the empty frontier or dropping, so
             // we do not expect further updates for this subscribe.
-            self.pending_subscribes.remove(&subscribe_id);
+            let tracked = self
+                .pending_subscribes
+                .remove(&subscribe_id)
+                .expect("tracked above");
+
+            // The controller releases the replica's read holds on the subscribe's inputs when it
+            // receives `DroppedAt`. A part that has not dropped the subscribe yet may still open a
+            // reader at the subscribe's as-of, and fails if those inputs have compacted past it.
+            // So `DroppedAt` waits for the last part.
+            if let Some(frontier) = tracked.dropped_at {
+                return Some(ComputeResponse::SubscribeResponse(
+                    subscribe_id,
+                    SubscribeResponse::DroppedAt(frontier),
+                ));
+            }
         }
 
         emit_response
@@ -509,10 +496,11 @@ struct PendingSubscribe {
     stashed_updates: Result<Vec<UpdateCollection>, String>,
     /// The row size of stashed updates, for `max_result_size` checking.
     stashed_result_size: usize,
-    /// Whether we have already emitted a `DroppedAt` response for this subscribe.
+    /// The merged frontier when the first part reported `DroppedAt`, or `None` if no part has.
     ///
-    /// This field is used to ensure we emit such a response only once.
-    dropped: bool,
+    /// Once set, no further batches are emitted, and this frontier is sent as the merged
+    /// `DroppedAt` once every part has ended.
+    dropped_at: Option<Antichain<Timestamp>>,
 }
 
 impl PendingSubscribe {
@@ -526,7 +514,7 @@ impl PendingSubscribe {
             frontiers,
             stashed_updates: Ok(Vec::new()),
             stashed_result_size: 0,
-            dropped: false,
+            dropped_at: None,
         }
     }
 

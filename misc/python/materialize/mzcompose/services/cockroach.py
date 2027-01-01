@@ -28,7 +28,8 @@ if TYPE_CHECKING:
 
 
 class Cockroach(Service):
-    DEFAULT_COCKROACH_TAG = "v25.4.10"
+    # renovate: datasource=docker depName=cockroachdb/cockroach versioning=docker
+    DEFAULT_COCKROACH_TAG = "v26.4.3@sha256:e65ed42aecf4ff3090301a06c3bfcc1e7a079bc97878cefb844b7b811f40c764"
 
     def __init__(
         self,

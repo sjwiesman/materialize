@@ -564,6 +564,7 @@ def compileFastSltConfig() -> SltRunConfig:
         "test/sqllogictest/cockroach/distinct_on.slt",
         "test/sqllogictest/cockroach/subquery_correlated.slt",
         "test/sqllogictest/transform/notice/*.slt",
+        "test/sqllogictest/lir-corpus/*.slt",
         "test/sqllogictest/advent-of-code/2023/*.slt",
     }
 
@@ -576,6 +577,8 @@ def compileFastSltConfig() -> SltRunConfig:
     }
 
     tests_without_views = {
+        # Indexed-view wrappers change the plan features that admission checks.
+        "test/sqllogictest/query_policy.slt",
         "test/sqllogictest/alter.slt",
         "test/sqllogictest/ambiguous_rename.slt",
         "test/sqllogictest/arithmetic.slt",
@@ -929,6 +932,7 @@ def compileFastSltConfig() -> SltRunConfig:
         "test/sqllogictest/cockroach/pgoidtype.slt",
         "test/sqllogictest/cockroach/postgres_jsonb.slt",
         "test/sqllogictest/cockroach/postgresjoin.slt",
+        "test/sqllogictest/cockroach/prepare.slt",
         "test/sqllogictest/cockroach/privilege_builtins.slt",
         "test/sqllogictest/cockroach/privileges_comments.slt",
         "test/sqllogictest/cockroach/propagate_input_ordering.slt",
@@ -1050,6 +1054,7 @@ def compileSlowSltConfig() -> SltRunConfig:
         "test/sqllogictest/transform/*.slt",
         "test/sqllogictest/transform/fold_vs_dataflow/*.slt",
         "test/sqllogictest/transform/notice/*.slt",
+        "test/sqllogictest/lir-corpus/*.slt",
         "test/sqllogictest/special/*",
     }
     tests_without_views_and_replica = {
@@ -1088,6 +1093,8 @@ def compileSlowSltConfig() -> SltRunConfig:
         "test/sqllogictest/replacement-materialized-views.slt",
     }
     tests_no_auto_index_selects = {
+        # Indexed-view wrappers change the plan features that admission checks.
+        "test/sqllogictest/query_policy.slt",
         # Selects from temporary objects, which cannot be wrapped in the
         # persistent indexed views that --auto-index-selects creates.
         "test/sqllogictest/rename.slt",

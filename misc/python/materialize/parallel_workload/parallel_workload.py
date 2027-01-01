@@ -28,6 +28,7 @@ from materialize.parallel_workload.action import (
     ApplyReplacementMaterializedViewAction,
     BackupRestoreAction,
     CancelAction,
+    CreateOrReplaceReplacementMaterializedViewAction,
     CreateReplacementMaterializedViewAction,
     DropClusterAction,
     DropDatabaseAction,
@@ -447,7 +448,7 @@ def run(
         # Workers are daemon threads, so a wedged one cannot keep the process
         # alive and has to be caught here or it silently costs the run its
         # remaining workload. A worker waiting on the server is a server-side
-        # hang (DB-118) and is tolerated, as is one still in its connect retry
+        # hang (SQL-1023) and is tolerated, as is one still in its connect retry
         # loop (exe is None), which can only be hanging inside a connect call
         # to the server. One that never waits on the server is stuck in the
         # workload's own code, e.g. deadlocked on two object locks taken in
@@ -680,7 +681,6 @@ def print_stats(
         "must be owner of",
         "permission denied for",
         "still depended upon by",
-        "another session modified the catalog while this DDL transaction was open",
         "because it already has a replacement",
         "is sealed and thus cannot be replaced",
         "unknown cluster 'dont_exist'",
@@ -748,11 +748,12 @@ def print_stats(
         # so CREATE REPLACEMENT fails with a tolerated "does not exist"/"unknown
         # schema", and a churny rename seed can legitimately never land a clean
         # attempt. With no replacement ever created,
-        # ApplyReplacementMaterializedViewAction then has nothing to apply
-        # either. Both succeed in the other scenarios, so they stay checked
-        # there.
+        # ApplyReplacementMaterializedViewAction then has nothing to apply and
+        # CreateOrReplaceReplacementMaterializedViewAction nothing to replace.
+        # All three succeed in the other scenarios, so they stay checked there.
         excluded.add(CreateReplacementMaterializedViewAction)
         excluded.add(ApplyReplacementMaterializedViewAction)
+        excluded.add(CreateOrReplaceReplacementMaterializedViewAction)
     never_succeeded = []
     for action_class in sorted(action_classes, key=lambda cls: cls.__name__):
         successes = num_successes[action_class]

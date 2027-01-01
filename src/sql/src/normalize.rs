@@ -21,9 +21,10 @@ use mz_repr::{ColumnName, GlobalId, RelationVersion};
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::visit_mut::{self, VisitMut};
 use mz_sql_parser::ast::{
-    CreateConnectionStatement, CreateIndexStatement, CreateMaterializedViewStatement,
-    CreateMetricSinkStatement, CreateSecretStatement, CreateSinkStatement, CreateSourceStatement,
-    CreateSubsourceStatement, CreateTableFromSourceStatement, CreateTableStatement,
+    CreateConnectionStatement, CreateContainerStatement, CreateDdirRuntimeStatement,
+    CreateIndexStatement, CreateMaterializedViewStatement, CreateMetricSinkStatement,
+    CreateSecretStatement, CreateSinkStatement, CreateSourceStatement, CreateSubsourceStatement,
+    CreateTableFromDdirRuntimeStatement, CreateTableFromSourceStatement, CreateTableStatement,
     CreateTypeStatement, CreateViewStatement, CreateWebhookSourceStatement, CteBlock, Function,
     FunctionArgs, Ident, IfExistsBehavior, MutRecBlock, Op, Query, Statement, TableFactor,
     TableFromSourceColumns, UnresolvedItemName, UnresolvedSchemaName, Value, Version,
@@ -390,6 +391,38 @@ pub fn create_statement(
                 *name = allocate_name(name)?;
             }
             *if_not_exists = false;
+        }
+
+        Statement::CreateDdirRuntime(CreateDdirRuntimeStatement {
+            name,
+            if_not_exists,
+            options: _,
+            inputs: _,
+            output_database: _,
+        }) => {
+            *name = allocate_name(name)?;
+            *if_not_exists = false;
+        }
+
+        Statement::CreateContainer(CreateContainerStatement {
+            name,
+            if_not_exists,
+            options: _,
+            image: _,
+            runtime: _,
+            ports: _,
+        }) => {
+            *name = allocate_name(name)?;
+            *if_not_exists = false;
+        }
+
+        Statement::CreateTableFromDdirRuntime(CreateTableFromDdirRuntimeStatement {
+            name,
+            columns: _,
+            runtime: _,
+            collection: _,
+        }) => {
+            *name = allocate_name(name)?;
         }
 
         Statement::CreateMetricSink(CreateMetricSinkStatement {

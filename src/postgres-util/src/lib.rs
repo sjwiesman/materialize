@@ -14,7 +14,8 @@ pub mod replication;
 #[cfg(feature = "replication")]
 pub use replication::{
     available_replication_slots, drop_replication_slots, fetch_max_lsn, get_is_in_recovery,
-    get_max_wal_senders, get_timeline_id, get_wal_level, validate_no_rls_policies,
+    get_max_wal_senders, get_replication_timeline_id, get_timeline_id, get_wal_level,
+    validate_no_rls_policies,
 };
 #[cfg(feature = "schemas")]
 pub mod desc;
@@ -27,7 +28,10 @@ pub use schemas::{get_schemas, publication_info};
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
 #[cfg(feature = "tunnel")]
-pub use tunnel::{Client, Config, DEFAULT_SNAPSHOT_STATEMENT_TIMEOUT, TunnelConfig};
+pub use tunnel::{
+    Client, Config, DEFAULT_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+    DEFAULT_SNAPSHOT_STATEMENT_TIMEOUT, TunnelConfig,
+};
 
 pub mod query;
 pub use mz_ore::sql;
@@ -47,6 +51,10 @@ pub enum PostgresError {
     #[cfg(feature = "tunnel")]
     #[error("error setting up ssh: {0}")]
     Ssh(#[source] anyhow::Error),
+    /// Error generating an AWS IAM authentication token.
+    #[cfg(feature = "tunnel")]
+    #[error(transparent)]
+    AwsToken(#[from] mz_aws_util::rds::RdsTokenError),
     /// Error doing io to setup an ssh connection.
     #[error("error communicating with ssh tunnel: {0}")]
     SshIo(std::io::Error),

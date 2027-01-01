@@ -327,7 +327,7 @@ pub(crate) fn validate_read_then_write_dependencies(
         let valid = match policy {
             DependencyPolicy::UserDml => match item_type {
                 typ @ (Func | View | MaterializedView) => id.is_user() || matches!(typ, Func),
-                Source | Secret | Connection => false,
+                Source | Secret | Connection | DdirRuntime | Container => false,
                 // Cannot select from sinks or indexes.
                 Sink | MetricSink | Index => unreachable!(),
                 Table => id.is_user() && is_writable_table,

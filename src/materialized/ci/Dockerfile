@@ -17,7 +17,7 @@ USER materialize
 
 RUN /usr/lib/postgresql/17/bin/initdb -D /mzdata/postgres -U root --auth-local=trust
 
-COPY materialized entrypoint.sh /usr/local/bin/
+COPY materialized ddir-host entrypoint.sh /usr/local/bin/
 
 USER root
 RUN ln -s /usr/local/bin/materialized /usr/local/bin/environmentd \

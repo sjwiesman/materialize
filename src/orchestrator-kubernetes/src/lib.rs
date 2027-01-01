@@ -24,13 +24,14 @@ use futures::stream::{BoxStream, StreamExt};
 use k8s_openapi::DeepMerge;
 use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec, StatefulSetUpdateStrategy};
 use k8s_openapi::api::core::v1::{
-    Affinity, Capabilities, Container, ContainerPort, EnvVar, EnvVarSource, EphemeralVolumeSource,
-    NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector,
-    ObjectReference, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeClaimTemplate, Pod, PodAffinity, PodAffinityTerm, PodAntiAffinity,
-    PodSecurityContext, PodSpec, PodTemplateSpec, PreferredSchedulingTerm, ResourceRequirements,
-    SeccompProfile, Secret, SecurityContext, Service as K8sService, ServicePort, ServiceSpec,
-    Sysctl, Toleration, TopologySpreadConstraint, Volume, VolumeMount, VolumeResourceRequirements,
+    Affinity, Capabilities, ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource,
+    EnvVar, EnvVarSource, EphemeralVolumeSource, KeyToPath, NodeAffinity, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector, ObjectReference,
+    PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate, Pod,
+    PodAffinity, PodAffinityTerm, PodAntiAffinity, PodSecurityContext, PodSpec, PodTemplateSpec,
+    PreferredSchedulingTerm, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource,
+    SecurityContext, Service as K8sService, ServicePort, ServiceSpec, Sysctl, Toleration,
+    TopologySpreadConstraint, Volume, VolumeMount, VolumeResourceRequirements,
     WeightedPodAffinityTerm,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -45,6 +46,7 @@ use kube::error::Error as K8sError;
 use kube::runtime::{WatchStreamExt, watcher};
 use maplit::btreemap;
 use mz_cloud_resources::AwsExternalIdPrefix;
+use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleSource};
 use mz_cloud_resources::crd::vpc_endpoint::v1::VpcEndpoint;
 use mz_orchestrator::{
     DiskLimit, LabelSelectionLogic, LabelSelector as MzLabelSelector, NamespacedOrchestrator,
@@ -67,6 +69,9 @@ pub mod cloud_resource_controller;
 mod metrics;
 pub mod secrets;
 pub mod util;
+
+/// Marks the pods that run a user's image.
+pub const UNTRUSTED_LABEL: &str = "environmentd.materialize.cloud/untrusted";
 
 const FIELD_MANAGER: &str = "environmentd";
 const NODE_FAILURE_THRESHOLD_SECONDS: i64 = 30;
@@ -121,6 +126,65 @@ pub struct KubernetesOrchestratorConfig {
     pub collect_pod_metrics: bool,
     /// Whether to annotate pods for prometheus service discovery.
     pub enable_prometheus_scrape_annotations: bool,
+    /// Whether to run service pods in a Kubernetes user namespace by setting
+    /// `hostUsers: false`.
+    pub enable_user_namespaces: bool,
+    /// CA certificates that services trust in addition to the CAs in their
+    /// image.
+    pub additional_trust_bundle: Option<AdditionalTrustBundle>,
+}
+
+/// Where pods mount the certificates of an [`AdditionalTrustBundle`].
+pub const ADDITIONAL_TRUST_BUNDLE_DIR: &str = "/etc/materialize/additional-trust-bundle";
+
+/// The certificates' file name in [`ADDITIONAL_TRUST_BUNDLE_DIR`]. Pass the
+/// joined path to `--additional-trust-bundle`.
+pub const ADDITIONAL_TRUST_BUNDLE_FILE: &str = "ca.crt";
+
+/// The volume and mount that place the certificates of `bundle` in
+/// [`ADDITIONAL_TRUST_BUNDLE_DIR`].
+pub fn additional_trust_bundle_volume(
+    bundle: &AdditionalTrustBundle,
+) -> Result<(Volume, VolumeMount), anyhow::Error> {
+    const VOLUME_NAME: &str = "additional-trust-bundle";
+    // Project only the referenced key, so that pointing at a Secret that also
+    // holds a private key, as cert-manager's do, does not mount that key.
+    let items = |key: &str| {
+        Some(vec![KeyToPath {
+            key: key.to_owned(),
+            path: ADDITIONAL_TRUST_BUNDLE_FILE.to_owned(),
+            mode: None,
+        }])
+    };
+    let volume = match bundle.source()? {
+        TrustBundleSource::ConfigMap(key_ref) => Volume {
+            name: VOLUME_NAME.to_owned(),
+            config_map: Some(ConfigMapVolumeSource {
+                name: key_ref.name.clone(),
+                items: items(&key_ref.key),
+                default_mode: None,
+                optional: Some(false),
+            }),
+            ..Default::default()
+        },
+        TrustBundleSource::Secret(key_ref) => Volume {
+            name: VOLUME_NAME.to_owned(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some(key_ref.name.clone()),
+                items: items(&key_ref.key),
+                default_mode: None,
+                optional: Some(false),
+            }),
+            ..Default::default()
+        },
+    };
+    let mount = VolumeMount {
+        name: VOLUME_NAME.to_owned(),
+        mount_path: ADDITIONAL_TRUST_BUNDLE_DIR.to_owned(),
+        read_only: Some(true),
+        ..Default::default()
+    };
+    Ok((volume, mount))
 }
 
 impl KubernetesOrchestratorConfig {
@@ -572,6 +636,10 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         Ok(metrics)
     }
 
+    fn supports_untrusted(&self) -> bool {
+        true
+    }
+
     fn ensure_service(
         &self,
         id: &str,
@@ -592,7 +660,10 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             other_replicas_selector,
             replicas_selector,
             disk_limit,
+            swap_enabled,
             node_selector,
+            env: env_in,
+            untrusted,
         }: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error> {
         // This is extremely cheap to clone, so just look into the lock once.
@@ -627,6 +698,10 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
         labels.extend(standard_labels.clone());
 
         labels.insert(self.make_label_key("scale"), scale.to_string());
+        if untrusted {
+            // Network policies keep these pods away from the rest of the environment.
+            labels.insert(UNTRUSTED_LABEL.into(), "true".into());
+        }
 
         for port in &ports_in {
             labels.insert(
@@ -717,6 +792,9 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             listen_addrs: &listen_addrs,
             peer_addrs: &peer_addrs,
         });
+        if !swap_enabled && !untrusted {
+            args.push("--no-swap".into());
+        }
 
         // This constrains the orchestrator (for those orchestrators that support
         // anti-affinity, today just k8s) to never schedule pods for different replicas
@@ -952,12 +1030,16 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             affinity.merge_from(serde_json::from_str(service_affinity)?);
         }
 
-        let container_name = image
-            .rsplit_once('/')
-            .and_then(|(_, name_version)| name_version.rsplit_once(':'))
-            .context("`image` is not ORG/NAME:VERSION")?
-            .0
-            .to_string();
+        let container_name = if untrusted {
+            "container".to_string()
+        } else {
+            image
+                .rsplit_once('/')
+                .and_then(|(_, name_version)| name_version.rsplit_once(':'))
+                .context("`image` is not ORG/NAME:VERSION")?
+                .0
+                .to_string()
+        };
 
         let container_security_context = if scheduling_config.security_context_enabled {
             Some(SecurityContext {
@@ -1028,15 +1110,21 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             }]
         });
 
-        let env = if self.config.coverage {
-            Some(vec![EnvVar {
+        let mut env: Vec<_> = env_in
+            .into_iter()
+            .map(|(name, value)| EnvVar {
+                name,
+                value: Some(value),
+                ..Default::default()
+            })
+            .collect();
+        if self.config.coverage && !untrusted {
+            env.push(EnvVar {
                 name: "LLVM_PROFILE_FILE".to_string(),
                 value: Some(format!("/coverage/{}-%p-%9m%c.profraw", self.namespace)),
                 ..Default::default()
-            }])
-        } else {
-            None
-        };
+            });
+        }
 
         let mut volume_mounts = vec![];
 
@@ -1048,7 +1136,7 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
             })
         }
 
-        let volumes = match (disk, &self.config.ephemeral_volume_storage_class) {
+        let mut volumes = match (disk, &self.config.ephemeral_volume_storage_class) {
             (true, Some(ephemeral_volume_storage_class)) => {
                 volume_mounts.push(VolumeMount {
                     name: "scratch".to_string(),
@@ -1057,7 +1145,7 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                 });
                 args.push("--scratch-directory=/scratch".into());
 
-                Some(vec![Volume {
+                vec![Volume {
                     name: "scratch".to_string(),
                     ephemeral: Some(EphemeralVolumeSource {
                         volume_claim_template: Some(PersistentVolumeClaimTemplate {
@@ -1086,17 +1174,57 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                         ..Default::default()
                     }),
                     ..Default::default()
-                }])
+                }]
             }
             (true, None) => {
                 return Err(anyhow!(
                     "service requested disk but no ephemeral volume storage class was configured"
                 ));
             }
-            (false, _) => None,
+            (false, _) => vec![],
         };
 
-        if let Some(name_prefix) = &self.config.name_prefix {
+        // The init container image is supplied by the deployment and not
+        // audited for writes, so only the main container is read-only.
+        let mut main_container_security_context = container_security_context;
+        if let Some(ctx) = &mut main_container_security_context
+            && !untrusted
+        {
+            ctx.read_only_root_filesystem = Some(true);
+            // `/tmp` holds SSH tunnel keys, heap profile dumps and, through
+            // `XDG_STATE_HOME`, the SSH control sockets openssh would otherwise
+            // put under `$HOME`.
+            env.push(EnvVar {
+                name: "XDG_STATE_HOME".to_string(),
+                value: Some("/tmp".to_string()),
+                ..Default::default()
+            });
+            volume_mounts.push(VolumeMount {
+                name: "tmp".to_string(),
+                mount_path: "/tmp".to_string(),
+                ..Default::default()
+            });
+            volumes.push(Volume {
+                name: "tmp".to_string(),
+                empty_dir: Some(EmptyDirVolumeSource::default()),
+                ..Default::default()
+            });
+        }
+
+        if let Some(bundle) = &self.config.additional_trust_bundle
+            && !untrusted
+        {
+            let (volume, volume_mount) = additional_trust_bundle_volume(bundle)?;
+            volumes.push(volume);
+            volume_mounts.push(volume_mount);
+            args.push(format!(
+                "--additional-trust-bundle={ADDITIONAL_TRUST_BUNDLE_DIR}/{ADDITIONAL_TRUST_BUNDLE_FILE}"
+            ));
+        }
+
+        if let Some(name_prefix) = &self.config.name_prefix
+            && !untrusted
+        {
             args.push(format!("--secrets-reader-name-prefix={}", name_prefix));
         }
 
@@ -1190,7 +1318,8 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                 containers: vec![Container {
                     name: container_name,
                     image: Some(image),
-                    args: Some(args),
+                    // An empty list would replace the image's default arguments.
+                    args: (!untrusted || !args.is_empty()).then_some(args),
                     image_pull_policy: Some(self.config.image_pull_policy.to_string()),
                     ports: Some(
                         ports_in
@@ -1202,7 +1331,7 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                             })
                             .collect(),
                     ),
-                    security_context: container_security_context.clone(),
+                    security_context: main_container_security_context,
                     resources: Some(ResourceRequirements {
                         claims: None,
                         limits: Some(limits),
@@ -1213,15 +1342,22 @@ impl NamespacedOrchestrator for NamespacedKubernetesOrchestrator {
                     } else {
                         None
                     },
-                    env,
+                    env: (!env.is_empty()).then_some(env),
                     ..Default::default()
                 }],
-                volumes,
+                volumes: (!volumes.is_empty()).then_some(volumes),
                 security_context,
+                // `None` rather than `Some(true)` when disabled, so the pod
+                // template hash is unchanged from before user namespace support.
+                host_users: self.config.enable_user_namespaces.then_some(false),
                 node_selector: Some(node_selector),
                 scheduler_name: self.config.scheduler_name.clone(),
                 priority_class_name: self.config.priority_class_name.clone(),
-                service_account: self.config.service_account.clone(),
+                // The account can read secrets and may have access to cloud resources.
+                service_account: (!untrusted)
+                    .then(|| self.config.service_account.clone())
+                    .flatten(),
+                automount_service_account_token: untrusted.then_some(false),
                 affinity: Some(affinity),
                 topology_spread_constraints: topology_spread,
                 tolerations,
@@ -1883,6 +2019,49 @@ mod tests {
         assert_eq!(topology_spread_min_domains(false, true, Some(3)), None);
         // suppressed when both
         assert_eq!(topology_spread_min_domains(true, true, Some(3)), None);
+    }
+
+    #[mz_ore::test]
+    fn additional_trust_bundle_volume_projects_only_the_referenced_key() {
+        use mz_cloud_resources::crd::materialize::TrustBundleKeyRef;
+
+        let key_ref = TrustBundleKeyRef {
+            name: "private-ca".to_owned(),
+            key: "ca.crt".to_owned(),
+        };
+        let items = Some(vec![KeyToPath {
+            key: "ca.crt".to_owned(),
+            path: "ca.crt".to_owned(),
+            mode: None,
+        }]);
+
+        let (volume, mount) = additional_trust_bundle_volume(&AdditionalTrustBundle {
+            config_map_key_ref: None,
+            secret_key_ref: Some(key_ref.clone()),
+        })
+        .unwrap();
+        let secret = volume.secret.expect("secret volume");
+        assert_eq!(secret.secret_name.as_deref(), Some("private-ca"));
+        assert_eq!(secret.items, items);
+        assert_eq!(mount.mount_path, ADDITIONAL_TRUST_BUNDLE_DIR);
+        assert_eq!(mount.name, volume.name);
+
+        let (volume, _) = additional_trust_bundle_volume(&AdditionalTrustBundle {
+            config_map_key_ref: Some(key_ref),
+            secret_key_ref: None,
+        })
+        .unwrap();
+        let config_map = volume.config_map.expect("config map volume");
+        assert_eq!(config_map.name, "private-ca");
+        assert_eq!(config_map.items, items);
+
+        assert!(
+            additional_trust_bundle_volume(&AdditionalTrustBundle {
+                config_map_key_ref: None,
+                secret_key_ref: None,
+            })
+            .is_err()
+        );
     }
 
     #[mz_ore::test]

@@ -141,6 +141,7 @@ func_name! {
     <E> CastList1ToList2<E> => "cast_list1_to_list2",
     <E> CastListToJsonb<E> => "cast_list_to_jsonb",
     <E> CastRecord1ToRecord2<E> => "cast_record1_to_record2",
+    <E> CastRecordToJsonb<E> => "cast_record_to_jsonb",
     <E> CastStringToArray<E> => "cast_string_to_array",
     <E> CastStringToList<E> => "cast_string_to_list",
     <E> CastStringToMap<E> => "cast_string_to_map",
@@ -2753,7 +2754,8 @@ fn array_create_scalar<'a>(
     Ok(datum.unwrap_array())
 }
 
-fn stringify_datum<'a, B>(
+/// Writes a non-null datum in the text format of its type.
+pub fn stringify_datum<'a, B>(
     buf: &mut B,
     d: Datum<'a>,
     ty: &SqlScalarType,

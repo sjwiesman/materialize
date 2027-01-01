@@ -40,10 +40,10 @@ columnar.workspace = true
 columnation.workspace = true
 chrono.workspace = true
 compact_bytes.workspace = true
+const-hex.workspace = true
 dec = { workspace = true, features = ["serde"] }
 differential-dataflow.workspace = true
 enum-kinds.workspace = true
-hex.workspace = true
 itertools.workspace = true
 mz-ore = { path = "../ore", features = [
     "bytes",
@@ -65,7 +65,6 @@ postgres-protocol.workspace = true
 prost.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
-ryu.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }
@@ -80,15 +79,16 @@ proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+zmij.workspace = true
 
 # for the tracing feature
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 bincode.workspace = true
-criterion.workspace = true
 insta.workspace = true
 mz-alloc-default = { path = "../alloc-default" }
+mz-bench-util = { path = "../bench-util" }
 mz-persist = { path = "../persist" }
 mz-repr = { path = ".", features = ["proptest"] }
 proptest.workspace = true

@@ -32,6 +32,7 @@ use mz_ore::str::StrExt;
 use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem, PrivilegeMap};
 use mz_repr::explain::ExprHumanizer;
 use mz_repr::network_policy_id::NetworkPolicyId;
+use mz_repr::query_policy_id::QueryPolicyId;
 use mz_repr::role_id::RoleId;
 use mz_repr::{
     CatalogItemId, ColumnName, GlobalId, RelationDesc, RelationVersion, RelationVersionSelector,
@@ -178,6 +179,13 @@ pub trait SessionCatalog: fmt::Debug + ExprHumanizer + Send + Sync + ConnectionR
         &self,
         network_policy_name: &str,
     ) -> Result<&dyn CatalogNetworkPolicy, CatalogError>;
+
+    /// Resolves a query policy by its environment-wide name.
+    fn resolve_query_policy(&self, name: &str) -> Result<&dyn CatalogQueryPolicy, CatalogError>;
+    /// Gets a query policy by ID. Panics if the policy does not exist.
+    fn get_query_policy(&self, id: &QueryPolicyId) -> &dyn CatalogQueryPolicy;
+    /// Returns all query policies in this catalog snapshot.
+    fn get_query_policies(&self) -> Vec<&dyn CatalogQueryPolicy>;
 
     /// Gets a role by its ID.
     fn try_get_role(&self, id: &RoleId) -> Option<&dyn CatalogRole>;
@@ -734,6 +742,22 @@ pub trait CatalogRole {
     fn vars(&self) -> &BTreeMap<String, OwnedVarInput>;
 }
 
+/// A query policy in the environment-wide namespace.
+pub trait CatalogQueryPolicy {
+    /// Returns the environment-wide policy name.
+    fn name(&self) -> &str;
+    /// Returns the policy's stable ID.
+    fn id(&self) -> QueryPolicyId;
+    /// Returns the role that owns this policy.
+    fn owner_id(&self) -> RoleId;
+    /// Returns the policy's access privileges.
+    fn privileges(&self) -> &PrivilegeMap;
+    /// Returns whether matching rules warn or reject queries.
+    fn mode(&self) -> crate::plan::QueryPolicyMode;
+    /// Returns the rules evaluated for queries subject to this policy.
+    fn rules(&self) -> &[crate::plan::QueryPolicyRule];
+}
+
 /// A network policy in a [`SessionCatalog`].
 pub trait CatalogNetworkPolicy {
     /// Returns a fully-specified name of the NetworkPolicy.
@@ -892,6 +916,9 @@ pub trait CatalogItem {
     /// If this catalog item is a source, it return the IDs of its progress collection.
     fn progress_id(&self) -> Option<CatalogItemId>;
 
+    /// The DDIR runtime that writes this item. The two can only be dropped together.
+    fn ddir_runtime_id(&self) -> Option<CatalogItemId>;
+
     /// Returns the index details associated with the catalog item, if the
     /// catalog item is an index.
     fn index_details(&self) -> Option<(&[MirScalarExpr], GlobalId)>;
@@ -973,6 +1000,10 @@ pub enum CatalogItemType {
     Connection,
     /// A metric sink.
     MetricSink,
+    /// A DDIR runtime.
+    DdirRuntime,
+    /// A container.
+    Container,
 }
 
 impl CatalogItemType {
@@ -1007,6 +1038,8 @@ impl CatalogItemType {
             CatalogItemType::Secret => false,
             CatalogItemType::Connection => false,
             CatalogItemType::MetricSink => false,
+            CatalogItemType::DdirRuntime => false,
+            CatalogItemType::Container => false,
         }
     }
 }
@@ -1025,6 +1058,8 @@ impl fmt::Display for CatalogItemType {
             CatalogItemType::Secret => f.write_str("secret"),
             CatalogItemType::Connection => f.write_str("connection"),
             CatalogItemType::MetricSink => f.write_str("metric sink"),
+            CatalogItemType::DdirRuntime => f.write_str("DDIR runtime"),
+            CatalogItemType::Container => f.write_str("container"),
         }
     }
 }
@@ -1043,6 +1078,8 @@ impl From<CatalogItemType> for ObjectType {
             CatalogItemType::Secret => ObjectType::Secret,
             CatalogItemType::Connection => ObjectType::Connection,
             CatalogItemType::MetricSink => ObjectType::MetricSink,
+            CatalogItemType::DdirRuntime => ObjectType::DdirRuntime,
+            CatalogItemType::Container => ObjectType::Container,
         }
     }
 }
@@ -1061,6 +1098,8 @@ impl From<CatalogItemType> for mz_audit_log::ObjectType {
             CatalogItemType::Secret => mz_audit_log::ObjectType::Secret,
             CatalogItemType::Connection => mz_audit_log::ObjectType::Connection,
             CatalogItemType::MetricSink => mz_audit_log::ObjectType::MetricSink,
+            CatalogItemType::DdirRuntime => mz_audit_log::ObjectType::DdirRuntime,
+            CatalogItemType::Container => mz_audit_log::ObjectType::Container,
         }
     }
 }
@@ -1421,6 +1460,12 @@ pub enum CatalogError {
     RoleAlreadyExists(String),
     /// Network Policy already exists.
     NetworkPolicyAlreadyExists(String),
+    /// A query policy with this name already exists.
+    QueryPolicyAlreadyExists(String),
+    /// The named or identified query policy does not exist.
+    UnknownQueryPolicy(String),
+    /// A query policy cannot be removed while attached to a cluster.
+    QueryPolicyInUse(String),
     /// Unknown cluster.
     UnknownCluster(String),
     /// Unexpected builtin cluster.
@@ -1494,6 +1539,13 @@ impl fmt::Display for CatalogError {
             Self::RoleAlreadyExists(name) => write!(f, "role '{name}' already exists"),
             Self::NetworkPolicyAlreadyExists(name) => {
                 write!(f, "network policy '{name}' already exists")
+            }
+            Self::QueryPolicyAlreadyExists(name) => {
+                write!(f, "query policy '{name}' already exists")
+            }
+            Self::UnknownQueryPolicy(name) => write!(f, "unknown query policy '{name}'"),
+            Self::QueryPolicyInUse(name) => {
+                write!(f, "query policy '{name}' is attached to a cluster")
             }
             Self::UnknownCluster(name) => write!(f, "unknown cluster '{}'", name),
             Self::UnknownNetworkPolicy(name) => write!(f, "unknown network policy '{}'", name),
@@ -1581,6 +1633,8 @@ pub enum ObjectType {
     Source,
     Sink,
     MetricSink,
+    DdirRuntime,
+    Container,
     Index,
     Type,
     Role,
@@ -1592,6 +1646,7 @@ pub enum ObjectType {
     Schema,
     Func,
     NetworkPolicy,
+    QueryPolicy,
 }
 
 impl ObjectType {
@@ -1604,6 +1659,8 @@ impl ObjectType {
             | ObjectType::Source => true,
             ObjectType::Sink
             | ObjectType::MetricSink
+            | ObjectType::DdirRuntime
+            | ObjectType::Container
             | ObjectType::Index
             | ObjectType::Type
             | ObjectType::Secret
@@ -1614,7 +1671,8 @@ impl ObjectType {
             | ObjectType::Cluster
             | ObjectType::ClusterReplica
             | ObjectType::Role
-            | ObjectType::NetworkPolicy => false,
+            | ObjectType::NetworkPolicy
+            | ObjectType::QueryPolicy => false,
         }
     }
 }
@@ -1629,6 +1687,8 @@ impl From<mz_sql_parser::ast::ObjectType> for ObjectType {
             mz_sql_parser::ast::ObjectType::Subsource => ObjectType::Source,
             mz_sql_parser::ast::ObjectType::Sink => ObjectType::Sink,
             mz_sql_parser::ast::ObjectType::MetricSink => ObjectType::MetricSink,
+            mz_sql_parser::ast::ObjectType::DdirRuntime => ObjectType::DdirRuntime,
+            mz_sql_parser::ast::ObjectType::Container => ObjectType::Container,
             mz_sql_parser::ast::ObjectType::Index => ObjectType::Index,
             mz_sql_parser::ast::ObjectType::Type => ObjectType::Type,
             mz_sql_parser::ast::ObjectType::Role => ObjectType::Role,
@@ -1640,6 +1700,7 @@ impl From<mz_sql_parser::ast::ObjectType> for ObjectType {
             mz_sql_parser::ast::ObjectType::Schema => ObjectType::Schema,
             mz_sql_parser::ast::ObjectType::Func => ObjectType::Func,
             mz_sql_parser::ast::ObjectType::NetworkPolicy => ObjectType::NetworkPolicy,
+            mz_sql_parser::ast::ObjectType::QueryPolicy => ObjectType::QueryPolicy,
         }
     }
 }
@@ -1653,6 +1714,8 @@ impl From<CommentObjectId> for ObjectType {
             CommentObjectId::Source(_) => ObjectType::Source,
             CommentObjectId::Sink(_) => ObjectType::Sink,
             CommentObjectId::MetricSink(_) => ObjectType::MetricSink,
+            CommentObjectId::DdirRuntime(_) => ObjectType::DdirRuntime,
+            CommentObjectId::Container(_) => ObjectType::Container,
             CommentObjectId::Index(_) => ObjectType::Index,
             CommentObjectId::Func(_) => ObjectType::Func,
             CommentObjectId::Connection(_) => ObjectType::Connection,
@@ -1664,6 +1727,7 @@ impl From<CommentObjectId> for ObjectType {
             CommentObjectId::Cluster(_) => ObjectType::Cluster,
             CommentObjectId::ClusterReplica(_) => ObjectType::ClusterReplica,
             CommentObjectId::NetworkPolicy(_) => ObjectType::NetworkPolicy,
+            CommentObjectId::QueryPolicy(_) => ObjectType::QueryPolicy,
         }
     }
 }
@@ -1677,6 +1741,8 @@ impl Display for ObjectType {
             ObjectType::Source => "SOURCE",
             ObjectType::Sink => "SINK",
             ObjectType::MetricSink => "METRIC SINK",
+            ObjectType::DdirRuntime => "DDIR RUNTIME",
+            ObjectType::Container => "CONTAINER",
             ObjectType::Index => "INDEX",
             ObjectType::Type => "TYPE",
             ObjectType::Role => "ROLE",
@@ -1688,6 +1754,7 @@ impl Display for ObjectType {
             ObjectType::Schema => "SCHEMA",
             ObjectType::Func => "FUNCTION",
             ObjectType::NetworkPolicy => "NETWORK POLICY",
+            ObjectType::QueryPolicy => "QUERY POLICY",
         })
     }
 }
@@ -1771,6 +1838,7 @@ impl ErrorMessageObjectDescription {
                 .get_network_policy(network_policy_id)
                 .name()
                 .to_string(),
+            ObjectId::QueryPolicy(id) => catalog.get_query_policy(id).name().to_string(),
         };
         ErrorMessageObjectDescription::Object {
             object_type: catalog.get_object_type(object_id),

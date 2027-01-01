@@ -33,8 +33,8 @@ import {
 import ClustersListPage from "./ClustersList";
 import { clusterQueryKeys, ReplicaHydrationCounts } from "./queries";
 
-// The per-replica table is a UI preview: its flag must be on AND the user
-// opted in (seeded into localStorage below). The global useFlags mock in
+// The per-replica table is a UI preview: its flag must be on and the user
+// not opted out (seeded into localStorage below). The global useFlags mock in
 // vitest.setup.ts returns no flags at all, so without this override the list
 // renders the one-row-per-cluster table and none of these tests reach the code.
 vi.mock("~/hooks/useFlags", () => ({
@@ -65,6 +65,8 @@ vi.mock("~/api/materialize/cluster/useLatestOfflineReplica", async () => {
 beforeEach(() => {
   offlineReplicas.clear();
   replicaHydration.clear();
+  utilizationQueryState.hasData = true;
+  utilizationQueryState.isError = false;
   localStorage.setItem(
     uiPreviewOptInStorageKey("clusterListUsageMetrics"),
     "true",
@@ -78,13 +80,25 @@ beforeEach(() => {
 // here and the table reads it back through the mocked hook.
 const replicaUtilization = new Map<string, ReplicaUtilization>();
 const replicaHydration = new Map<string, ReplicaHydrationCounts>();
+/** What the utilization query reports beyond its readings. */
+const utilizationQueryState = { hasData: true, isError: false };
+
+/** Role names by id. A cluster owned by any other id has no known owner. */
+const OWNER_NAMES = new Map([
+  ["u1", "ana"],
+  ["u2", "ben"],
+]);
+const ownerName = (ownerId: string) => OWNER_NAMES.get(ownerId);
 
 vi.mock("./queries", async () => {
   const actual = await vi.importActual("./queries");
   return {
     ...actual,
-    useOwners: () => ({ isOwner: () => true }),
-    useReplicaUtilization: () => ({ data: replicaUtilization }),
+    useOwners: () => ({ isOwner: () => true, ownerName }),
+    useReplicaUtilization: () => ({
+      data: utilizationQueryState.hasData ? replicaUtilization : undefined,
+      isError: utilizationQueryState.isError,
+    }),
     useReplicaHydration: () => ({ data: replicaHydration }),
   };
 });
@@ -108,6 +122,7 @@ const buildReplica = ({
   memoryPercent = 0.4,
   diskPercent = 0.25,
   heapPercent = 0.45,
+  swapPercent,
   hydration = { hydratedObjects: 4, totalObjects: 4 },
   ...overrides
 }: Partial<Replica> &
@@ -137,6 +152,7 @@ const buildReplica = ({
     memoryPercent,
     diskPercent,
     heapPercent,
+    swapPercent,
   });
   if (hydration) {
     replicaHydration.set(replica.id, hydration);
@@ -173,6 +189,7 @@ const buildCluster = ({
   size: "50cc",
   disk: true,
   managed: true,
+  replicationFactor: 1,
   ownerId: "u1",
   replicas: replicas ?? [buildReplica(), secondReplica()],
   latestStatusUpdate: STATUS_UPDATED_AT,
@@ -246,13 +263,14 @@ const COLUMN = {
   cluster: 0,
   replica: 1,
   size: 2,
-  cpu: 3,
-  memory: 4,
-  disk: 5,
-  heap: 6,
-  hydration: 7,
-  lastStatusChange: 8,
-  actions: 9,
+  owner: 3,
+  cpu: 4,
+  memory: 5,
+  disk: 6,
+  heap: 7,
+  hydration: 8,
+  lastStatusChange: 9,
+  actions: 10,
 } as const;
 
 // `queryAllByRole`, not `getAllByRole`: when the search or a filter excludes
@@ -300,6 +318,7 @@ const rowOrderAfter = async (
  */
 const FILTER_COLUMN_IDS: Record<string, string> = {
   Replica: "replica",
+  Owner: "owner",
   CPU: "cpuPercent",
   Memory: "memoryPercent",
   Disk: "diskPercent",
@@ -411,9 +430,10 @@ const chipLabels = () =>
     .map((button) => button.getAttribute("aria-label")?.replace("Remove ", ""));
 
 describe("ClustersList preview gating", () => {
-  it("renders the classic table when the flag is on but the user hasn't opted in", async () => {
-    localStorage.removeItem(
+  it("renders the classic table when the flag is on but the user has opted out", async () => {
+    localStorage.setItem(
       uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
     );
     await renderClustersList([buildCluster()]);
 
@@ -446,8 +466,9 @@ describe("ClustersList cluster sizes for the alter menu", () => {
 
   it("shows the classic table's rows while the sizes load", async () => {
     holdClusterSizes();
-    localStorage.removeItem(
+    localStorage.setItem(
       uiPreviewOptInStorageKey("clusterListUsageMetrics"),
+      "false",
     );
     await renderClustersList([buildCluster()]);
 
@@ -502,6 +523,7 @@ describe("ClustersList replica rows", () => {
       "compute",
       "r1",
       "50cc",
+      "ana",
       "12.5%",
       "40.0%",
       "25.0%",
@@ -625,6 +647,25 @@ describe("ClustersList replica rows", () => {
 
       expect(cellsForRow("r1")[column]).toBe("-");
     });
+  });
+
+  it("shows swap in the Disk column only for a size that allocates no disk", async () => {
+    await renderClustersList([
+      buildCluster({
+        replicas: [
+          buildReplica({ diskPercent: null, swapPercent: 0.3 }),
+          buildReplica({
+            id: "u11",
+            name: "r2",
+            diskPercent: 0.25,
+            swapPercent: 0.1,
+          }),
+        ],
+      }),
+    ]);
+
+    expect(cellsForRow("r1")[COLUMN.disk]).toBe("30.0%");
+    expect(cellsForRow("r2")[COLUMN.disk]).toBe("25.0%");
   });
 
   it("renders a dash when the replica has no size", async () => {
@@ -1170,19 +1211,8 @@ describe("ClustersList keyboard navigation", () => {
     const user = userEvent.setup();
     await renderClustersList([singleReplicaCluster()]);
 
-    // The header's preview pill (showing the way back, since these tests opt
-    // in) and its collapse button, the system-objects switch, and the table's
-    // toolbar precede the rows in document order.
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: /Switch to classic UI/ }),
-    ).toHaveFocus();
-
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: "Collapse preview" }),
-    ).toHaveFocus();
-
+    // The system-objects switch and the table's toolbar precede the rows in
+    // document order.
     await user.tab();
     expect(screen.getByLabelText("Show system clusters")).toHaveFocus();
 
@@ -1199,6 +1229,7 @@ describe("ClustersList keyboard navigation", () => {
     // One control per filterable column, in the order the table shows them.
     for (const label of [
       "Replica",
+      "Owner",
       "CPU",
       "Memory",
       "Disk",
@@ -1528,6 +1559,20 @@ describe("ClustersList CPU filter", () => {
     expect(screen.getByLabelText("CPU threshold percentage")).toHaveValue("");
   });
 
+  it("moves focus to the threshold input when Clear disables itself", async () => {
+    const user = userEvent.setup();
+    await renderClustersList(twoClusters());
+
+    await openCpuFilter(user);
+    await user.type(screen.getByLabelText("CPU threshold percentage"), "50");
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+
+    // Chrome and Firefox move focus off a disabled button to the body, which
+    // closes the popover. jsdom 29 does not, so assert where focus went.
+    expect(screen.getByRole("button", { name: "Clear" })).toBeDisabled();
+    expect(screen.getByLabelText("CPU threshold percentage")).toHaveFocus();
+  });
+
   it("treats applying an empty threshold as no filter", async () => {
     const user = userEvent.setup();
     await renderClustersList(twoClusters());
@@ -1556,6 +1601,67 @@ describe("ClustersList CPU filter", () => {
 
     // Both constraints hold: only compute's busy replica clears each.
     expect(rowOrder()).toEqual(["busy"]);
+  });
+});
+
+describe("ClustersList when the utilization query has no readings", () => {
+  const METRICS_WARNING = /couldn't load the latest replica metrics/;
+
+  /** `renderClustersList` waits for the table, which these states replace. */
+  const renderFilteredByCpu = (clusters: Cluster[]) => {
+    getStore().set(allClusters, mockSubscribeState({ data: clusters }));
+    return renderComponent(
+      <RenderWithPathname>
+        <ClustersListPage />
+      </RenderWithPathname>,
+      { initialRouterEntries: ["/?cpu=80"] },
+    );
+  };
+
+  it("lists every replica and warns when the query fails", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    utilizationQueryState.isError = true;
+    await renderClustersList(clusters);
+
+    expect(rowOrder()).toEqual(["r1", "r2"]);
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
+  });
+
+  it("does not claim no replica matches a bookmarked CPU filter when the query fails", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    utilizationQueryState.isError = true;
+    await renderFilteredByCpu(clusters);
+
+    expect(
+      await screen.findByText("Replica metrics are unavailable"),
+    ).toBeVisible();
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
+    expect(
+      screen.queryByText("No replicas match the current search and filters"),
+    ).not.toBeInTheDocument();
+    expect(chipLabels()).toContain("CPU ≥ 80%");
+  });
+
+  it("waits for the readings a bookmarked CPU filter needs", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.hasData = false;
+    await renderFilteredByCpu(clusters);
+
+    expect(await screen.findByTestId("loading-spinner")).toBeVisible();
+    expect(
+      screen.queryByText("No replicas match the current search and filters"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns that readings kept from before a failed refresh may be out of date", async () => {
+    const clusters = [buildCluster()];
+    utilizationQueryState.isError = true;
+    await renderClustersList(clusters);
+
+    expect(rowOrder()).toEqual(["r1", "r2"]);
+    expect(screen.getByText(METRICS_WARNING)).toBeVisible();
   });
 });
 
@@ -2636,5 +2742,150 @@ describe("ClustersList hydration", () => {
         );
       }
     });
+  });
+});
+
+describe("ClustersList owner column", () => {
+  /** Two clusters owned by known roles, and one whose owner isn't known. */
+  const ownedClusters = () => [
+    buildCluster({
+      id: "u1",
+      name: "alpha",
+      ownerId: "u2",
+      replicas: [buildReplica({ id: "u10", name: "a-1" })],
+    }),
+    buildCluster({
+      id: "u2",
+      name: "bravo",
+      ownerId: "u1",
+      replicas: [
+        buildReplica({ id: "u20", name: "b-1" }),
+        buildReplica({ id: "u21", name: "b-2" }),
+      ],
+    }),
+    buildCluster({
+      id: "u3",
+      name: "charlie",
+      ownerId: "u404",
+      replicas: [buildReplica({ id: "u30", name: "c-1" })],
+    }),
+  ];
+
+  const knownOwnerClusters = () => ownedClusters().slice(0, 2);
+
+  /** Toggles each of `owners` in the Owner panel, then closes it. */
+  const toggleOwners = async (
+    user: ReturnType<typeof userEvent.setup>,
+    ...owners: string[]
+  ) => {
+    await user.click(filterTrigger("Owner"));
+    for (const owner of owners) {
+      await user.click(await screen.findByRole("checkbox", { name: owner }));
+    }
+    const trigger = queryFilterTrigger("Owner");
+    if (trigger) await user.click(trigger);
+  };
+
+  it("names each cluster's owner on its replicas' rows, and dashes an unknown one", async () => {
+    await renderClustersList(ownedClusters());
+
+    expect(screen.getByTitle("ben")).toHaveTextContent("ben");
+    expect(rowOrder()).toEqual(["a-1", "b-1", "b-2", "c-1"]);
+    expect(columnOrder(COLUMN.owner)).toEqual(["ben", "ana", "ana", "-"]);
+  });
+
+  it("sorts by owner, with unknown owners after the known ones", async () => {
+    const user = userEvent.setup();
+    await renderClustersList(ownedClusters());
+    const header = screen.getByRole("columnheader", { name: /Owner/ });
+
+    await user.click(within(header).getByText("Owner"));
+    expect(columnOrder(COLUMN.owner)).toEqual(["ana", "ana", "ben", "-"]);
+
+    await user.click(within(header).getByText("Owner"));
+    expect(columnOrder(COLUMN.owner)).toEqual(["-", "ben", "ana", "ana"]);
+  });
+
+  it("offers the roles that own a listed cluster, and keeps only the selected one's clusters", async () => {
+    const user = userEvent.setup();
+    await renderClustersList(knownOwnerClusters());
+
+    await user.click(filterTrigger("Owner"));
+    await user.click(await screen.findByRole("checkbox", { name: "ana" }));
+    expect(screen.getByRole("checkbox", { name: "ben" })).toBeVisible();
+    await user.click(filterTrigger("Owner"));
+
+    expect(rowOrder()).toEqual(["b-1", "b-2"]);
+    expect(chipLabels()).toEqual(["Replicas ≥ 1", "Owner: ana"]);
+  });
+
+  it("shows every cluster again once the owner's chip is removed", async () => {
+    const user = userEvent.setup();
+    await renderClustersList(knownOwnerClusters());
+    await toggleOwners(user, "ben");
+    expect(rowOrder()).toEqual(["a-1"]);
+
+    await user.click(screen.getByRole("button", { name: "Remove Owner: ben" }));
+
+    expect(rowOrder()).toEqual(["a-1", "b-1", "b-2"]);
+  });
+
+  it("finds a cluster by its owner's name in the search", async () => {
+    await renderAt(knownOwnerClusters(), "/?q=ben");
+
+    expect(rowOrder()).toEqual(["a-1"]);
+  });
+
+  it("writes the selection to the URL by role id, one parameter per role", async () => {
+    const user = userEvent.setup();
+    await renderAt(knownOwnerClusters());
+
+    await toggleOwners(user, "ana", "ben");
+
+    await waitFor(() =>
+      expect(currentSearch().getAll("owner[]")).toEqual(["u1", "u2"]),
+    );
+  });
+
+  it("restores a bookmarked selection, in the rows and in the panel", async () => {
+    const user = userEvent.setup();
+    await renderAt(knownOwnerClusters(), "/?owner[]=u2");
+
+    expect(rowOrder()).toEqual(["a-1"]);
+    expect(chipLabels()).toEqual(["Replicas ≥ 1", "Owner: ben"]);
+    await user.click(filterTrigger("Owner"));
+    expect(await screen.findByRole("checkbox", { name: "ben" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "ana" })).not.toBeChecked();
+  });
+
+  it("leaves out a cluster whose owner's name isn't known when another role is selected", async () => {
+    await renderAt(ownedClusters(), "/?owner[]=u2");
+
+    expect(rowOrder()).toEqual(["a-1"]);
+  });
+
+  it("finds a known owner in the search when the first cluster's owner isn't known", async () => {
+    // The list sorts clusters by name, so this one's row comes first.
+    const unknownFirst = buildCluster({
+      id: "u4",
+      name: "aardvark",
+      ownerId: "u404",
+      replicas: [buildReplica({ id: "u40", name: "z-1" })],
+    });
+    await renderAt([...knownOwnerClusters(), unknownFirst], "/?q=ben");
+
+    expect(rowOrder()).toEqual(["a-1"]);
+  });
+
+  it("leaves a chip to remove a bookmarked role that owns nothing", async () => {
+    const user = userEvent.setup();
+    await renderAt(knownOwnerClusters(), "/?owner[]=u999");
+
+    expect(screen.getByText(NO_MATCHES_MESSAGE)).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Remove Owner: u999" }),
+    );
+
+    expect(rowOrder()).toEqual(["a-1", "b-1", "b-2"]);
   });
 });

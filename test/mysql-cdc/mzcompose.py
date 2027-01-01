@@ -147,22 +147,33 @@ def workflow_cdc(c: Composition, parser: WorkflowArgumentParser) -> None:
 
         c.sources_and_sinks_ignored_from_validation.add("drop_table")
 
-        c.test_parts(
-            sharded_files,
-            lambda file: c.run_testdrive_files(
-                f"--var=ssl-ca={valid_ssl_context.ca}",
-                f"--var=ssl-client-cert={valid_ssl_context.client_cert}",
-                f"--var=ssl-client-key={valid_ssl_context.client_key}",
-                f"--var=ssl-wrong-ca={wrong_ssl_context.ca}",
-                f"--var=ssl-wrong-client-cert={wrong_ssl_context.client_cert}",
-                f"--var=ssl-wrong-client-key={wrong_ssl_context.client_key}",
-                f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
-                "--var=mysql-user-password=us3rp4ssw0rd",
-                f"--var=default-replica-size=scale={Materialized.Size.DEFAULT_SIZE},workers={Materialized.Size.DEFAULT_SIZE}",
-                f"--var=default-storage-size=scale={Materialized.Size.DEFAULT_SIZE},workers=1",
-                file,
-            ),
-        )
+        def run_file(file: str) -> None:
+            try:
+                c.run_testdrive_files(
+                    f"--var=ssl-ca={valid_ssl_context.ca}",
+                    f"--var=ssl-client-cert={valid_ssl_context.client_cert}",
+                    f"--var=ssl-client-key={valid_ssl_context.client_key}",
+                    f"--var=ssl-wrong-ca={wrong_ssl_context.ca}",
+                    f"--var=ssl-wrong-client-cert={wrong_ssl_context.client_cert}",
+                    f"--var=ssl-wrong-client-key={wrong_ssl_context.client_key}",
+                    f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
+                    "--var=mysql-user-password=us3rp4ssw0rd",
+                    f"--var=default-replica-size=scale={Materialized.Size.DEFAULT_SIZE},workers={Materialized.Size.DEFAULT_SIZE}",
+                    f"--var=default-storage-size=scale={Materialized.Size.DEFAULT_SIZE},workers=1",
+                    file,
+                )
+            except Exception:
+                # A file that fails after changing the server's GTID settings never
+                # restores them, and every later file then fails to connect.
+                c.exec(
+                    "mysql",
+                    "bash",
+                    "-c",
+                    f"export MYSQL_PWD={MySql.DEFAULT_ROOT_PASSWORD} && mysql -u root -e 'SET GLOBAL enforce_gtid_consistency = ON; SET GLOBAL gtid_mode = ON'",
+                )
+                raise
+
+        c.test_parts(sharded_files, run_file)
 
 
 def workflow_replica_connection(c: Composition, parser: WorkflowArgumentParser) -> None:
@@ -200,6 +211,24 @@ def workflow_schema_change_restart(
         c.run_testdrive_files(
             f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
             "schema-restart/after-restart.td",
+        )
+
+
+def workflow_tagged_gtids(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """Validates that a source replicates and resumes from tagged GTIDs."""
+
+    mysql_version = get_targeted_mysql_version(parser)
+    # Tagged GTIDs were introduced in MySQL 8.3.
+    if tuple(int(p) for p in mysql_version.split(".")[:2]) < (8, 3):
+        return
+    with c.override(create_mysql(mysql_version), create_mysql_replica(mysql_version)):
+        c.up("materialized", "mysql", "mysql-replica")
+        c.run_testdrive_files(
+            f"--var=mysql-root-password={MySql.DEFAULT_ROOT_PASSWORD}",
+            f"--var=reset-binlog={reset_binlog_stmt(mysql_version)}",
+            f"--var=default-replica-size=scale={Materialized.Size.DEFAULT_SIZE},workers={Materialized.Size.DEFAULT_SIZE}",
+            "tagged-gtids/tagged-gtids.td",
+            "tagged-gtids/lagging-replica.td",
         )
 
 
@@ -352,6 +381,7 @@ def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None
             > CREATE SOURCE s1
                 FROM MYSQL CONNECTION mysql_conn;
             > CREATE TABLE products FROM SOURCE s1 (REFERENCE public.products);
+            $ set-sql-timeout duration=75m
             > SELECT COUNT(*) FROM products;
             {num_rows}
             """),

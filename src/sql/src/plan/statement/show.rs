@@ -465,6 +465,17 @@ pub fn show_objects<'a>(
             ensure_no_from(from)?;
             show_network_policies(scx, filter)
         }
+        ShowObjectType::QueryPolicy => {
+            ensure_no_from(from)?;
+            ShowSelect::new(
+                scx,
+                "SELECT name, mode, rules, comment FROM mz_internal.mz_show_query_policies"
+                    .to_string(),
+                filter,
+                None,
+                Some(&["name", "mode", "rules", "comment"]),
+            )
+        }
     }
 }
 
@@ -800,7 +811,9 @@ pub fn show_columns<'a>(
         | ty @ CatalogItemType::Secret
         | ty @ CatalogItemType::Type
         | ty @ CatalogItemType::Sink
-        | ty @ CatalogItemType::MetricSink => {
+        | ty @ CatalogItemType::MetricSink
+        | ty @ CatalogItemType::DdirRuntime
+        | ty @ CatalogItemType::Container => {
             sql_bail!("{full_name} is a {ty} and so does not have columns");
         }
     }

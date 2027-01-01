@@ -80,6 +80,13 @@ class TestRefreshIntervalConfig:
         with pytest.raises(RefreshIntervalConfigError):
             MaterializeRefreshIntervalConfig.parse({"every": 1})
 
+    @pytest.mark.parametrize("raw", ["every 1 day", 5, ["every"]])
+    def test_not_a_dict(self, raw):
+        with pytest.raises(RefreshIntervalConfigError) as exc_info:
+            MaterializeRefreshIntervalConfig.parse(raw)
+
+        assert "is not of type 'object'" in exc_info.value.msg
+
 
 class TestPartitionByConfig:
     @pytest.fixture
@@ -101,3 +108,28 @@ class TestPartitionByConfig:
     def test_invalid(self, adapter, raw):
         with pytest.raises(PartitionByConfigError):
             adapter.parse_partition_by(raw)
+
+
+def test_unsupported_column_constraint_is_skipped():
+    columns = {
+        "id": {
+            "name": "id",
+            "constraints": [{"type": "unique", "warn_unsupported": False}],
+        }
+    }
+    assert MaterializeAdapter.render_raw_columns_constraints(columns) == []
+
+
+def test_mixed_column_constraints_keep_not_null():
+    unique = {"type": "unique", "warn_unsupported": False}
+    columns = {
+        "id": {"name": "id", "constraints": [unique]},
+        "Order ID": {
+            "name": "Order ID",
+            "quote": True,
+            "constraints": [unique, {"type": "not_null"}],
+        },
+    }
+    assert MaterializeAdapter.render_raw_columns_constraints(columns) == [
+        'assert not null "Order ID"'
+    ]

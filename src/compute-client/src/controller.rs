@@ -89,7 +89,9 @@ mod sequential_hydration;
 
 pub mod error;
 pub mod instance_client;
+pub mod peek_lifecycle;
 pub use instance_client::InstanceClient;
+use peek_lifecycle::PeekLifecycle;
 
 pub(crate) type StorageCollections =
     Arc<dyn mz_storage_client::storage_collections::StorageCollections + Send + Sync>;
@@ -966,10 +968,14 @@ impl ComputeController {
         }
 
         // Validation: storage sink collections
+        // Resolve the sink metadata early to prevent race conditions
+        let mut sink_metadata = BTreeMap::new();
         for id in dataflow.persist_sink_ids() {
-            if self.storage_collections.check_exists(id).is_err() {
-                return Err(CollectionMissing(id));
-            }
+            let metadata = self
+                .storage_collections
+                .collection_metadata(id)
+                .map_err(|_| CollectionMissing(id))?;
+            sink_metadata.insert(id, metadata);
         }
         let time_dependence = self
             .determine_time_dependence(instance_id, &dataflow, &used_imports)
@@ -997,6 +1003,7 @@ impl ComputeController {
                 dataflow,
                 import_read_holds,
                 shared_collection_state,
+                sink_metadata,
                 target_replica,
             )
             .expect("validated")
@@ -1034,6 +1041,9 @@ impl ComputeController {
     /// [`ComputeController::acquire_read_hold`] for `PeekTarget::Index`, or via the storage
     /// collections for `PeekTarget::Persist`. The hold keeps the collection's `since` at
     /// `<= timestamp` until the peek completes.
+    ///
+    /// `lifecycle` has the contract documented on [`InstanceClient::peek`]. The
+    /// caller must also retire it if this returns `Err`.
     pub fn peek(
         &self,
         instance_id: ComputeInstanceId,
@@ -1047,6 +1057,7 @@ impl ComputeController {
         read_hold: ReadHold,
         target_replica: Option<ReplicaId>,
         peek_response_tx: oneshot::Sender<PeekResponse>,
+        lifecycle: Option<Arc<PeekLifecycle>>,
     ) -> Result<(), PeekError> {
         use PeekError::*;
 
@@ -1068,21 +1079,20 @@ impl ComputeController {
             return Err(SinceViolation(peek_target.id()));
         }
 
-        instance.call(move |i| {
-            i.peek(
-                peek_target,
-                literal_constraints,
-                uuid,
-                timestamp,
-                result_desc,
-                finishing,
-                map_filter_project,
-                read_hold,
-                target_replica,
-                peek_response_tx,
-            )
-            .expect("validated")
-        });
+        let issue = instance.client.peek_command(
+            peek_target,
+            literal_constraints,
+            uuid,
+            timestamp,
+            result_desc,
+            finishing,
+            map_filter_project,
+            read_hold,
+            target_replica,
+            peek_response_tx,
+            lifecycle,
+        );
+        instance.call(move |i| issue(i).expect("validated"));
 
         Ok(())
     }
@@ -1252,10 +1262,10 @@ impl ComputeController {
     /// Like [`Self::allow_writes`], but takes effect even in read-only mode.
     ///
     /// The caller must guarantee that no leader environment writes the collection's output shard.
-    /// In a 0dt deployment that means a shard this environment created for itself, the replacement
-    /// shard of a `Replacement`-migrated builtin collection, never one the leader is still serving
-    /// from. `Evolution` migrates in place and reuses the leader's shard, so it must not reach this
-    /// path. Violating the guarantee races two writers on one shard.
+    /// In a 0dt deployment that means a shard this environment created for itself, such as the
+    /// replacement shard of a `Replacement`-migrated builtin collection, never one the leader is
+    /// still serving from. `Evolution` migrates in place and reuses the leader's shard, so it must
+    /// not reach this path. Violating the guarantee races two writers on one shard.
     ///
     /// NOTE: ownership is exclusive per (build version, deploy generation), not per process: the
     /// migration shard entry naming the shard is keyed by that pair and a read-only catalog open is
@@ -1267,7 +1277,7 @@ impl ComputeController {
     /// of migrated storage collections. Migrated builtin tables are storage collections that
     /// storage force-writes read-only; migrated builtin MVs are compute collections that only this
     /// path can force-write. Both rest on the same guarantee (this environment exclusively owns the
-    /// replacement shard) but run on separate write paths, so each needs its own bypass.
+    /// shard) but run on separate write paths, so each needs its own bypass.
     ///
     /// NOTE: the replica-side handler enables persist compaction process-wide on the clusterd
     /// (`ComputeState::handle_allow_writes`), which this path is the first to trigger inside a
@@ -1278,9 +1288,10 @@ impl ComputeController {
         collection_id: GlobalId,
     ) -> Result<(), CollectionUpdateError> {
         // Every builtin eligible for this bypass has a system id, so a non-system id means the
-        // caller's `Replacement`-only invariant broke. No-op rather than risk writing a shard the
-        // leader still serves. The collection then sits in the caught-up gate on an unwritten
-        // shard and blocks promotion, which is the loud, safe direction to fail.
+        // caller's invariant (only shards from the builtin migration shard) broke. No-op rather
+        // than risk writing a shard the leader still serves. The collection then sits in the
+        // caught-up gate on an unwritten shard and blocks promotion, which is the loud, safe
+        // direction to fail.
         //
         // Storage asserts the same invariant hard, in
         // `StorageController::register_introspection_collection`. The asymmetry is deliberate: a

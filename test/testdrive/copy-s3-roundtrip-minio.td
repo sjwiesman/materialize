@@ -223,20 +223,18 @@ $ s3-verify-data bucket=copytos3 key=test/2 sort-rows=true
 1
 2
 
-# The double `a` here is a result of the header being written once per file.
+# The header is written once per file. Worker 0 always writes a file for
+# batch 0, so a second header appears only if the row hashes to another batch.
 $ s3-verify-data bucket=copytos3 key=test/2_5 sort-rows=true
-a
 a
 1
 
 $ s3-verify-data bucket=copytos3 key=test/3 sort-rows=true
 "{1,2}",f,Infinity,"{""s"":""abc""}",1,32767,2147483647,9223372036854775807,12345678901234567890123.4567890123456789,2010-10-10,10:10:10,2010-10-10 10:10:10,2010-10-10 08:10:10+00,00:00:00,aaaa,\x5c7841414141,това е,\xd182d0b5d0bad181d182
 
-# The double `array;int4;jsonb;timestamp` here is a result of the header being
-# written once per file and the rows being exchanged to separate timely
-# workers, and each workers writes each own file with each own header.
+# As for test/2_5, the row hashes to batch 0, so worker 0's file holds both
+# the header and the row.
 $ s3-verify-data bucket=copytos3 key=test/4_5 sort-rows=true
-array;int4;jsonb;timestamp
 array;int4;jsonb;timestamp
 {1,2};83647;`{"s":"ab``c"}`;2010-10-10 10:10:10
 
@@ -351,6 +349,10 @@ contains:Cannot represent special numeric value
 ! COPY (SELECT 5.4567890123456789::numeric) TO 's3://copytos3/parquet_test/8'
   WITH (AWS CONNECTION = aws_conn, FORMAT = 'parquet');
 contains:cannot represent decimal value
+
+! COPY (SELECT '1E+30'::numeric) TO 's3://copytos3/parquet_test/numeric_overflow'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'parquet');
+contains:out of range for parquet
 
 > CREATE TABLE t2 (a NUMERIC, b NUMERIC(38, 15), c NUMERIC(38, 0), d NUMERIC(38, 5));
 > INSERT INTO t2 VALUES (1234, -1234, 1234, 1234);
@@ -594,3 +596,35 @@ $ s3-verify-data bucket=copytos3 key=parquet_test/10 sort-rows=true
 
 > SELECT COUNT(*) FROM (SELECT * FROM t_scalars_from_parquet EXCEPT SELECT * FROM t_scalars_src) AS diff
 0
+
+# Regression test for SS-361: without a column list every column comes from the
+# file and no DEFAULT is evaluated, also for two columns with the same DEFAULT.
+> CREATE TABLE t_defaults (a BIGINT DEFAULT 0, b BIGINT DEFAULT 0, c BIGINT)
+> INSERT INTO t_defaults VALUES (10, 20, 30)
+
+> COPY t_defaults TO 's3://copytos3/roundtrip/defaults_csv'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'csv')
+
+> COPY t_defaults TO 's3://copytos3/roundtrip/defaults_parquet'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'parquet')
+
+> COPY INTO t_defaults FROM 's3://copytos3/roundtrip/defaults_csv' (FORMAT CSV, AWS CONNECTION = aws_conn)
+
+> COPY INTO t_defaults FROM 's3://copytos3/roundtrip/defaults_parquet' (FORMAT PARQUET, AWS CONNECTION = aws_conn)
+
+> SELECT * FROM t_defaults
+10 20 30
+10 20 30
+10 20 30
+
+> CREATE TABLE t_default_now (a BIGINT, ts TIMESTAMPTZ DEFAULT now(), c BIGINT)
+> INSERT INTO t_default_now VALUES (1, '2020-01-01 00:00:00+00', 3)
+
+> COPY t_default_now TO 's3://copytos3/roundtrip/default_now'
+  WITH (AWS CONNECTION = aws_conn, FORMAT = 'csv')
+
+> COPY INTO t_default_now FROM 's3://copytos3/roundtrip/default_now' (FORMAT CSV, AWS CONNECTION = aws_conn)
+
+> SELECT * FROM t_default_now
+1 "2020-01-01 00:00:00 UTC" 3
+1 "2020-01-01 00:00:00 UTC" 3

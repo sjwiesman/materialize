@@ -12,6 +12,7 @@ import { DataPoint } from "~/platform/clusters/ClusterOverview/types";
 import {
   assignReplicaColors,
   canSwap,
+  currentReplicaColor,
   datumAt,
   groupReplicasByName,
   hasOomBetween,
@@ -279,6 +280,62 @@ describe("paintObjectHydration", () => {
     ]);
   });
 
+  it("paints objects that hydrated apart, together, and across an outage", () => {
+    const timeline = paintObjectHydration(
+      timelineOf([online(-10), offline(40), online(50)]),
+      // Out of order, and none before the last run started at 50.
+      [
+        hydration(80, 5),
+        hydration(60, 10),
+        hydration(65, 10),
+        hydration(75, 2),
+      ],
+    );
+    expect(timeline.segments).toEqual([
+      { state: "running", startMs: 0, endMs: 40 },
+      { state: "offline", startMs: 40, endMs: 50 },
+      { state: "running", startMs: 50, endMs: 60 },
+      { state: "hydrating", startMs: 60, endMs: 77 },
+      { state: "running", startMs: 77, endMs: 80 },
+      { state: "hydrating", startMs: 80, endMs: 85 },
+      { state: "running", startMs: 85, endMs: 100 },
+    ]);
+  });
+
+  it("paints one episode over the running time on both sides of an outage", () => {
+    const timeline = timelineOf(
+      [online(-10), offline(40), online(50)],
+      [{ startedAt: new Date(30), finishedAt: new Date(60) }],
+    );
+    expect(timeline.segments).toEqual([
+      { state: "running", startMs: 0, endMs: 30 },
+      { state: "hydrating", startMs: 30, endMs: 40 },
+      { state: "offline", startMs: 40, endMs: 50 },
+      { state: "hydrating", startMs: 50, endMs: 60 },
+      { state: "running", startMs: 60, endMs: 100 },
+    ]);
+  });
+
+  it("paints thousands of separately hydrated objects", () => {
+    const hydrations = Array.from({ length: 5000 }, (_, i) =>
+      hydration(i * 10, 3),
+    );
+    const timeline = transformReplicaTimeline({
+      transitions: [online(-10)],
+      oomKills: [],
+      hydrationEpisodes: [],
+      windowStartMs: 0,
+      windowEndMs: 50_000,
+    });
+    const { segments } = paintObjectHydration(timeline, hydrations);
+    expect(segments).toHaveLength(10_000);
+    expect(segments.slice(0, 3)).toEqual([
+      { state: "hydrating", startMs: 0, endMs: 3 },
+      { state: "running", startMs: 3, endMs: 10 },
+      { state: "hydrating", startMs: 10, endMs: 13 },
+    ]);
+  });
+
   it("leaves the timeline as it is for an object hydrated in no time", () => {
     const timeline = timelineOf([online(-10)]);
     expect(paintObjectHydration(timeline, [hydration(30, 0)])).toEqual(
@@ -300,6 +357,29 @@ describe("assignReplicaColors", () => {
     expect(colors.get("u1")).toBe("purple");
     expect(colors.get("u2")).toBe("blue");
     expect(colors.get("u3")).toBe("purple");
+  });
+});
+
+describe("currentReplicaColor", () => {
+  it("gives current replicas the colors the charts give them beside past ones", () => {
+    const replicas = [
+      { id: "u2", name: "r2" },
+      { id: "u1", name: "r1" },
+    ];
+    const charts = assignReplicaColors(
+      [
+        { id: "u3", name: "r0", isCurrent: false },
+        ...replicas.map((replica) => ({ ...replica, isCurrent: true })),
+      ],
+      ["purple", "blue", "green"],
+    );
+
+    const colorOf = currentReplicaColor(replicas, ["purple", "blue", "green"]);
+
+    expect(replicas.map(({ id }) => colorOf(id))).toEqual(
+      replicas.map(({ id }) => charts.get(id)),
+    );
+    expect(colorOf("u9")).toBe("purple");
   });
 });
 

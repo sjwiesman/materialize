@@ -44,6 +44,7 @@ use crate::cfg::BlobKnobs;
 use crate::error::Error;
 use crate::location::{Blob, BlobMetadata, Determinate, ExternalError};
 use crate::metrics::S3BlobMetrics;
+use crate::multipart::part_ranges;
 
 /// Configuration for opening an [S3Blob].
 ///
@@ -66,7 +67,7 @@ pub const BLOB_HTTP_POOL: Config<&'static str> = Config::new(
     "persist_blob_http_pool",
     BlobHttpPool::default().as_str(),
     "Which S3 blob endpoints spread requests over a growing pool of HTTP clients: 'gcs' \
-    (only GCS endpoints), 'on' (every endpoint), or 'off'. Unrecognized values mean 'off'.",
+    (only GCS endpoints), 'on' (every endpoint), or 'off'. Unrecognized values mean 'gcs'.",
     ParameterScope::Environment,
 );
 
@@ -100,7 +101,7 @@ impl BlobHttpPool {
 
     /// The value [`BLOB_HTTP_POOL`] defaults to.
     pub const fn default() -> Self {
-        Self::Off
+        Self::Gcs
     }
 
     const fn as_str(self) -> &'static str {
@@ -876,9 +877,6 @@ impl S3Blob {
         Ok(())
     }
 
-    // TODO(benesch): remove this once this function no longer makes use of
-    // potentially dangerous `as` conversions.
-    #[allow(clippy::as_conversions)]
     async fn set_multi_part(&self, key: &str, value: Bytes) -> Result<(), ExternalError> {
         let start_overall = Instant::now();
         let path = self.get_path(key);
@@ -936,7 +934,7 @@ impl S3Blob {
                         .bucket(&self.bucket)
                         .key(&path)
                         .upload_id(upload_id)
-                        .part_number(part_num as i32)
+                        .part_number(i32::from(part_num))
                         .body(ByteStream::from(value.slice(part_range)))
                         .send()
                         .instrument(part_span)
@@ -971,7 +969,7 @@ impl S3Blob {
             parts.push(
                 CompletedPart::builder()
                     .e_tag(part_e_tag)
-                    .part_number(part_num as i32)
+                    .part_number(i32::from(part_num))
                     .build(),
             );
             min_part_elapsed.observe(this_part_elapsed, "s3 upload_part took");
@@ -1161,14 +1159,6 @@ impl MultipartConfig {
     ///
     /// From <https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html>
     const MIN_UPLOAD_CHUNK_SIZE: usize = 5 * MB;
-    /// The smallest allowable part number (inclusive).
-    ///
-    /// From <https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html>
-    const MIN_PART_NUM: u32 = 1;
-    /// The largest allowable part number (inclusive).
-    ///
-    /// From <https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html>
-    const MAX_PART_NUM: u32 = 10_000;
 
     fn should_multipart(&self, blob_len: usize) -> Result<bool, String> {
         if blob_len > Self::MAX_SINGLE_UPLOAD_SIZE {
@@ -1181,57 +1171,11 @@ impl MultipartConfig {
         Ok(blob_len > self.multipart_threshold)
     }
 
-    fn part_iter(&self, blob_len: usize) -> MultipartChunkIter {
+    fn part_iter(&self, blob_len: usize) -> impl Iterator<Item = (u16, Range<usize>)> {
         mz_ore::soft_assert_no_log!(
             self.multipart_chunk_size >= MultipartConfig::MIN_UPLOAD_CHUNK_SIZE
         );
-        MultipartChunkIter::new(self.multipart_chunk_size, blob_len)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MultipartChunkIter {
-    total_len: usize,
-    part_size: usize,
-    part_idx: u32,
-}
-
-impl MultipartChunkIter {
-    fn new(default_part_size: usize, blob_len: usize) -> Self {
-        let max_parts: usize = usize::cast_from(MultipartConfig::MAX_PART_NUM);
-
-        // Compute the minimum part size we can use without going over the max
-        // number of parts that S3 allows: `ceil(blob_len / max_parts)`.This
-        // will end up getting thrown away by the `cmp::max` for anything
-        // smaller than `max_parts * default_part_size = 80GiB`.
-        let min_part_size = (blob_len + max_parts - 1) / max_parts;
-        let part_size = cmp::max(min_part_size, default_part_size);
-
-        // Part nums are 1-indexed in S3. Convert back to 0-indexed to make the
-        // range math easier to follow.
-        let part_idx = MultipartConfig::MIN_PART_NUM - 1;
-        MultipartChunkIter {
-            total_len: blob_len,
-            part_size,
-            part_idx,
-        }
-    }
-}
-
-impl Iterator for MultipartChunkIter {
-    type Item = (u32, Range<usize>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let part_idx = self.part_idx;
-        self.part_idx += 1;
-
-        let start = usize::cast_from(part_idx) * self.part_size;
-        if start >= self.total_len {
-            return None;
-        }
-        let end = cmp::min(start + self.part_size, self.total_len);
-        let part_num = part_idx + 1;
-        Some((part_num, start..end))
+        part_ranges(blob_len, self.multipart_chunk_size)
     }
 }
 
@@ -1269,15 +1213,6 @@ impl MinElapsed {
             trace!("{msg} took {x:?}");
         }
     }
-}
-
-// Make sure the "vendored" feature of the openssl_sys crate makes it into the
-// transitive dep graph of persist, so that we don't attempt to link against the
-// system OpenSSL library. Fake a usage of the crate here so that a good
-// samaritan doesn't remove our unused dep.
-#[allow(dead_code)]
-fn openssl_sys_hack() {
-    openssl_sys::init();
 }
 
 #[cfg(test)]
@@ -1343,6 +1278,28 @@ mod tests {
         );
         assert_eq!(remaining_ranges(8 * mib, 8 * mib), Vec::<Range<u64>>::new());
         assert_eq!(remaining_ranges(0, 10), vec![0..10]);
+    }
+
+    /// S3 rejects uploads to buckets with Object Lock retention unless they carry
+    /// a checksum. Persist relies on the SDK sending one when neither
+    /// `AWS_REQUEST_CHECKSUM_CALCULATION` nor the profile says otherwise.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `TLS_method` on OS `linux`
+    async fn s3_upload_checksums_on_by_default() {
+        use aws_sdk_s3::config::RequestChecksumCalculation;
+        use aws_types::os_shim_internal::{Env, Fs};
+
+        let sdk_config = mz_aws_util::defaults()
+            .env(Env::from_slice(&[]))
+            .fs(Fs::from_slice(&[]))
+            .region(Region::new("us-east-1"))
+            .load()
+            .await;
+        let client = mz_aws_util::s3::new_client(&sdk_config);
+        assert_eq!(
+            client.config().request_checksum_calculation(),
+            Some(&RequestChecksumCalculation::WhenSupported),
+        );
     }
 
     #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -1491,33 +1448,6 @@ mod tests {
                 "S3 does not support blobs larger than 5497558138880 bytes got: 5497558138881"
                     .into()
             )
-        );
-    }
-
-    #[mz_ore::test]
-    fn multipart_iter() {
-        let iter = MultipartChunkIter::new(10, 0);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![]);
-
-        let iter = MultipartChunkIter::new(10, 9);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![(1, 0..9)]);
-
-        let iter = MultipartChunkIter::new(10, 10);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![(1, 0..10)]);
-
-        let iter = MultipartChunkIter::new(10, 11);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![(1, 0..10), (2, 10..11)]);
-
-        let iter = MultipartChunkIter::new(10, 19);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![(1, 0..10), (2, 10..19)]);
-
-        let iter = MultipartChunkIter::new(10, 20);
-        assert_eq!(iter.collect::<Vec<_>>(), vec![(1, 0..10), (2, 10..20)]);
-
-        let iter = MultipartChunkIter::new(10, 21);
-        assert_eq!(
-            iter.collect::<Vec<_>>(),
-            vec![(1, 0..10), (2, 10..20), (3, 20..21)]
         );
     }
 

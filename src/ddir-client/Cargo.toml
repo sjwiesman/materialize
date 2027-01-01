@@ -1,0 +1,25 @@
+[package]
+name = "mz-ddir-client"
+description = "How Materialize configures and talks to the hosts of DDIR runtimes."
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+mz-ore = { path = "../ore", default-features = false, features = ["async", "network"] }
+mz-persist-types = { path = "../persist-types" }
+mz-repr = { path = "../repr" }
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+default = []
