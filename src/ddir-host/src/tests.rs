@@ -2032,6 +2032,16 @@ async fn undeclared_collections_are_streams() {
     assert_eq!(cut.upper, None);
     assert!(!keys(&cut).is_empty());
     assert!(all.next().await.is_none());
+
+    // The outputs can finish after a follower has learned where the live results are.
+    drop(host);
+    let writer = shard::appender(&client, &config.outputs["kept"]);
+    writer.await.unwrap().append(vec![], None).await.unwrap();
+    assert!(config.live.follow().1.is_some());
+    let all = follow(&reader, changes::Side::Outputs, &["kept"], None);
+    let mut all = all.await.unwrap();
+    assert_eq!(all.next().await.unwrap().unwrap().upper, None);
+    assert!(all.next().await.is_none());
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]

@@ -17,6 +17,8 @@ use differential_dataflow::consolidation::{consolidate, consolidate_updates};
 use mz_ddir_client::{Bytes, Found};
 use mz_ore::collections::HashMap;
 
+use crate::receive::EVENT_BYTES;
+
 /// A change to an output.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -50,19 +52,21 @@ impl Index {
         }
     }
 
-    /// The rows with this key. The caller makes sure that `at` is not before the floor.
-    pub fn get(&self, key: &[u8], at: u64) -> Vec<Found> {
+    /// The rows with this key, or nothing if they take more than `room`, which this reduces by what
+    /// they take. The caller makes sure that `at` is not before the floor.
+    pub fn get(&self, key: &[u8], at: u64, room: &mut usize) -> Option<Vec<Found>> {
         let history = self.rows.get(key).into_iter().flatten();
         let mut rows: Vec<_> = history
             .filter(|(_, time, _)| *time <= at)
             .map(|(val, _, diff)| (val, *diff))
             .collect();
         consolidate(&mut rows);
+        *room = room.checked_sub(rows.iter().map(|(val, _)| EVENT_BYTES + val.len()).sum())?;
         let rows = rows.into_iter().map(|(val, diff)| Found {
             val: val.clone(),
             diff,
         });
-        rows.collect()
+        Some(rows.collect())
     }
 
     /// Forgets what only a lookup before `floor` needs.
@@ -103,6 +107,17 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn answers_fit_into_the_room() {
+        let mut index = Index::default();
+        index.extend(vec![entry("a", "1", 1, 1), entry("a", "2", 1, 1)]);
+        let mut room = 5 * (EVENT_BYTES + 1);
+        assert_eq!(index.get(b"a", 1, &mut room).unwrap().len(), 2);
+        assert_eq!(index.get(b"a", 1, &mut room).unwrap().len(), 2);
+        assert!(index.get(b"a", 1, &mut room).is_none());
+        assert!(index.get(b"b", 1, &mut room).unwrap().is_empty());
+    }
+
+    #[mz_ore::test]
     fn trimming_changes_no_later_answer() {
         let entries = vec![
             entry("a", "1", 1, 1),
@@ -123,8 +138,8 @@ mod tests {
             for at in floor..=10 {
                 for key in ["a", "b", "c"] {
                     assert_eq!(
-                        trimmed.get(key.as_bytes(), at),
-                        whole.get(key.as_bytes(), at),
+                        trimmed.get(key.as_bytes(), at, &mut usize::MAX.clone()),
+                        whole.get(key.as_bytes(), at, &mut usize::MAX.clone()),
                         "{key} at {at} from {floor}"
                     );
                 }

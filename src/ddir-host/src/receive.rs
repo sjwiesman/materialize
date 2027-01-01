@@ -29,7 +29,7 @@ const ALL_BYTES: usize = 8 << 30;
 
 /// What each frame and each event takes besides its bytes, roughly.
 const FRAME_BYTES: usize = 4 << 10;
-pub(crate) const EVENT_BYTES: usize = 200;
+pub const EVENT_BYTES: usize = 200;
 
 /// Semaphores can not count as many bytes.
 const UNIT: usize = 1 << 10;

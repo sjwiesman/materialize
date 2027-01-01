@@ -472,9 +472,8 @@ impl Host {
             .collect::<Result<BTreeMap<_, _>, anyhow::Error>>()?;
         let threads = config.workers.get();
         for (label, updates) in appended {
-            let mut updates = pulsed(updates, appender.upper());
             // Followers of the live results expect everything from `first` on.
-            updates.retain(|(_, time, _)| *time >= first);
+            let updates = pulsed(updates, first, appender.upper());
             // The log can have fewer rows than these, since equal ones cancel.
             outstanding += updates.iter().map(|(row, _, _)| bytes(row)).sum::<usize>();
             let codec = &appends[&label];
@@ -896,6 +895,7 @@ impl Host {
     /// The rows that each lookup finds. The outputs must have reached their times. Fails with
     /// [`HostError::Memory`] if that is too much for one answer.
     pub fn lookup(&self, lookups: &[Lookup]) -> Result<Vec<Vec<Found>>, HostError> {
+        let mut room = MAX_FOUND_BYTES;
         let find = |Lookup { output, key, at }: &Lookup| {
             let (shape, index) = self.lookups.get(output).ok_or_else(|| {
                 HostError::InvalidRead(format!(
@@ -909,21 +909,10 @@ impl Host {
             if *at < self.floor {
                 return Err(HostError::TooOld(self.floor));
             }
-            Ok(index.get(key, *at))
+            let found = index.get(key, *at, &mut room);
+            found.ok_or(HostError::Memory { alone: true })
         };
-        let mut bytes = 0;
-        let found = lookups.iter().map(|lookup| {
-            let found = find(lookup)?;
-            bytes += found
-                .iter()
-                .map(|f| EVENT_BYTES + f.val.len())
-                .sum::<usize>();
-            if bytes > MAX_FOUND_BYTES {
-                return Err(HostError::Memory { alone: true });
-            }
-            Ok(found)
-        });
-        found.collect()
+        lookups.iter().map(find).collect()
     }
 
     pub fn asker(&self) -> Asker {
@@ -1217,11 +1206,11 @@ fn unpack_named(row: &Row) -> (String, EncodedRow) {
     (name, EncodedRow { key, val })
 }
 
-/// The changes that an output with [`Retention::Append`] gets from the log.
+/// The changes that an output with [`Retention::Append`] gets from the log at `from` and later.
 ///
 /// Equal events at adjacent times cancel in the log, because the end of the first coincides with the
 /// second. What the log holds at a time is still exactly what was committed then.
-fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(EncodedRow, u64, i64)> {
+fn pulsed(mut updates: Vec<Update>, from: u64, upper: Upper) -> Vec<(EncodedRow, u64, i64)> {
     updates.sort_by_key(|update| update.time);
     let mut contents = BTreeMap::<EncodedRow, i64>::new();
     let mut changes = vec![];
@@ -1233,7 +1222,7 @@ fn pulsed(mut updates: Vec<Update>, upper: Upper) -> Vec<(EncodedRow, u64, i64)>
             contents.remove(&row);
         }
         let next = updates.peek().map(|update| update.time).or(upper);
-        for time in time..next.unwrap_or(time + 1) {
+        for time in time.max(from)..next.unwrap_or(time + 1) {
             if contents.is_empty() {
                 break;
             }
