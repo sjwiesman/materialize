@@ -39,7 +39,7 @@ so each end uses as many threads as it likes. A small message is one frame.
   names. Each value has one encoding, so equal rows always meet in one frame. `wire.rs` defines the hash and test vectors.
 - The host fetches and decodes each part once. It projects, encodes and routes the rows in parallel chunks, and
   each frame is then consolidated and sorted by itself.
-- **Order.** Rows are in order of time, input, key and value within a frame, and have none between frames. Two rows
+- **Order.** The rows of an input are in order of time, key and value within a frame, and have none between frames. Two rows
   that must be seen in order of time have to share a frame, so a client names the fields that identify a
   thing. A client that needs one order over everything merges the frames, which are sorted.
 - A client commits a time only once every frame is processed through it. A fast frame must not take the
@@ -49,10 +49,7 @@ so each end uses as many threads as it likes. A small message is one frame.
 
 `POST /events` has a streamed body: a header, frames, and an end.
 
-```
-header = id, after, after_id, at, hold, wait
-end    = the number of frames and of events
-```
+`src/ddir-client/src/wire.rs` defines the bytes of each.
 
 1. The header fixes the interval `[after+1, at+1)`. The host handles each frame when it arrives, in
    parallel: it checks the rows, and builds a persist batch of the log and the dataflow's columns. A client can
