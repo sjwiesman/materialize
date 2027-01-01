@@ -101,16 +101,17 @@ What a killed host leaves behind is bounded by the bodies in flight. We count it
 ### Limits
 
 Until its end, a body holds columns, pulses and appended rows in memory. So there is a limit in bytes for each
-body and for all of them, and a deadline. At the limit the host stops reading. A body that alone is over its
-limit is refused with an error that says so. A commit never waits for memory that its own successor holds.
+body and for all of them, and a deadline. At the limit the host refuses the body, and the client tries again. An
+error tells it if the body alone is too large. So a commit never waits for memory that its own successor holds.
 
 ### Repeatable results
 
 A failed step leaves nothing durable. Its replay can see other cuts and another order between frames, and can so
 reach another result that is as valid. Nobody has seen the first. This already holds for cuts today, where the
 processing time of a Flink job is the `upper` of its cut. A client that commits a cut in pieces, as the first
-snapshot of Flink does, must record its progress by frame and keep N and F until it is done. For those the
-host consolidates over all parts of the contents first, so that a count of rows means the same after a restart.
+snapshot of Flink does, must record its progress by frame and keep N and F until it is done. Parts come
+in any order, so the client sorts all of a snapshot before it counts rows. A count then means the same after a
+restart.
 
 ### Holds
 
